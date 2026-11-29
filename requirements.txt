@@ -1,0 +1,19 @@
+# Windows 独立版依赖（Mac 版走 pyobjc-*，两套依赖不共用）
+# Python 3.9 ~ 3.12（务必不要用 3.13+，见下面 rapidocr 的说明），
+# 安装：.venv\Scripts\python.exe -m pip install -r requirements.txt
+# start.bat 会自动挑 3.9~3.12 的解释器，并重建版本不对的 .venv。
+PyYAML>=6.0
+Pillow>=9.0
+numpy>=1.21
+
+# 默认中文 OCR 后端：ONNX 推理，自带中英文模型，无需另装 Tesseract
+# 注意：rapidocr-onnxruntime 只发到 Python 3.12（1.3.x 要求 <3.12，1.4.x 要求 <3.13），
+# 3.13+ 没有 onnxruntime 轮子 → pip 会报 "No matching distribution"。别升级 Python 硬装。
+rapidocr-onnxruntime>=1.3,<2
+
+# 备选后端（rapidocr 装不上时再启用）：需另装 tesseract.exe 与 chi_sim 训练数据
+# pytesseract>=0.3.10
+
+# 共享台账（2026-11-26）：虚拟机写主机 PostgreSQL game 库（见 config.yaml ledger_db）。
+# 没装也能跑（自动降级本地台账），但三台就不共享争霸数据了。
+psycopg2-binary>=2.9

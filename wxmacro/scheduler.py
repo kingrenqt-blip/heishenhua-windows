@@ -1,0 +1,6839 @@
+import contextvars
+import json
+import os
+import random
+import re
+import threading
+import time
+import traceback
+from datetime import datetime
+
+from . import act, capture, ledgerdb, ocr, safety, zhaixing
+
+# 停止信号：run_loop 线程内部设上自己的 stop_event，查询等待/任务入口随时检查，
+# 页面点「停止定时循环」后 1 秒内生效（不再等当前任务跑完 + 一轮 sleep）。
+# 网页上手动「立即执行」不在 run_loop 线程里，读不到这个事件，不受影响。
+_stop_ctx = contextvars.ContextVar("sched_stop", default=None)
+
+# 当前任务（2026-11-28）：任务可以配自己的目标群（如乱斗必须在「百级群」），
+# routine 内部每发一条都要重新校验/切群，靠这个上下文把任务带进 _guard_chat，
+# 不用把 task 一路当参数传下去（几十个发送点）。
+_task_group_ctx = contextvars.ContextVar("sched_task_group", default=None)
+
+# 世界boss 一轮要几分钟，放独立线程跑（run_loop 派发后不等待），
+# 同一时间只允许一个实例在跑，防止上一个还没结束下一轮又叠上去
+_bg_lock = threading.Lock()
+_bg_inflight = set()
+
+# 秘境赶路等待时「插一轮世界boss」的请求标志（用户 2026-11-23）：
+# 秘境发完「前往#N」后要睡 3~6 分钟，这段时间原本空等。秘境线程只置这个标志，
+# 由 run_loop 下一 tick 消费、走和定时调度完全相同的后台线程（同一 State、
+# 同一 _bg_inflight 去重），既不另起 State 覆盖状态，也不会和定时调度叠成两轮。
+_boss_request = 0.0
+_boss_request_lock = threading.Lock()
+
+
+def request_worldboss_from_mission(reason="mission-travel"):
+    """秘境赶路时调用：请调度器下一 tick 强制跑一轮世界boss。
+
+    只置标志、不发指令、不碰发送锁；run_loop 消费时若 boss 正在跑或任务被
+    停用/不在，会照常跳过，不会造成并发两轮。
+    """
+    global _boss_request
+    with _boss_request_lock:
+        _boss_request = time.time()
+    return True
+
+
+def _take_worldboss_request(now=None):
+    """run_loop 消费一次赶路 boss 请求；返回 True 表示本 tick 要强制跑一轮。
+
+    请求带 120 秒时效（赶路睡眠通常 3~6 分钟，请求发出后调度器 20 秒一 tick，
+    足够及时消费）；超时作废，避免秘境停了以后隔很久还补打。
+    """
+    global _boss_request
+    now = time.time() if now is None else now
+    with _boss_request_lock:
+        at = _boss_request
+        _boss_request = 0.0
+    return bool(at) and (now - at) <= 120.0
+
+
+# 全局停止信号（2026-11-26 用户：「两端控制台点停止都不起作用」）：
+# 旧的停止只写进程内 Event，页面请求落在哪个进程就只停哪个进程，同机残留实例
+# 和停止前已派发的后台线程都收不到，照样操作微信。这里加一份磁盘广播：停止时
+# epoch+1 / active=true，所有线程发指令前对照自己启动时的 epoch，发现更新立即
+# 退场。跨实例可见，且不依赖 HTTP 落在哪个进程。
+STOP_SIGNAL_FILE = "stop_signal.json"
+_NO_STOP_SIGNAL = {"epoch": 0, "active": False, "at": "", "by": ""}
+_stop_signal_lock = threading.Lock()
+_stop_signal_cache = {}          # (path, mtime_ns, size) -> dict，跨进程写入靠 mtime 察觉
+_stop_cfg_ctx = contextvars.ContextVar("sched_stop_cfg", default=None)
+
+
+def _stop_signal_path(cfg):
+    return os.path.join(cfg.state_dir, STOP_SIGNAL_FILE)
+
+
+def read_stop_signal(cfg):
+    """读磁盘停止信号；缺失/损坏按「无信号」处理，不让停用坏文件拖垮调度。"""
+    path = _stop_signal_path(cfg)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return _NO_STOP_SIGNAL
+    key = (path, stat.st_mtime_ns, stat.st_size)
+    hit = _stop_signal_cache.get(key)
+    if hit is not None:
+        return hit
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        out = {"epoch": int(raw.get("epoch") or 0),
+               "active": bool(raw.get("active")),
+               "at": str(raw.get("at") or ""),
+               "by": str(raw.get("by") or "")}
+    except (OSError, ValueError, TypeError):
+        out = _NO_STOP_SIGNAL
+    _stop_signal_cache.clear()
+    _stop_signal_cache[key] = out
+    return out
+
+
+def request_global_stop(cfg, by=""):
+    """控制台点停止：广播 epoch+1 / active=true。
+
+    直写文件而不是 os.replace——沙箱会拦双路径原子替换，直写在本机与 VM 都可用。
+    """
+    with _stop_signal_lock:
+        sig = read_stop_signal(cfg)
+        out = {"epoch": sig["epoch"] + 1, "active": True,
+               "at": datetime.now().isoformat(timespec="seconds"),
+               "by": str(by or "")}
+        path = _stop_signal_path(cfg)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(out, fh, ensure_ascii=False)
+        except OSError as exc:
+            record(cfg, "stop_signal_error", why="%s: %s" % (type(exc).__name__, exc))
+        return out
+
+
+def current_stop_epoch(cfg):
+    return read_stop_signal(cfg)["epoch"]
+
+
+def global_stopped(cfg, since_epoch=None):
+    """since_epoch 之后是否出现过停止广播。
+
+    None/0 表示只看 active（页面状态展示用）；线程传自己启动时的 epoch，
+    这样「停止→立刻启动」新线程不会被上一轮的标志挡住。
+    """
+    sig = read_stop_signal(cfg)
+    if not sig["active"]:
+        return False
+    return sig["epoch"] > int(since_epoch or 0)
+
+
+def _stopped():
+    ev = _stop_ctx.get()
+    if ev is not None and ev.is_set():
+        return True
+    cfg = _stop_cfg_ctx.get()
+    if cfg is not None:
+        try:
+            return global_stopped(cfg, getattr(cfg, "_stop_epoch", 0))
+        except Exception:            # 配置精简/状态目录不可读时按无广播处理
+            return False
+    return False
+
+
+def record(cfg, event, **fields):
+    day = datetime.now().strftime("%Y%m%d")
+    log_dir = os.path.join(cfg.state_dir, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    row = {"ts": datetime.now().isoformat(timespec="seconds"), "event": event}
+    row.update(fields)
+    with open(os.path.join(log_dir, day + ".jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return row
+
+
+def record_liujie(cfg, **fields):
+    """六界争霸专项台账：应援、榜单原文、每轮第一名。
+
+    本地 .wxmacro/liujie.jsonl 照旧写（离线可读、旧脚本/测试依赖它），
+    同时推一份到共享库 game.ledger_event，主机与两台 VM 才能看到彼此的场次
+    （2026-11-26 用户：台账写数据库，三台共用一份争霸数据）。
+    数据库不可用时 ledgerdb 自己降级返回 False，这里不抛异常、不影响发送。
+    """
+    row = {"ts": datetime.now().isoformat(timespec="seconds")}
+    row.update(fields)
+    with open(os.path.join(cfg.state_dir, "liujie.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    ledgerdb.append(cfg, "liujie", row)
+    return row
+
+
+def record_ledger(cfg, ledger, **fields):
+    """黑市/阵法等专项台账：.wxmacro/<ledger>.jsonl（并推一份到共享库）。"""
+    os.makedirs(cfg.state_dir, exist_ok=True)
+    row = {"ts": datetime.now().isoformat(timespec="seconds")}
+    row.update(fields)
+    with open(os.path.join(cfg.state_dir, ledger + ".jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    ledgerdb.append(cfg, ledger, row)
+    return row
+
+
+# 官方指令查询（2026-11-22）：阵营全称是「妖族 / 巫教 / 道教 / 佛教 / 神族 / 龙族」，
+# 榜单与「我的阵营」回执同样写「佛教:22.53亿」「当前所属阵营:巫教」。
+# 旧代码把 佛/道/巫 一律写成「X族」，发出去的「应援巫族#…」游戏不认；
+# 这里同时兼容「教/族/界/阵营」，既认官方名，也认旧存档/OCR 变体。
+FACTION_RE = re.compile(r"(神|佛|道|巫|妖|龙)(族|教|界|阵营)")
+
+
+def parse_winner_hint(blob):
+    """六界榜单的赢家启发式：取第一条带积分数字的阵营行；读不出来就 None，原文会留档。
+
+    真实榜单写「道教:24.40亿」，是小数+单位，旧版只认 5 位连续纯数字，
+    所以台账里的 winner_hint 一直是 null；这里补上小数+亿/万的写法。
+    """
+    for line in blob.split():
+        if FACTION_RE.search(line) and re.search(r"\d{5,}|\d+\.\d+\s*[亿万]", line):
+            return line
+    return None
+
+
+FACTION_SCORE_RE = re.compile(
+    # 真实榜单（2026-11-20/21 实测）：`妖族:23.20亿 佛教:22.53亿 道教:21.87亿
+    # 巫教:21.40亿 神族:20.27亿 龙族:20.27亿`。「教」是佛/道/巫的官方后缀，
+    # 不是 OCR 把「族」读错（见指令查询第 2 条：应援巫教 / 应援道教 / 应援佛教）。
+    # 积分是「xx.xx亿」小数带单位，旧版只认 5 位以上纯数字，导致 ranked 一直是 []。
+    r"([神佛道巫妖龙])(?:族|界|阵营|教)[：:]?\s*(\d[\d,]*(?:\.\d+)?)\s*([亿万])?"
+)
+BOARD_HEAD_RE = re.compile(r"六界.{0,4}实时积分")
+BOARD_TAIL_RE = re.compile(r"六界已结算|六界已結算|六界已结算密")
+
+
+def parse_liujie_board(blob):
+    """「六界榜单」→ 按积分从高到低的阵营列表（含第 1 名）。
+
+    支持「族/界/阵营/教」后缀、「23.20亿」「2320万」「1,234,567」三种积分写法；
+    回复里常混着秘境/boss 旧消息，先裁到「六界实时积分…六界已结算」这一段再去重。
+    空榜（刚开的新一轮、指令没发出去）返回 []。
+    """
+    compact = blob.replace(" ", "")
+    head = BOARD_HEAD_RE.search(compact)
+    if head:
+        compact = compact[head.end():]
+        tail = BOARD_TAIL_RE.search(compact)
+        if tail:
+            compact = compact[:tail.start()]
+    ranked, seen = [], set()
+    for m in FACTION_SCORE_RE.finditer(compact):
+        faction, raw, unit = m.group(1), m.group(2), m.group(3)
+        if faction in seen:
+            continue
+        num = raw.replace(",", "")
+        if not unit and len(num.replace(".", "")) < 5:
+            continue  # 「妖族1人」这类不是积分行
+        try:
+            score = float(num)
+        except ValueError:
+            continue
+        if unit == "亿":
+            score *= 1e8
+        elif unit == "万":
+            score *= 1e4
+        seen.add(faction)
+        ranked.append({"faction": faction, "score": int(round(score))})
+    ranked.sort(key=lambda r: -r["score"])  # 稳定排序：并列分时保留回复顺序
+    return ranked
+
+
+SUPPORT_BOARD_HEAD_RE = re.compile(r"六界.{0,4}实时应援")
+SUPPORT_BOARD_TAIL_RE = re.compile(r"六界应援阶段|应援阶段")
+
+
+def parse_support_board(blob):
+    """「六界应援」→ 按实时应援金额从高到低的阵营列表（含第 1 名）。
+
+    实测回执（2026-11-22）：`==六界实时应援==妖族:31.49亿 巫教:22.22亿
+    神族:11.20亿 龙族:5.51亿 道教:5.03亿 佛教:0.60亿==六界应援阶段==`。
+    OCR 常把序号/噪声读进阵营名前面（如 `y巫教`、`4龙族`、`5道教`），
+    FACTION_SCORE_RE 从阵营名开始匹配，前缀噪声不影响；先裁到
+    「实时应援…应援阶段」段，避免混进同一屏里的积分榜/技能消息。读不出返回 []。
+    """
+    compact = (blob or "").replace(" ", "")
+    head = SUPPORT_BOARD_HEAD_RE.search(compact)
+    if head:
+        compact = compact[head.end():]
+        tail = SUPPORT_BOARD_TAIL_RE.search(compact)
+        if tail:
+            compact = compact[:tail.start()]
+    ranked, seen = [], set()
+    for m in FACTION_SCORE_RE.finditer(compact):
+        faction, raw, unit = m.group(1), m.group(2), m.group(3)
+        if faction in seen:
+            continue
+        num = raw.replace(",", "")
+        if not unit and len(num.replace(".", "")) < 5:
+            continue  # 过滤「妖族1人」这类非金额行
+        try:
+            score = float(num)
+        except ValueError:
+            continue
+        if unit == "亿":
+            score *= 1e8
+        elif unit == "万":
+            score *= 1e4
+        seen.add(faction)
+        ranked.append({"faction": faction, "score": int(round(score))})
+    ranked.sort(key=lambda r: -r["score"])
+    return ranked
+
+
+def pick_board_faction(support_ranked, winner=None, is_first=False):
+    """按 2026-11-23 用户规则从「六界应援」实时榜挑应援阵营。
+
+    - 候选固定为实时榜第 2~5 名（index 1..4），第 1 名和末尾不参与；
+    - 首场（当天第一场）直接从候选随机；
+    - 后续场剔除上一场「六界榜单」第一名 winner 后再随机；
+    - 候选为空返回 None，让调用方回退旧策略。
+
+    2026-11-27 修正：空白榜/全 0 榜直接判无效（返回 None）。
+    每场应援刚开时「六界应援」六族都是 0.00 万（11-26 08:00、12:00 都是全 0），
+    从全 0 里"随机挑第 2~5 名"等于瞎押——那两场都挑了佛教，全输。判无效后
+    调用方会回退到预测打分（含日内主导），比空榜随机强得多。
+    """
+    valid = [r for r in (support_ranked or []) if r.get("faction") in FACTION_FULL]
+    if len(valid) < 4 or sum(int(r.get("score") or 0) for r in valid) <= 0:
+        return None
+    candidates = [r.get("faction") for r in valid[1:5]]
+    if not is_first and winner in candidates:
+        candidates = [f for f in candidates if f != winner]
+    return random.choice(candidates) if candidates else None
+
+
+def board_first(ranked):
+    """榜首 → {faction(单字), name(全名), score}；读不出返回 None。"""
+    if not ranked or ranked[0].get("faction") not in FACTION_FULL:
+        return None
+    f = ranked[0]["faction"]
+    return {"faction": f, "name": FACTION_FULL[f], "score": ranked[0].get("score")}
+
+
+def board_signature(ranked):
+    """榜单指纹：阵营+积分序列，用来判断是不是同一张榜单。"""
+    return tuple((r.get("faction"), r.get("score")) for r in (ranked or []))
+
+
+def collect_recent_board(lines, state=None):
+    """从当前屏幕消息被动收集「六界榜单」（别人发的也算），不再自己发指令。
+
+    每个群对同一指令短时间重复发会被限流不回复（用户 2026-11-24）：自己发的
+    「六界榜单」可能石沉大海，但别人刚发的榜单完整留在聊天区。直接读屏幕里
+    最后一张「六界实时积分…六界已结算」解析即可；和 liujie_last 指纹相同视为
+    没有新榜，返回 None 让调用方仍走原「发送+读回复」路径。
+    """
+    if not lines:
+        return None
+    compact = "".join(ocr.normalize(getattr(l, "text", "")) for l in lines).replace(" ", "")
+    heads = list(BOARD_HEAD_RE.finditer(compact))
+    if not heads:
+        return None
+    found = []
+    for i, h in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(compact)
+        seg = compact[h.start():end]
+        tail = BOARD_TAIL_RE.search(seg)
+        if tail:
+            seg = seg[:tail.start()]
+        ranked = parse_liujie_board(seg)
+        first = board_first(ranked)
+        if ranked and first:
+            found.append({"blob": seg, "ranked": ranked, "first": first})
+    if not found:
+        return None
+    newest = found[-1]  # 屏幕自上而下由旧到新，最后一个是最新榜单
+    last = (state.data.get("liujie_last") or {}).get("ranked") if state is not None else None
+    if last and board_signature(last) == board_signature(newest["ranked"]):
+        return None
+    return newest
+
+
+def _merge_ledger_rows(cfg, ledger, local_rows, event=None, db_limit=4000):
+    """本地 jsonl + 共享库同台账事件合并（去重，按 ts 升序）。
+
+    去重靠 ledgerdb.row_key（ts+整行内容指纹）：同一笔事件既在本地文件又在
+    库里时只留一条；库里多出来的是别的实例（VM/VM2）写的。
+    数据库不可用直接返回本地行，行为与改造前完全一致。
+    """
+    remote = ledgerdb.fetch(cfg, ledger, event=event, limit=db_limit)
+    if not remote:
+        return list(local_rows)
+    seen, out = set(), []
+    for row in list(local_rows) + list(remote):
+        if not isinstance(row, dict):
+            continue
+        key = ledgerdb.row_key(ledger, row)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    out.sort(key=lambda r: str(r.get("ts") or ""))
+    return out
+
+
+def _normalize_round_row(row):
+    """补齐 ranked/first（历史行没有 first 时用新解析器从 blob 重算）。"""
+    ranked = row.get("ranked") or []
+    if not row.get("first") or not ranked:
+        ranked = parse_liujie_board(row.get("blob") or "") or ranked
+        row["ranked"] = ranked
+    if not row.get("first"):
+        row["first"] = board_first(ranked)
+        row["first_recovered"] = bool(row["first"])
+    return row
+
+
+def read_liujie_rounds(cfg, limit=200):
+    """读争霸每场榜单存档（本地 liujie.jsonl + 共享库），新的在前。
+
+    旧行没有 first 字段时，用新解析器从 blob 补算（历史记录也能在控制台看到榜首）。
+    坏行跳过，文件不存在也照读共享库；同一个库连不上就只读本地。
+    库里可能有主机和两台 VM 各存的一份同一张榜：按「自然日+榜单指纹」再合一次，
+    一张榜只出一行（保留最新 ts 那条），否则控制台会出现 3 份重复场次。
+    """
+    path = os.path.join(cfg.state_dir, "liujie.jsonl")
+    rows = []
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(row, dict) and row.get("event") == "round":
+                        rows.append(row)
+        except OSError:
+            rows = []
+    rows = _merge_ledger_rows(cfg, "liujie", rows, event="round")
+
+    out, pos = [], {}
+    for row in rows:
+        row = _normalize_round_row(row)
+        ranked = row.get("ranked") or []
+        # 同一张榜（同一天、同积分序列）只留一条；榜单读不出时按 ts 当唯一键
+        key = (str(row.get("ts") or "")[:10],
+               board_signature(ranked) if ranked else str(row.get("ts") or ""))
+        if key in pos:
+            out[pos[key]] = row
+            continue
+        pos[key] = len(out)
+        out.append(row)
+    out.reverse()
+    return out[:max(0, int(limit))]
+
+
+def liujie_last_winner(state, cfg=None):
+    """最近一场榜单的第一名单字（神/佛/道/巫/妖/龙），读不出返回 None。
+
+    优先 state.liujie_last_winner；兼容旧 state.liujie_last.ranked[0]；
+    state 为空（服务重启/台账先于 state 写入）时，回退读 liujie.jsonl 最近一场。
+    """
+    data = (getattr(state, "data", None) if state is not None else None) or {}
+    w = data.get("liujie_last_winner") or {}
+    if w.get("faction") in FACTION_FULL:
+        return w["faction"]
+    ranked = (data.get("liujie_last") or {}).get("ranked") or []
+    if ranked and ranked[0].get("faction") in FACTION_FULL:
+        return ranked[0]["faction"]
+    if cfg is not None:
+        for row in read_liujie_rounds(cfg, limit=30):
+            f = (row.get("first") or {}).get("faction")
+            if f in FACTION_FULL:
+                return f
+    return None
+
+
+# 官方阵营全称（指令查询 2026-11-22 第 2 条 + 榜单实测）。
+# 佛/道/巫 是「教」不是「族」；这个值同时用于拼「应援X#金额」指令，写错指令直接失效。
+FACTION_FULL = {"神": "神族", "佛": "佛教", "道": "道教", "巫": "巫教", "妖": "妖族", "龙": "龙族"}
+
+
+def normalize_faction_name(name):
+    """把历史台账/旧 state 里的「佛族/道族/巫族」统一显示成官方名；已是官方名或读不出则原样返回。"""
+    if not name:
+        return name
+    s = str(name).strip()
+    return FACTION_FULL.get(s[:1], s)
+
+
+# ---- 应援选阵营策略（用户 2026-11-25：多种策略按近期胜率自动切换）----
+# follow ：直接押上一场「六界榜单」第 1 名（冠军常延续 2~3 场）。
+# avoid  ：旧规则，硬排除上一场第 1 名（skip_last_winner=true 的行为）。
+# off    ：不做任何榜首调整，交给打分/实时榜随机。
+# predict：确定性打分（夺冠热度 + 久未夺冠轮转 + 上期 2/3 名），不看榜首。
+# auto   ：按台账近期胜率从策略池（follow/avoid/off/predict）择优，样本不足回退。
+# 控制台可即时切换（存 state.json 的 liujie_strategy），清空则回退 config.yaml。
+LIUJIE_STRATEGIES = ("follow", "avoid", "off", "predict", "auto", "adaptive")
+# auto 择优的候选池（不含 auto 自身）。
+LIUJIE_PICK_STRATEGIES = ("follow", "avoid", "off", "predict")
+# 争霸返还倍率（用户 2026-11-24 统计「赢了多少金币」）：游戏指令说明原文
+# 「仅第 1 名阵营返还个人应援金币 ×5，其余名次无奖励」。config 可覆盖
+# （liujie.reward_multiplier），台账 result 事件同时记 refund 与实际倍率。
+LIUJIE_REFUND_X = 5.0
+
+
+def _read_liujie_events(cfg):
+    """读争霸全部事件行（本地 liujie.jsonl + 共享库）；坏行跳过。
+
+    local 与远端按行内容指纹去重，顺序按 ts 升序——策略统计/连庄判定都依赖
+    时间顺序，混着本地与 VM 的行时不能按「先本地后远端」直接拼。
+    """
+    path = os.path.join(cfg.state_dir, "liujie.jsonl")
+    rows = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        rows.append(row)
+                except (ValueError, TypeError):
+                    continue
+    return _merge_ledger_rows(cfg, "liujie", rows)
+
+
+def _liujie_event_strategy(row, day_strategy):
+    """推断某条台账用的是哪种策略：优先 bet.effective（2026-11-27 起记录真正执行
+    的打法），其次 bet.strategy / row.strategy（新台账），再按当日押注事件类型回推
+    （兼容老台账没有策略字段）：
+    follow_winner→follow，support_board_pick→off，peer_avoid→predict。"""
+    bet = row.get("bet") or {}
+    val = str(bet.get("effective") or bet.get("strategy")
+              or row.get("strategy") or "").strip().lower()
+    if val in LIUJIE_PICK_STRATEGIES:
+        return val
+    ev = row.get("event")
+    if ev == "follow_winner":
+        return "follow"
+    if ev == "support_board_pick":
+        return "off"
+    if ev == "peer_avoid":
+        return "predict"
+    return day_strategy.get(str(row.get("ts") or "")[:10])
+
+
+def liujie_outcomes(cfg):
+    """按时间顺序返回 [(ts, seq, strategy, outcome)]，供胜率统计和连输判定共用。
+
+    数据源（liujie.jsonl + 共享库合并行）：
+      - result 事件：21 点后官方结算场，权威胜负（带 refund 口径）。
+      - round 事件：白天每场榜单有押注阵营(bet.faction)与该场冠军(first.faction)，
+        可直接判胜负；带 scored 的 round 已随同场 result 计分，跳过以免重复。
+    策略归属：优先 bet.strategy（新台账），老台账按当天押注事件回推。
+    """
+    rows = _read_liujie_events(cfg)
+    day_strategy = {}
+    for row in rows:
+        ev = row.get("event")
+        day = str(row.get("ts") or "")[:10]
+        if ev in ("follow_winner", "support_board_pick", "peer_avoid"):
+            s = _liujie_event_strategy(row, {})
+            if s and day:
+                day_strategy[day] = s          # 当天多场取最后一笔押注的策略
+
+    samples = []  # (ts, seq, strategy, outcome)
+    seq = 0
+    stat_keys = set(LIUJIE_PICK_STRATEGIES)
+    for row in rows:
+        ev = row.get("event")
+        ts = str(row.get("ts") or "")
+        if ev == "result":
+            s = _liujie_event_strategy(row, day_strategy)
+            outcome = row.get("result")
+            if s in stat_keys and outcome in ("win", "lose"):
+                samples.append((ts, seq, s, outcome))
+                seq += 1
+        elif ev == "round" and row.get("scored") not in ("win", "lose"):
+            bet = row.get("bet") or {}
+            first = row.get("first") or {}
+            bf, ff = bet.get("faction"), first.get("faction")
+            if bf in FACTION_FULL and ff in FACTION_FULL:
+                s = _liujie_event_strategy(row, day_strategy)
+                if s in stat_keys:
+                    samples.append((ts, seq, s, "win" if bf == ff else "lose"))
+                    seq += 1
+    samples.sort(key=lambda x: (x[0], x[1]))
+    return samples
+
+
+def liujie_strategy_stats(cfg, state=None, window=None):
+    """统计各策略近 window 场胜负，供 auto 择优。
+
+    返回 {strategy: {wins, losses, n, rate}}，rate 为胜率 0~1。
+    """
+    lj = cfg.liujie or {}
+    window = int(window or lj.get("auto_window") or 20)
+    stats = {s: {"wins": 0, "losses": 0, "n": 0, "rate": 0.0} for s in LIUJIE_PICK_STRATEGIES}
+    for _, _, s, outcome in liujie_outcomes(cfg)[-window:]:
+        stats[s]["wins" if outcome == "win" else "losses"] += 1
+        stats[s]["n"] += 1
+    for d in stats.values():
+        d["rate"] = round(d["wins"] * 1.0 / d["n"], 3) if d["n"] else 0.0
+    return stats
+
+
+def liujie_auto_pick(cfg, state=None):
+    """auto：按近期胜率从策略池择优；样本不足（默认每策略 2 场）回退 auto_fallback。
+    并列时取样本多者，再并列按策略池顺序。"""
+    lj = cfg.liujie or {}
+    pool = [s for s in (lj.get("auto_pool") or LIUJIE_PICK_STRATEGIES)
+            if s in LIUJIE_PICK_STRATEGIES]
+    min_samples = int(lj.get("auto_min_samples") or 2)
+    stats = liujie_strategy_stats(cfg, state)
+    eligible = [(s, stats[s]) for s in pool if stats[s]["n"] >= min_samples]
+    if not eligible:
+        return str(lj.get("auto_fallback") or "follow")
+    best = max(eligible, key=lambda x: (x[1]["rate"], x[1]["n"], -pool.index(x[0])))
+    return best[0]
+
+
+def liujie_strategy(cfg, state=None, resolve_auto=True):
+    """本场实际执行的策略。auto 会解析成具体策略名（follow/avoid/off/predict），
+    让 predict_next_support 等调用方无需改动；resolve_auto=False 时原样返回 auto
+    （供控制台显示配置值）。
+
+    优先级：控制台覆盖（state.liujie_strategy）→ config liujie.strategy →
+    旧键 skip_last_winner（true→avoid，false→off）。读不出/写错按 avoid 兜底。
+    """
+    data = (getattr(state, "data", None) if state is not None else None) or {}
+    val = str(data.get("liujie_strategy") or "").strip().lower()
+    if val not in LIUJIE_STRATEGIES:
+        val = str((cfg.liujie or {}).get("strategy") or "").strip().lower()
+    if val == "auto":
+        return liujie_auto_pick(cfg, state) if resolve_auto else "auto"
+    if val in LIUJIE_STRATEGIES:
+        return val
+    return "avoid" if (cfg.liujie or {}).get("skip_last_winner", True) is not False else "off"
+
+
+def liujie_loss_streak(cfg):
+    """尾部连续输的场数 + 最近一场输时用的策略。
+
+    从合并台账算（本地 + 三台 VM 共享库），不需要额外 state 键，也不会因某台
+    离线漏算；赢一场立即清零。返回 (streak, last_lose_strategy)。
+    """
+    streak = 0
+    last_strategy = None
+    for _, _, strategy, outcome in reversed(liujie_outcomes(cfg)):
+        if outcome != "lose":
+            break
+        streak += 1
+        if last_strategy is None:      # reversed 先遇到的是最近一场输
+            last_strategy = strategy
+    return streak, last_strategy
+
+
+def liujie_loss_switch(cfg, strategy=None):
+    """连输动态切换策略（用户 2026-11-26，2026-11-27 按回测收紧）。
+
+    仅对动态策略 adaptive/auto 生效；fixed 策略（follow/avoid/off/predict）是用户
+    显式选择，不擅自覆盖（VM 故意固定 avoid 和 Mac 错开押注）。
+
+    2026-11-27 按 11-26 台账改：原「连输 2 场就按池顺序切一格」在昨天切了三次
+    （predict→off→avoid），越切越差——切到 avoid 那次正是全天最差策略（回测 9%）。
+    现在：① 阈值默认抬到 4 场，别刚输两场就乱动；② 池里默认不含 avoid；
+    ③ 切换目标取池内近期胜率最高者（有样本时），不再机械轮转。
+    赢一场自动回到原策略。
+
+    返回 {"active", "streak", "effective", "reason"}。
+    """
+    lj = cfg.liujie or {}
+    threshold = int(lj.get("loss_switch_after") or 0)
+    if strategy not in ("adaptive", "auto") or threshold <= 0:
+        return {"active": False, "streak": 0, "effective": strategy, "reason": ""}
+    streak, last_strategy = liujie_loss_streak(cfg)
+    if streak < threshold:
+        return {"active": False, "streak": streak, "effective": strategy, "reason": ""}
+    pool = [s for s in (lj.get("loss_switch_pool") or
+                        ("predict", "follow", "off"))
+            if s in LIUJIE_PICK_STRATEGIES]
+    if not pool:
+        return {"active": False, "streak": streak, "effective": strategy, "reason": ""}
+    # 优先切到池内近期「有正胜率」的最高者；样本不足或全是 0 胜再按池顺序轮转
+    # （避免把「最近两场都输的那个策略」再选回来）
+    stats = liujie_strategy_stats(cfg)
+    min_n = int(lj.get("auto_min_samples") or 2)
+    eligible = [(s, stats[s]) for s in pool
+                if s != last_strategy and stats[s]["n"] >= min_n
+                and stats[s]["rate"] > 0]
+    if eligible:
+        effective = max(eligible, key=lambda x: (x[1]["rate"], x[1]["n"],
+                                                 -pool.index(x[0])))[0]
+        why = "连输%d场→切%s(近%d场胜率%.0f%%)" % (
+            streak, effective, stats[effective]["n"],
+            stats[effective]["rate"] * 100)
+    else:
+        idx = (pool.index(last_strategy) + 1) % len(pool) if last_strategy in pool else 0
+        effective = pool[idx]
+        why = "连输%d场→切换%s" % (streak, effective)
+    return {"active": True, "streak": streak, "effective": effective, "reason": why}
+
+
+def liujie_regime(cfg, state=None, rounds=None, limit=None, streak_need=None):
+    """判断当前处于「连庄期」还是「轮转期」（用户 2026-11-25 选的轮转自适应依据）。
+
+    取最近 limit 场冠军（新的在前）：若开头有连续 streak_need 场相同冠军 → 连庄期，
+    此时跟榜首（follow）合理；否则视为轮转期 → 走 predict 打分（日内主导）。
+
+    2026-11-27 回测改：轮转期原先「避开上场榜首」是错的——11-20~11-26 共 22 场，
+    硬排除榜首命中 2 场（9%），跟随 6 场（27%），日内主导 9 场（41%）。因为榜单
+    冠军有明显惯性（冠军常延续 2~3 场，11-23 佛 3/3、11-26 道 4/6），排除榜首
+    等于系统性地押「非冠军」。轮转期现在交给 predict 打分（日内夺冠次数权重最高）。
+    样本不足（<streak_need 场）按连庄期处理，保持旧的跟随行为不突然改变。
+
+    返回 {"regime": "streak"/"rotation"/"unknown", "streak": n,
+          "winners": [...], "effective": "follow"/"predict"}。
+    """
+    lj = cfg.liujie or {}
+    limit = int(limit or lj.get("adaptive_window") or 6)
+    streak_need = int(streak_need or lj.get("adaptive_streak") or 2)
+    if rounds is None:
+        rounds = read_liujie_rounds(cfg, limit=limit)
+    winners = []
+    for row in rounds:
+        f = (row.get("first") or {}).get("faction")
+        if f in FACTION_FULL:
+            winners.append(f)
+        if len(winners) >= limit:
+            break
+    if len(winners) < streak_need:
+        return {"regime": "unknown", "streak": 0, "winners": winners, "effective": "follow"}
+    streak = 1
+    for w in winners[1:]:
+        if w == winners[0]:
+            streak += 1
+        else:
+            break
+    regime = "streak" if streak >= streak_need else "rotation"
+    # 轮转期不再走 avoid（2026-11-27 按回测改）：11-20~11-26 共 22 场，硬排除上场
+    # 榜首只中 2 场（9%），盲目跟随 6 场（27%），日内主导 9 场（41%）。轮转期改走
+    # predict 打分，由「今日已夺冠次数」主导选阵营，允许继续押上场榜首。
+    return {"regime": regime, "streak": streak, "winners": winners,
+            "effective": "follow" if regime == "streak" else "predict"}
+
+
+# ---- 跨机对家阵营：VM 押过的组，Mac 不碰（用户 2026-11-23）----
+# 同一游戏两台在跑（Mac + VMware 里的 Windows）。押同一阵营等于浪费一份本金，
+# 所以分工：Windows 端（VM）押完把当日阵营写进 VMware 共享目录的
+# windows/.wxmacro/liujie_peer.json，Mac 端每场应援前读它，把对家已经押过的
+# 阵营从预测里剔掉，改押剩下的最高分。写入/读取由各自 config.yaml 决定：
+#   VM（windows/config.yaml）publish_peer: true
+#   Mac（config.yaml）       avoid_peer: true
+# 文件只记当天（date 字段），跨天自动失效；VM 写不进共享目录就只记本地台账，
+# Mac 读不到就退回原规则——任何一端出问题都不会把应援卡死。
+PEER_BET_FILE = "liujie_peer.json"
+# VMware 共享目录里本项目的相对位置候选（2026-11-24 两台 VM + 项目改名后）。
+# 两台 VM 可能从不同的共享位置启动，Mac 也可能把项目放在 Qoder 或 黑神话 下；
+# 依次探测，谁存在用谁。bat 里同步/诊断同样按这个候选列表找源。
+PEER_SHARE_RELS = (
+    os.path.join("Qoder", "2026-11-18", "e1ddaa13", "wechat-macro", "windows"),
+    os.path.join("黑神话", "wechat-macro", "windows"),
+)
+# 兼容旧代码里可能引用的单值
+PEER_SHARE_REL = PEER_SHARE_RELS[0]
+
+
+def peer_enabled(cfg):
+    """Mac 端是否开启「避开对家」：liujie.avoid_peer。"""
+    return (cfg.liujie or {}).get("avoid_peer", False) is True
+
+
+def peer_publish_enabled(cfg):
+    """VM 端是否把当日押注写进共享目录：liujie.publish_peer。"""
+    return (cfg.liujie or {}).get("publish_peer", False) is True
+
+
+def peer_side(cfg):
+    """本机在对家台账里的身份（默认 vm，第二台 VM 配 vm2）。
+
+    两台 VM 同时多开时，各自写 liujie_peer_<side>.json，互不覆盖；
+    Mac 端读所有文件合并。默认 vm 仍写 liujie_peer.json（向后兼容旧部署）。
+
+    优先级：环境变量 WXMACRO_PEER_SIDE > config liujie.peer_side > "vm"。
+    两台 VM 共用一份 config.yaml（从共享目录同步），所以第二台用环境变量区分，
+    不必改共享配置（改了会被第一台同步过去）。
+    """
+    env = str(os.environ.get("WXMACRO_PEER_SIDE") or "").strip()
+    return env or str((cfg.liujie or {}).get("peer_side") or "vm").strip() or "vm"
+
+
+def peer_file_name(cfg):
+    """本机要写的台账文件名：vm → liujie_peer.json，vm2 → liujie_peer_vm2.json。"""
+    side = peer_side(cfg)
+    return PEER_BET_FILE if side == "vm" else "liujie_peer_%s.json" % side
+
+
+def peer_bet_paths(cfg):
+    """读取方（Mac）要扫描的所有对家台账路径（主台账在前，其余 side 在后）。
+
+    liujie.peer_file 可显式覆盖成单个路径（绝对路径或按项目根的相对路径），
+    此时只扫这一个文件，便于测试/特殊部署。
+    """
+    rel = str((cfg.liujie or {}).get("peer_file") or "").strip()
+    root = os.path.dirname(os.path.abspath(cfg.state_dir))
+    if rel:
+        p = rel if os.path.isabs(rel) else os.path.join(root, rel)
+        return [p]
+    d = os.path.join(root, "windows", ".wxmacro")
+    # 默认台账（第一台 vm）在前，保持历史顺序稳定；其余 side 追加在后。
+    paths = [os.path.join(d, PEER_BET_FILE)]
+    for s in ((cfg.liujie or {}).get("peer_sides") or []):
+        s = str(s).strip()
+        if s and s != "vm":
+            paths.append(os.path.join(d, "liujie_peer_%s.json" % s))
+    return paths
+
+
+def peer_bet_path(cfg):
+    """兼容旧接口：返回默认（第一台 vm）台账路径（Mac 读取现在走 peer_bet_paths 合并）。"""
+    return peer_bet_paths(cfg)[0]
+
+
+def peer_write_dir(cfg):
+    """写入方（VM）的目标目录：VMware 共享目录里 windows/.wxmacro。
+
+    依次尝试 WXMACRO_PEER_DIR（bat 里显式给）、WXMACRO_SHARE_SRC\\.wxmacro
+    （同步脚本发现的共享源）、\\\\vmware-host\\Shared Folders\\*\\<各候选路径>\\.wxmacro。
+    都找不到返回 None：宁可不写，也不往本地镜像里写一份 Mac 永远读不到的文件。
+    """
+    env = os.environ.get("WXMACRO_PEER_DIR")
+    if env:
+        return env
+    src = os.environ.get("WXMACRO_SHARE_SRC")
+    if src:
+        return os.path.join(src, ".wxmacro")
+    if os.name != "nt":
+        return None
+    try:
+        import glob as _glob
+        for base in _glob.glob(os.path.join("\\\\vmware-host\\Shared Folders", "*")):
+            for rel in PEER_SHARE_RELS:
+                shared = os.path.join(base, rel)
+                if os.path.isdir(shared):
+                    return os.path.join(shared, ".wxmacro")
+    except Exception:
+        return None
+    return None
+
+
+def read_peer_bets(cfg, now=None):
+    """读所有对家（多台 VM）当日押注台账并合并。
+
+    2026-11-24：用户两台 VM 同时多开，每台写自己的 liujie_peer_<side>.json。
+    这里扫描所有台账（配置 peer_sides + 磁盘上实际存在的 liujie_peer_*.json），
+    合并当天的 bets，factions 按押注先后去重。
+
+    返回 {path, exists, date, side, bets, factions, stale, peers}：
+    - factions 是所有对家押过的阵营（单字、去重）；
+    - peers 是每台对家的详情 [{side, date, bets, factions, stale, path}]；
+    - 全部不存在 → exists=False；全部过期 → stale=True；部分过期只算今天的；
+    - path 保留主台账路径（控制台展示用），新接口看 peers。
+    """
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+
+    paths = list(peer_bet_paths(cfg))
+    # 默认台账（第一台 vm）在前；自动发现磁盘上额外的 liujie_peer_<side>.json
+    # （第二台 VM 可能没在 Mac 配置里登记）
+    default_path = paths[0]
+    try:
+        import glob as _glob
+        d = os.path.dirname(default_path)
+        for p in _glob.glob(os.path.join(_glob.escape(d), "liujie_peer_*.json")):
+            if p not in paths:
+                paths.append(p)
+    except Exception:
+        pass
+
+    out = {"path": default_path, "exists": False, "date": None, "side": None,
+           "bets": [], "factions": [], "stale": False, "peers": []}
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        out["exists"] = True
+        side = str(data.get("side") or "vm")
+        fresh = data.get("date") == today
+        row_bets = [b for b in (data.get("bets") or []) if isinstance(b, dict)
+                    and b.get("faction") in FACTION_FULL] if fresh else []
+        row_factions = []
+        for b in row_bets:
+            if b["faction"] not in row_factions:
+                row_factions.append(b["faction"])
+        out["peers"].append({
+            "side": side, "date": data.get("date"), "path": path,
+            "bets": row_bets, "factions": row_factions, "stale": not fresh,
+        })
+        if fresh:
+            out["date"] = today
+            out["bets"].extend(row_bets)
+            for f in row_factions:
+                if f not in out["factions"]:
+                    out["factions"].append(f)
+        else:
+            out["stale"] = True
+    # 2026-11-26：共享库里的当日押注（除本机实例外）并进来。
+    # 共享目录没挂上/VM 没写文件时，这一步仍能看到 VM 押了什么；文件里已经有
+    # 同 slot 同阵营的就不再重复计一次。
+    for bet in ledgerdb.liujie_bets(cfg, today, exclude_instance=ledgerdb.instance_name(cfg)):
+        side = str(bet.get("side") or "db")
+        faction = bet.get("faction")
+        if faction not in FACTION_FULL:
+            continue
+        peer = next((p for p in out["peers"] if p["side"] == side), None)
+        if peer is None:
+            peer = {"side": side, "date": today, "path": "db",
+                    "bets": [], "factions": [], "stale": False}
+            out["peers"].append(peer)
+        if any(b.get("slot") == bet.get("slot") and b.get("faction") == faction
+               for b in peer["bets"]):
+            continue
+        row = {"faction": faction, "name": FACTION_FULL[faction],
+               "amount": bet.get("amount"), "slot": bet.get("slot"),
+               "at": bet.get("at"), "source": "db"}
+        peer["bets"].append(row)
+        out["bets"].append(row)
+        if faction not in peer["factions"]:
+            peer["factions"].append(faction)
+        if faction not in out["factions"]:
+            out["factions"].append(faction)
+        out["exists"] = True
+        out["date"] = today
+        out["stale"] = False
+    # 有一台是今天的就不算整体过期（旧单 VM 用例依赖 stale 只在全过期时为 True）
+    if out["peers"] and any(not p["stale"] for p in out["peers"]):
+        out["stale"] = False
+    return out
+
+
+def peer_excluded(cfg, now=None):
+    """Mac 端要避开的对家阵营（单字列表）；开关没开或对家今天没押 → []。"""
+    if not peer_enabled(cfg):
+        return []
+    return read_peer_bets(cfg, now)["factions"]
+
+
+def publish_peer_bet(cfg, faction, amount, now=None, slot=None):
+    """押注成功后广播当日阵营。
+
+    2026-11-26 用户：主通道改成共享库（game.liujie_bet）——主机 + 两台 VM 写同一
+    张表，不依赖 VMware 共享目录有没有挂上。共享目录的 json 仍照写（旧部署/共享
+    目录可用时双保险）。两边都失败只记台账，绝不影响发送主流程。
+    返回共享目录路径；只写进数据库时返回 "db"；都没写成功返回 None。
+    """
+    if faction not in FACTION_FULL:
+        return None
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    slot = slot or now.strftime("%H:%M")
+    # 共享库不看 publish_peer 开关：只要 ledger_db 启用它就是新的共享通道
+    db_ok = ledgerdb.liujie_record_bet(cfg, today, slot, faction, amount)
+    if not peer_publish_enabled(cfg):
+        return "db" if db_ok else None
+    d = peer_write_dir(cfg)
+    if not d:
+        record(cfg, "peer_publish_skip", reason="找不到共享目录（WXMACRO_PEER_DIR / WXMACRO_SHARE_SRC / VMware 共享）")
+        return "db" if db_ok else None
+    # 每台 VM 写自己的文件，别和另一台读-改-写同一个（2026-11-24 两台同时多开）
+    side = peer_side(cfg)
+    path = os.path.join(d, peer_file_name(cfg))
+    data = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            old = json.load(fh)
+        if isinstance(old, dict) and old.get("date") == today:
+            data = old
+    except (OSError, ValueError):
+        data = {}
+    if data.get("date") != today:
+        data = {"date": today, "side": side, "bets": []}
+    bets = [b for b in (data.get("bets") or [])
+            if isinstance(b, dict) and b.get("faction") in FACTION_FULL
+            and b.get("slot") != slot]
+    bets.append({"faction": faction, "name": FACTION_FULL[faction],
+                 "amount": int(amount), "at": time.time(), "slot": slot})
+    data["bets"] = bets
+    data["updated"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except OSError as exc:
+        record(cfg, "peer_publish_skip", reason="写共享目录失败：%s" % exc)
+        return None
+    record(cfg, "peer_publish", side=side, faction=faction, name=FACTION_FULL[faction],
+           amount=int(amount), slot=slot, path=path)
+    return path
+
+# ---- 下一场应援：确定性预测 + 金额档位（用户 2026-11-22）----
+# 规则：① 上一场第 1 名一般不会再是下一场第 1 名 → 硬排除；
+#       ② 其余按「历史夺冠热度 + 久未夺冠轮转 + 上场榜单第 2/3 名」打分；
+#       ③ 不掷随机数：控制台每 2 秒刷新，随机预测会一直跳，也没法复盘。
+PREDICT_WINDOW = 20
+
+
+# 押注三档（用户 2026-11-23）：100 万 / 500 万 / 1000 万。
+# 赢一场升一档、输一场降一档，1000 万封顶、100 万保底（一直输就 100 万）。
+STAKE_TIERS = 3
+
+
+def liujie_stake_tier(state=None):
+    """当前押注档位 0/1/2 → 100 万 / 500 万 / 1000 万，持久化在 state.json。
+
+    兼容旧存档：还没有 liujie_stake_tier 时，按旧布尔 liujie_stake_low /
+    liujie_last_result 判定（判输过 → 最低档）；全新状态 → 满档 1000 万。
+    """
+    data = (getattr(state, "data", None) if state is not None else None) or {}
+    raw = data.get("liujie_stake_tier")
+    if raw is None:
+        if data.get("liujie_stake_low") or data.get("liujie_last_result") == "lose":
+            return 0
+        return STAKE_TIERS - 1
+    try:
+        return max(0, min(STAKE_TIERS - 1, int(raw)))
+    except (TypeError, ValueError):
+        return STAKE_TIERS - 1
+
+
+def _next_tier_from(tier, scored):
+    """档位推进的纯函数：赢升一档（封顶）、输直接回 100 万保底。
+
+    单独抽出来给共享库的原子结算用（ledgerdb.liujie_settle 的 next_tier 回调），
+    保证「本地判榜」和「三台并发判榜」走的是同一条阶梯规则。
+    """
+    try:
+        cur = 0 if tier is None else max(0, min(STAKE_TIERS - 1, int(tier)))
+    except (TypeError, ValueError):
+        cur = STAKE_TIERS - 1
+    if scored == "win":
+        return min(STAKE_TIERS - 1, cur + 1)
+    if scored == "lose":
+        return 0
+    return cur
+
+
+def liujie_next_stake_tier(state, scored):
+    """2026-11-25 用户新规：输一场直接回 100 万保底，赢一场升一档。
+
+    100 万 →（赢）500 万 →（再赢）1000 万封顶；中间任何一场输都立刻打回
+    100 万，不再「逐档降」（之前 1000 万输一场只降 500 万，违背用户要的
+    「连输就 100 万」）。判输赢的时点也从每天 21:50 一张榜改到每场榜单。
+    """
+    return _next_tier_from(liujie_stake_tier(state), scored)
+
+
+def _set_stake_tier(state, tier, at=None, save=False):
+    """写本地档位 + 打时间戳（共享库按这个时间戳做 LWW 合并）。"""
+    if state is None:
+        return tier
+    data = getattr(state, "data", None)
+    if data is None:
+        return tier
+    tier = max(0, min(STAKE_TIERS - 1, int(tier)))
+    data["liujie_stake_tier"] = tier
+    data["liujie_stake_tier_at"] = (at or datetime.now().isoformat(timespec="seconds"))
+    data["liujie_stake_low"] = tier < STAKE_TIERS - 1
+    if save:
+        state.save()
+    return tier
+
+
+def sync_liujie_tier(cfg, state=None, now=None):
+    """把共享库里的争霸档位与本地 state 对齐（新者胜），返回当前档位。
+
+    主机和两台 VM 各有一份 state.json，档位原先是各算各的：一台赢了升到
+    500 万、另一台还以为自己在 100 万。现在档位写进 game.shared_state，
+    谁最后改的按时间戳生效；本机时间戳更新（比如刚判完榜还没来得及推库）
+    就反手把本地值推上去。数据库不可用/没启用时原地返回本地档位。
+    """
+    if state is None:
+        return None
+    local = liujie_stake_tier(state)
+    if not ledgerdb.available(cfg):
+        return local
+    got = ledgerdb.liujie_tier(cfg)
+    local_at = str((getattr(state, "data", {}) or {}).get("liujie_stake_tier_at") or "")
+    if not got:
+        # 库里还没有：把本机现值作为初始值推上去（带上时间戳，后续按 LWW 比）
+        ledgerdb.liujie_set_tier(cfg, local,
+                                 at=local_at or datetime.now().isoformat(timespec="seconds"))
+        return local
+    db_at = str(got.get("at") or "")
+    if db_at > local_at:
+        tier = _set_stake_tier(state, got["tier"], at=db_at)
+        if tier != local:
+            record(cfg, "liujie_tier_sync", was=local, now=tier,
+                   by=got.get("by"), at=db_at, why="共享库档位更新")
+        return tier
+    if local_at and local_at > db_at:
+        ledgerdb.liujie_set_tier(cfg, local, at=local_at)
+    return local
+
+
+def liujie_bet_amount(cfg, state=None):
+    """下一场首押金额（用户 2026-11-23 三档阶梯）：
+
+    100 万 → 500 万 → 1000 万；赢一场升一档、输一场降一档，
+    1000 万封顶、100 万保底（连输一直 100 万）。档位写进 state.json，
+    重启不会冲掉。金额取 cfg.liujie 的 bet_after_loss / bet_win_min /
+    bet_default（旧键 bet_min/bet_max 兼容回退）。
+
+    追加应援走 cfg.liujie.append_amount（100 万），不受本档位影响。
+    """
+    lj = cfg.liujie or {}
+    tiers = (
+        int(lj.get("bet_after_loss") or lj.get("bet_min") or 1000000),   # 0: 100 万
+        int(lj.get("bet_win_min") or 5000000),                            # 1: 500 万
+        int(lj.get("bet_default") or lj.get("bet_max") or 10000000),      # 2: 1000 万
+    )
+    return tiers[liujie_stake_tier(state)]
+
+
+def liujie_effective_amount(cfg, state=None, strategy=None, regime=None):
+    """首押金额：严格按胜负档位 100 万 → 500 万 → 1000 万（2026-11-25 用户）。
+
+    输一场归零到 100 万、赢一场升一档、1000 万封顶。strategy/regime 只决定
+    「押哪个阵营」，不再干涉金额——之前 adaptive 轮转期额外降一档会让赢了也
+    停在 100 万，和用户的金额规则冲突。predict_next_support 与 execute_task
+    共用这一处口径。
+    """
+    return liujie_bet_amount(cfg, state)
+
+
+def apply_reply_halt(cfg, state, task, blob, now=None):
+    """回复里出现 halt_on 字样 → 该任务今天停机（用户 2026-11-23）。
+
+    邪族这类世界 boss 一般 15 分钟就被全服打掉，配置的 20:00-20:16 只是上界：
+    回复已经说「已结束 / 已消灭」还继续发「邪族#a」，既打不到还刷屏。
+    命中后写 state.data["task_halt"][name] = 今天，State.due 当天静默跳过，
+    隔天日期不匹配自动失效，下次活动又能正常发。返回命中的关键词（没命中 None）。
+    """
+    keys = [str(k) for k in (task.get("halt_on") or []) if str(k).strip()]
+    if not keys or not blob:
+        return None
+    text = ocr.normalize(blob)
+    hit = next((k for k in keys if k in text), None)
+    if not hit:
+        return None
+    day = (now or datetime.now()).strftime("%Y-%m-%d")
+    state.data.setdefault("task_halt", {})[task["name"]] = day
+    state.save()
+    record(cfg, "task_halt", task=task["name"], keyword=hit,
+           why="回复已显示活动结束，今日不再发")
+    return hit
+
+
+def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, peer=None,
+                         now=None):
+    """确定性预测下一场应援阵营 + 金额，返回可直接展示的 dict。
+
+    不使用随机数；输入是 read_liujie_rounds 的「新的在前」榜单行。
+    peer：对家（VM）今天押过的单字阵营列表；None 时按 liujie.avoid_peer 自己读
+    共享目录台账。剔除对家后仍有候选才真剔（全剔光就退回原榜单，宁可撞也不空）。
+    now：判定「今日已结算场次」用（日内主导权重），默认取本机当前时间。
+    返回 faction/name/amount/command/exclude/reason/scores/stats/stake_low/peer。
+    """
+    lj = cfg.liujie or {}
+    # 三台共用一份档位（2026-11-26）：下注前先跟共享库对齐，避免本机拿旧档位
+    # 押出 100 万而另一台已经升到 1000 万。
+    if state is not None:
+        sync_liujie_tier(cfg, state)
+    rows = rounds if rounds is not None else read_liujie_rounds(cfg, limit=limit)
+    winners = []
+    for row in rows:
+        f = (row.get("first") or {}).get("faction")
+        if f in FACTION_FULL:
+            winners.append(f)
+    data = (getattr(state, "data", None) if state is not None else None) or {}
+    # 上一场榜首（不论策略都要算，follow 要用它、avoid 要排除它）
+    last_winner = liujie_last_winner(state, cfg) if state is not None else (winners[0] if winners else None)
+    if last_winner not in FACTION_FULL:
+        last_winner = winners[0] if winners else None
+    configured_strategy = liujie_strategy(cfg, state, resolve_auto=False)
+    strategy = liujie_strategy(cfg, state)
+    # adaptive：按最近冠军序列判连庄/轮转，映射成 follow（连庄）或 avoid（轮转）
+    regime = None
+    effective = strategy
+    if strategy == "adaptive":
+        regime = liujie_regime(cfg, state=state, rounds=rows, limit=6)
+        effective = regime["effective"]
+    # 连输动态切换优先于冠军连庄/轮转判定；auto 用配置值判资格（解析后的具体
+    # 策略是 follow/avoid 等，会被当成固定策略而错过切换），赢一场自动恢复。
+    loss_switch = liujie_loss_switch(cfg, strategy=configured_strategy)
+    if loss_switch["active"]:
+        effective = loss_switch["effective"]
+    exclude = last_winner if effective == "avoid" else None
+    peer_info = None
+    if peer is None:
+        if peer_enabled(cfg):
+            peer_info = read_peer_bets(cfg)
+            peer = peer_info["factions"]
+        else:
+            peer = []
+    peer_all = [f for f in (peer or []) if f in FACTION_FULL]
+    peer_set = [f for f in peer_all if f != exclude]
+
+    scores = {f: 0.0 for f in FACTION_FULL}
+    for i, f in enumerate(winners):
+        scores[f] += max(0.2, 1.0 - i * 0.05)          # 近期夺冠热度
+    for f in FACTION_FULL:
+        since = next((i for i, w in enumerate(winners) if w == f), len(winners))
+        scores[f] += min(since, 8) * 0.12               # 越久没夺冠越可能轮到
+    last_ranked = (data.get("liujie_last") or {}).get("ranked") or []
+    if not last_ranked and rows:
+        last_ranked = rows[0].get("ranked") or []
+    for idx, r in enumerate(last_ranked[1:3], start=2):
+        f = r.get("faction")
+        if f in scores:
+            scores[f] += 0.8 if idx == 2 else 0.5       # 沿用旧「上期 2/3 名」依据
+    # 日内主导（2026-11-27 按 11-20~11-26 回测加入，最强单信号）：
+    # 同一天冠军高度集中在某一族——11-23 佛教 3/3、11-22 道教 2/2、11-26 道教 4/6，
+    # 而「换了又换」的日子（11-24/11-25）本来就无解。按当天已结算场次的夺冠次数
+    # 加权，回测 22 场命中 9 场（41%），高于跟随榜首 6 场（27%）、排除榜首 2 场（9%）。
+    day_weight = float(lj.get("day_weight", 2.0) or 0)
+    day_counts = {}
+    if day_weight:
+        today = (now or datetime.now()).strftime("%Y-%m-%d")
+        for row in rows:
+            ts = str(row.get("ts") or "")
+            f = (row.get("first") or {}).get("faction")
+            if ts[:10] == today and f in FACTION_FULL:
+                day_counts[f] = day_counts.get(f, 0) + 1
+        for f, k in day_counts.items():
+            scores[f] += k * day_weight
+    fallback = str(lj.get("faction") or "妖族")[:1]
+    if fallback in scores:
+        scores[fallback] += 0.1                         # 无历史时按配置兜底
+    if exclude in scores:
+        if effective == "avoid":
+            scores[exclude] = -1e6                      # 显式选 avoid：仍硬排除榜首
+        else:
+            # 其余策略只轻微减分：冠军有惯性，硬排除等于系统性押非冠军（回测 9%）
+            scores[exclude] -= float(lj.get("avoid_penalty", 0.5) or 0)
+    if effective == "follow" and last_winner in scores:
+        scores[last_winner] += 5.0                      # 跟随榜首：稳定压过其它打分项
+
+    ranked_scores = sorted(((f, s) for f, s in scores.items() if s > -1e6),
+                           key=lambda x: (-x[1], list(FACTION_FULL).index(x[0])))
+    # 对家剔除：只在剔完还有候选时生效，否则保持原榜单（避免无阵营可押）
+    picked_from = ranked_scores
+    if peer_set:
+        trimmed = [x for x in ranked_scores if x[0] not in peer_set]
+        if trimmed:
+            picked_from = trimmed
+        else:
+            peer_set = []
+    if effective == "follow" and last_winner and last_winner not in peer_set:
+        pick = last_winner                              # A：跟随上一场第 1 名
+    else:
+        pick = picked_from[0][0] if picked_from else next(f for f in FACTION_FULL if f != exclude)
+    amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
+    wins = sum(1 for r in rows if r.get("scored") == "win")
+    losses = sum(1 for r in rows if r.get("scored") == "lose")
+    bits = []
+    if loss_switch["active"]:
+        bits.append(loss_switch["reason"])
+    elif strategy == "adaptive":
+        if regime["regime"] == "rotation":
+            bits.append("轮转期(近%d场无连庄)按今日夺冠次数选" % len(regime["winners"]))
+        elif regime["regime"] == "streak":
+            bits.append("连庄期(近%d场同族)跟随榜首" % regime["streak"])
+        else:
+            bits.append("样本不足，暂按跟随榜首")
+    if effective == "follow" and last_winner:
+        if pick == last_winner:
+            bits.append("跟随上场榜首%s" % FACTION_FULL[last_winner])
+        else:
+            bits.append("上场榜首%s被对家压走，改押次优" % FACTION_FULL[last_winner])
+    elif exclude:
+        bits.append("排除上场榜首%s" % FACTION_FULL[exclude])
+    elif strategy == "predict":
+        bits.insert(0, "确定性预测打分")
+    if peer_set:
+        bits.append("避开对家%s" % "、".join(FACTION_FULL[f] for f in peer_set))
+    if len(peer_all) > 1 and not peer_set:
+        bits.append("对家已押满，无法再避")
+    if winners:
+        bits.append("近%d场夺冠热度" % len(winners))
+    if day_counts:
+        best_day = max(day_counts.items(), key=lambda x: (x[1], -list(FACTION_FULL).index(x[0])))
+        bits.append("今日%s已夺冠%d场" % (FACTION_FULL[best_day[0]], best_day[1]))
+    if last_ranked and effective != "follow":
+        bits.append("参考上期2/3名")
+    if not winners:
+        bits.append("暂无历史榜单，按配置兜底")
+    return {
+        "regime": regime["regime"] if regime else None,
+        "effective_strategy": effective,
+        "faction": pick,
+        "name": FACTION_FULL[pick],
+        "amount": amount,
+        "command": "应援%s#%d" % (FACTION_FULL[pick], amount),
+        "strategy": strategy,
+        "follow_winner": FACTION_FULL.get(last_winner, "—") if last_winner else "—",
+        "exclude": exclude,
+        "exclude_name": FACTION_FULL.get(exclude, "—") if exclude else "—",
+        "peer_excluded": [FACTION_FULL[f] for f in peer_set],
+        "peer": peer_info,
+        "reason": "、".join(bits) or "按配置兜底",
+        "scores": [{"name": FACTION_FULL[f], "score": round(s, 2)} for f, s in ranked_scores[:6]],
+        "stats": {"wins": wins, "losses": losses,
+                  "win_rate": round(wins * 100.0 / (wins + losses), 1) if wins + losses else None,
+                  "rounds": len(rows), "sample": len(winners)},
+        "stake_low": liujie_stake_tier(state) < STAKE_TIERS - 1,   # 非满档即降档
+        "stake_tier": liujie_stake_tier(state),
+        "stake_amount": amount,
+        "loss_streak": loss_switch["streak"],
+        "loss_switch": loss_switch["effective"] if loss_switch["active"] else None,
+    }
+
+
+def support_faction_of(text):
+    """「应援妖族#1000000」→ 单字阵营；读不出返回 None。"""
+    m = re.match(r"应援([神佛道巫妖龙])(?:族|教|界|阵营)?#(\d+)", text or "")
+    return m.group(1) if m else None
+
+
+def liujie_support_command(cfg, state):
+    """下一场应援指令（用户 2026-11-23 定稿 A）：
+    - 阵营：strategy=follow 时直接押上一场榜首（用户 2026-11-23 选定）；
+      avoid（旧默认）仍硬排除榜首；off 完全不看榜首。
+      默认走 predict_next_support()；use_prediction=false 回退旧「上期第 2/3 名随机」。
+    - 金额：三档 100/500/1000 万，赢升一档、输降一档，封顶保底；追加另算。
+    返回 (指令, 阵营, 金额)。
+    """
+    lj = cfg.liujie or {}
+    # 下注前对齐共享档位（VM 判榜升档、主机下一场就能用上）
+    sync_liujie_tier(cfg, state)
+    # 配置里若还写着旧名「巫族」，实际指令必须用「巫教」，否则游戏不认
+    fallback_faction = normalize_faction_name(str(lj.get("faction") or "妖族"))
+    # 这里只看 state：生产环境启动时 backfill_liujie_winner 会把台账榜首补进 state；
+    # 预测路径内部自己带 cfg 回退台账，两条路径都不会漏掉榜首。
+    configured_strategy = liujie_strategy(cfg, state, resolve_auto=False)
+    strategy = liujie_strategy(cfg, state)
+    effective = strategy
+    if strategy == "adaptive":
+        effective = liujie_regime(cfg, state=state)["effective"]
+    loss_switch = liujie_loss_switch(cfg, strategy=configured_strategy)
+    if loss_switch["active"]:
+        effective = loss_switch["effective"]
+    winner = liujie_last_winner(state) if effective == "avoid" else None
+    amount = liujie_bet_amount(cfg, state)
+    peer_set = peer_excluded(cfg)
+
+    if lj.get("use_prediction", True) is not False:
+        pred = predict_next_support(cfg, state, peer=peer_set)
+        return pred["command"], pred["name"], pred["amount"]
+    last = (state.data.get("liujie_last") or {}) if state is not None else {}
+    ranked = last.get("ranked") or []
+    faction = fallback_faction
+    if effective == "follow":
+        # 老随机路径也遵守 A：直接跟上一场榜首（对家押走了才退次优）
+        follow = liujie_last_winner(state) or (ranked[0].get("faction") if ranked else None)
+        if follow in FACTION_FULL and follow not in peer_set:
+            return "应援%s#%d" % (FACTION_FULL[follow], amount), FACTION_FULL[follow], amount
+    candidates = [r.get("faction") for r in ranked[1:3] if r.get("faction") in FACTION_FULL]
+    if winner:
+        candidates = [f for f in candidates if f != winner]
+    if peer_set:
+        # 旧随机策略也要避开对家（VM）今天押过的组
+        avoid_peer = [f for f in candidates if f not in peer_set]
+        candidates = avoid_peer or candidates
+        if faction[:1] in peer_set:
+            faction = FACTION_FULL[candidates[0]] if candidates else faction
+    if len(ranked) >= 3 and candidates:
+        faction = FACTION_FULL[random.choice(candidates)]
+    if (winner and faction[:1] == winner) or (peer_set and faction[:1] in peer_set):
+        # 双保险：预测/兜底算出榜首或对家阵营时，从其余组里换一个
+        others = [f for f in FACTION_FULL if f != winner and f not in peer_set]
+        if not others:
+            others = [f for f in FACTION_FULL if f != winner]
+        faction = FACTION_FULL[random.choice(others)]
+    return "应援%s#%d" % (faction, amount), faction, amount
+
+
+def backfill_liujie_winner(cfg, state):
+    """服务重启后 state 里没记过榜首时，从 liujie.jsonl 最近一场补上（幂等）。
+
+    旧版解析器读不出「23.20亿」这种积分，历史台账里 ranked 全是空；
+    新版 read_liujie_rounds 会从 blob 重算，让重启后的第一场应援也能排除榜首。
+    """
+    data = getattr(state, "data", None)
+    if data is None:
+        return None
+    if (data.get("liujie_last_winner") or {}).get("faction") in FACTION_FULL:
+        return None
+    ranked = (data.get("liujie_last") or {}).get("ranked") or []
+    if ranked and ranked[0].get("faction") in FACTION_FULL:
+        return None  # 旧 state 有排名，liujie_last_winner() 已能从 ranked[0] 取到
+    for row in read_liujie_rounds(cfg, limit=30):
+        first = row.get("first") or {}
+        if first.get("faction") in FACTION_FULL:
+            ts = str(row.get("ts") or "")
+            state.data["liujie_last_winner"] = {
+                "faction": first["faction"],
+                "name": FACTION_FULL[first["faction"]],
+                "score": first.get("score"),
+                "ts": ts,
+                "date": ts[:10],
+                "source": "ledger",
+            }
+            if not ranked:
+                # 完整排名也一起补：重启后第一场应援就能按第 2/3 名选阵营，
+                # 而不是只能退回固定兜底阵营
+                state.data["liujie_last"] = {
+                    "date": ts[:10],
+                    "ranked": row.get("ranked") or [],
+                    "first": first,
+                    "source": "ledger",
+                }
+            state.save()
+            record(cfg, "liujie_winner_backfill", faction=first["faction"], ts=ts)
+            return first
+    return None
+
+
+def parse_support_reply(blob):
+    """「我的阵营」回复 → supported / unsupported / None（读不出）。
+
+    官方说明：已应援显示本轮应援阵营与累计金币；未应援本轮则提示未应援。
+    用户 2026-11-20 补充：回复里显示「应援」（已应援）就不用再应援。
+    读不出返回 None：应援可追加不可换阵，宁可漏押一天也不双押。
+    """
+    if not blob:
+        return None
+    compact = blob.replace(" ", "")
+    if "未应援" in compact or "末应援" in compact:  # 末=未 的 OCR 容错
+        return "unsupported"
+    if "已应援" in compact or "己应援" in compact:  # 己=已 的 OCR 容错
+        return "supported"
+    if "应援" in compact and ("阵营" in compact or "累计" in compact or "金币" in compact):
+        return "supported"
+    return None
+
+
+SUPPORT_CUM_RE = re.compile(r"累计应援金币[：:]?\s*(\d[\d,]*(?:\.\d+)?)\s*([万亿])?")
+
+
+def parse_support_cumulative(blob):
+    """「我的阵营」→ 本次累计应援金币（int）；读不出返回 None。
+
+    只读核对用：日志里出现过「应援巫族#10000000」被记为 sent，但游戏是否真的收下
+    无从判断。把游戏自己的累计数记进台账，就能看出那笔钱有没有到账，不写 state。
+    """
+    if not blob:
+        return None
+    m = SUPPORT_CUM_RE.search(blob.replace(" ", ""))
+    if not m:
+        return None
+    n = float(m.group(1).replace(",", ""))
+    return int(n * {"万": 10000, "亿": 100000000}.get(m.group(2), 1))
+
+
+def parse_support_faction(blob):
+    """已应援回复里解析已押阵营单字（神/佛/道/巫/妖/龙），读不出返回 None。
+
+    可追加不可换阵：追加必须押同一阵营，解析不出宁可不追加。
+    优先锚「阵营:」后面的字（实测「当前所属阵营:未应援」格式），
+    读不到再取第一个阵营词（容错 OCR 丢冒号）。
+    """
+    if not blob:
+        return None
+    compact = blob.replace(" ", "")
+    m = re.search(r"阵营[：:]?([神佛道巫妖龙])", compact)
+    if m:
+        return m.group(1)
+    m = FACTION_RE.search(compact)
+    return m.group(1) if m else None
+
+
+def in_time_spans(spans, now=None):
+    """HH:MM 时段列表（如 ["08:00-22:50"]）是否包含当前时刻；支持跨零点。"""
+    now = now or datetime.now()
+    minutes = now.hour * 60 + now.minute
+    for span in spans or []:
+        start, end = span.split("-")
+        s, e = safety.parse_hhmm(start), safety.parse_hhmm(end)
+        if s <= e:
+            if s <= minutes < e:
+                return span
+        elif minutes >= s or minutes < e:
+            return span
+    return None
+
+
+def snapshot(cfg, win, tag):
+    day = datetime.now().strftime("%Y%m%d")
+    out_dir = os.path.join(cfg.state_dir, "shots", day)
+    os.makedirs(out_dir, exist_ok=True)
+    name = "%s-%s.png" % (datetime.now().strftime("%H%M%S"), tag)
+    path = os.path.join(out_dir, name)
+    capture.save_png(capture.capture(win), path)
+    return path
+
+
+def prepare(cfg, state, pin=True):
+    """取窗口也走同一把轮转锁：pin_window / Dock 还原会移动窗口、抢前台，
+    不能和另一个任务正在进行的截图、点击、读回复交错。锁可重入，已经在
+    事务里调用 prepare 的路径（秘境 _type 等）不受影响。"""
+    with act.SEND_LOCK:
+        return _prepare_unlocked(cfg, state, pin)
+
+
+def _prepare_unlocked(cfg, state, pin=True):
+    try:
+        win = capture.find_window(cfg)
+    except capture.WindowNotFound:
+        if not cfg.window.get("restore_if_minimized", True):
+            raise
+        aliases = capture.owner_aliases(cfg)
+        if capture.find_offscreen_twin(aliases) is None:
+            raise
+        ok, msg = capture.restore_via_dock(aliases)
+        record(cfg, "restore_window", ok=ok, detail=msg)
+        if not ok:
+            raise
+        time.sleep(0.8)
+        win = capture.find_window(cfg)
+    img = capture.capture(win)
+    scale = capture.pixel_scale(win, img)
+    rect = cfg.window.get("pin_rect")
+    if pin and rect:
+        ok, msg = capture.pin_window(win, rect)
+        if not ok:
+            record(cfg, "pin_skipped", reason=msg)
+        win = capture.find_window(cfg)
+        img = capture.capture(win)
+        scale = capture.pixel_scale(win, img)
+    # 会话列表宽度是固定点数，窗口宽度和量 regions 时差太多会让比例失真
+    if rect and win.width and abs(win.width - float(rect["width"])) / float(rect["width"]) > 0.05:
+        record(
+            cfg,
+            "geometry_drift",
+            width=win.width,
+            expected=rect["width"],
+            hint="窗口宽度和 pin_rect 差超过 5%%，regions 比例可能错位；授予辅助功能权限让 pin 生效，或重新量 regions。",
+        )
+    return win, img, scale
+
+
+def task_command(cfg, task, state=None):
+    if task.get("liujie_action") == "support":
+        if state is not None:
+            text, _, _ = liujie_support_command(cfg, state)
+            return text
+        lj = cfg.liujie
+        return "应援%s#%d" % (normalize_faction_name(lj.get("faction", "妖族")),
+                             int(lj.get("amount", 1000000)))
+    return task["command"]
+
+
+def effective_tasks(cfg, state):
+    """config 任务 × 网页控制台覆盖（enabled 开关、at 时间、slots 等）合并后的任务表。"""
+    overrides = state.data.get("task_cfg") or {}
+    out = []
+    for task in cfg.tasks:
+        t = dict(task)
+        ov = overrides.get(task["name"]) or {}
+        t["enabled"] = bool(ov.get("enabled", task.get("enabled", True)))
+        t["at_override"] = "at" in ov
+        if t["at_override"]:
+            t["at"] = [str(x) for x in (ov.get("at") or [])]
+        t["slots"] = ov.get("slots")  # 阵法升级槽位顺序覆盖；None=没覆盖，回退 config
+        # 一键觉醒阵灵的页面覆盖（序号/数量/库存/进度阈值）；None=回退 config
+        for key in ("awaken_slots", "awaken_count", "awaken_min_stock", "awaken_max_progress"):
+            t[key] = ov.get(key)
+        out.append(t)
+    return out
+
+
+def find_effective(cfg, state, name):
+    for task in effective_tasks(cfg, state):
+        if task["name"] == name:
+            return task
+    return None
+
+
+# ---- 回复解析：阵法 / 乾天阵材料 / 黑市 / 角色 ----
+
+
+def parse_zhenfa(blob):
+    """「我的阵法」→ 已激活套装、生效等级、每件装备的刻画与等级。"""
+    compact = blob.replace(" ", "")
+    out = {"pieces": []}
+    m = re.search(r"已激活[：:]?([\u4e00-\u9fff]{2,4}阵)[•.·]?([\u4e00-\u9fff]{2,8})生效等级\s*(\d+)", compact)
+    if m:
+        out["set"] = "%s•%s" % (m.group(1), m.group(2))
+        out["set_level"] = int(m.group(3))
+    for name, mark, lv in re.findall(
+        r"([\u4e00-\u9fff]{3,8})(乾|兑|离|震|巽|坎|艮|坤|生门|开门)[•.·]?(\d+)级", compact
+    ):
+        out["pieces"].append({"name": name, "mark": mark, "level": int(lv)})
+    return out
+
+
+def parse_qiantian(blob):
+    """「乾天阵材料」→ 基础/稀有/核心/阵灵 各材料的持有量。"""
+    compact = blob.replace(" ", "")
+    out = {"sections": {}}
+    cur = None
+    for seg in re.split(r"(基础|稀有|核心|阵灵)[：:]", compact):
+        seg = seg.strip()
+        if seg in ("基础", "稀有", "核心", "阵灵"):
+            cur = seg
+            out["sections"].setdefault(seg, {})
+        elif cur:
+            for name, n in re.findall(r"([\u4e00-\u9fff]{2,8})[×xX](\d+)", seg):
+                out["sections"][cur][name] = int(n)
+    return out
+
+
+def parse_heishi(blob):
+    """「黑市」→ 求购单列表 [{id, item, qty, price_wan}]（神兽魂）。"""
+    compact = blob.replace(" ", "")
+    offers = []
+    for bid, item, qty, price in re.findall(
+        r"[\[［](\d{6})[\]］]([\u4e00-\u9fff]{2,6})[（(](\d+)[)）](\d+)万", compact
+    ):
+        offers.append({"id": bid, "item": item, "qty": int(qty), "price_wan": int(price)})
+    return offers
+
+
+def parse_role(blob):
+    """「角色」→ 等级/金币/战力等。"""
+    out = {}
+    m = re.search(r"等级[：:](\d+)", blob.replace(" ", ""))
+    if m:
+        out["level"] = int(m.group(1))
+    m = re.search(r"金币[：:]([\d,]+)", blob.replace(" ", ""))
+    if m:
+        out["gold"] = int(m.group(1).replace(",", ""))
+    m = re.search(r"战力[：:]([\d,]+)", blob.replace(" ", ""))
+    if m:
+        out["power"] = int(m.group(1).replace(",", ""))
+    m = re.search(r"经验[：:]([\d.]+)亿/([\d.]+)亿", blob.replace(" ", ""))
+    if m:
+        out["exp"], out["exp_max"] = float(m.group(1)), float(m.group(2))
+    return out
+
+
+def parse_equip(blob):
+    """「装备」→ [{slot, stat, spirit, progress}]；回复太长时只解析可见部分。
+
+    实测格式（OCR 有噪声）：【1】×【刑天断首刃】等级lv.105(攻击)lv.2强化lv.54a天罡阵灵53%
+    spirit/progress 是觉醒进度（百分比），OCR 可能读不出——读不到时置 None，不代表没有。
+    """
+    compact = blob.replace(" ", "")
+    pieces = []
+    for m in re.finditer(r"[【\[［](\d{1,2})[】\]］]", compact):
+        slot = int(m.group(1))
+        nxt = re.search(r"[【\[［](\d{1,2})[】\]］]", compact[m.end():])
+        seg = compact[m.end():m.end() + nxt.start()] if nxt else compact[m.end():]
+        stat = None
+        sm = re.search(r"[（(]([\u4e00-\u9fff]{1,4})[)）]", seg)
+        if sm:
+            stat = sm.group(1)
+        spirit, progress = None, None
+        pm = re.search(r"([\u4e00-\u9fff]{2,6}阵灵)(\d{1,3})%", seg)
+        if pm:
+            spirit, progress = pm.group(1), int(pm.group(2))
+        if stat or spirit:
+            pieces.append({"slot": slot, "stat": stat, "spirit": spirit, "progress": progress})
+    return pieces
+
+
+RE_BAG_SPIRIT = re.compile(r"([\u4e00-\u9fff]{2,6}阵灵)[^0-9]{0,8}(\d{1,4})")
+
+
+def parse_bag_spirits(blob):
+    """「背包 阵灵」→ {阵灵名: 持有数量}；数量读不出就不记（绝不猜）。
+
+    实测背包列表与通行令同格式：「[113]天罡阵灵(25)」「泽海阵灵×8」；
+    价格（25万金币）不算持有量。同一阵灵出现多行时取最大值，避免翻页
+    造成的重复行把数量读小。
+    """
+    s = ocr.normalize(blob or "")
+    if not s or "阵灵" not in s:
+        return {}
+    out = {}
+    for m in RE_BAG_SPIRIT.finditer(s):
+        name, num = m.group(1), m.group(2)
+        tail = s[m.end():m.end() + 1]
+        if tail in ("万", "金", "元", "银", "铜", "两", "%"):
+            continue          # 价格/售价/觉醒百分比，不是持有量
+        n = int(num)
+        if n > 9999:
+            continue
+        out[name] = max(out.get(name, 0), n)
+    return out
+
+
+def parse_paiwei(blob):
+    """「排位」回复 → {rank, settled, targets: [{rank, name, power?}]}。
+
+    定榜后只显示前 20 名名字；挑战期预期带「可挑战」对象与战力。
+    OCR 常吞掉 #N 或名字，所以解析宽容：逐项找 #N【名字】，名字后紧跟的
+    4 位以上数字当作战力（读不到就是 None，调用方不得据此盲打）。
+    """
+    compact = blob.replace(" ", "")
+    out = {"rank": None, "settled": False, "targets": []}
+    m = re.search(r"(?:最终名次|当前名次|名次|排名)[：:]?第?(\d+)名", compact)
+    if m:
+        out["rank"] = int(m.group(1))
+    out["settled"] = "已结算" in compact or "最终名次" in compact
+    for m in re.finditer(r"#(\d{1,4})[【\[［]([^】\]］#]{1,12})[】\]］](?:战力[：:]?)?(\d{4,})?", compact):
+        t = {"rank": int(m.group(1)), "name": m.group(2)}
+        if m.group(3):
+            t["power"] = int(m.group(3))
+        out["targets"].append(t)
+    return out
+
+
+def classify_paiwei_reply(blob):
+    """排位战斗回复 → win / lose / undecided / unknown。
+
+    实测格式还没抓到（定榜后才做的排位），先靠关键词兜底；每次战斗回复
+    原文都会记 .wxmacro/paiwei.jsonl，拿到真实格式后再收紧。
+    """
+    if not blob:
+        return "unknown"
+    if any(k in blob for k in ("未分胜负", "胜负未分", "难分", "僵持", "可更换", "继续挑战")):
+        return "undecided"
+    if any(k in blob for k in ("阵亡", "你被", "落败", "败北", "挑战失败")):
+        return "lose"
+    if any(k in blob for k in ("获胜", "胜利", "击败", "击杀", "排名上升", "名次上升", "胜出")):
+        return "win"
+    return "unknown"
+
+
+BOSS_SKILLS = {"a": "神威斩", "q": "天帝之怒", "w": "神恩浩荡", "e": "天道裁决"}
+
+
+def classify_boss_status(blob):
+    """「世界boss」查询/召唤回复 → alive / dead / None（读不出）。
+
+    实测格式：
+    - 召唤成功：…【龙霸天】成功召唤出全域强敌【每日魔王】…boss生命:10000000/10000000
+      …本群今日剩余召唤:99/100 召唤冷却1小时…
+    - 存活查询：群内boss战进行中 【每日魔王】 生命:4868589/10000000 发送【boss#a】…
+    - 已死/冷却中：含 击杀/阵亡/召唤冷却 等字样。
+    召唤回复自带「击杀奖励池」「未击杀则boss消失」，所以先判 alive 再判 dead。
+    """
+    if not blob:
+        return None
+    compact = blob.replace(" ", "")
+    if any(k in compact for k in ("成功召唤出", "召唤出", "boss生命", "进行中", "剩余召唤", "参与")):
+        return "alive"
+    if any(k in compact for k in ("击杀", "阵亡", "召唤冷却", "冷却中", "消失")):
+        return "dead"
+    return None
+
+
+def parse_boss_hit(blob):
+    """boss#a/q/w/e 战斗回复 → {status: alive|dead, hp?, hp_max?} 或 None。
+
+    实测格式：…【神威斩】造成 274970 点伤害！…敌人：9725030/10000000 你：157770/157770…
+    boss 已死时 boss#X 不回复 boss 战内容（读到的是别的消息/状态文本）→ None。
+    2026-11-27：轮回boss 是独立任务（凌晨流水线发 轮回boss#N），世界boss 与它
+    互不相关。群里任何轮回boss 消息（战斗进行中/被击败/奖励池）都一律返回
+    None，让世界boss 转查询重探，绝不因轮回boss 的文字停打。
+    """
+    if not blob:
+        return None
+    compact = blob.replace(" ", "")
+    if "轮回boss" in compact:
+        return None  # 轮回boss 是独立任务，与世界boss 无关 → 转查询重探
+    if any(k in compact for k in ("击杀", "阵亡", "已死")):
+        return {"status": "dead"}
+    m = re.search(r"(?:敌人|boss生命|生命)[：:](\d+)/(\d+)", compact)
+    if m:
+        return {"status": "alive", "hp": int(m.group(1)), "hp_max": int(m.group(2))}
+    if "造成" in compact and "伤害" in compact:
+        return {"status": "alive"}
+    return None
+
+
+def parse_boss_not_in_group(blob):
+    """攻击 boss#a/q/w/e 的回复 → True 表示「本群没有召唤 boss」。
+
+    2026-11-23 实测（用户截图）：本群没 boss 时发 boss#a/q，机器人回：
+      「世界 BOSS 需在召唤它的群内战斗，请回到该群使用【boss#a】或【boss#q/w/e】」
+    这种回复不是战斗、也不是击杀，而是拒绝：boss 在别的群召唤的，本群没有。
+    此时必须自己发「世界boss」召唤一个，不能一直空发 boss#a/q 被拒。
+    """
+    if not blob:
+        return False
+    compact = blob.replace(" ", "").replace("\u3000", "")
+    keys = ("需在召唤它的群内战斗", "需在召唤它的群", "请回到该群使用",
+            "需在召唤该群", "不是召唤它的群", "未召唤世界boss", "没有召唤世界boss")
+    return any(k in compact for k in keys)
+
+
+def parse_skill_board(blob, now=None):
+    """「技能」/ 技能连发回复 → {a/q/w/e: bool}，哪些技能能放。
+
+    实测面板（用户 2026-11-20 核实）：
+    =====我的技能=====
+    【神威斩】可用
+    【天帝之怒】100/338
+    【神恩浩荡】300/538
+    【天道裁决】500/938
+    【回血】可用
+    ——数字是技能数值不是冷却（用户原话：这个表示所有技能可用）。
+
+    2026-11-23 用户新增：技能带「cd:HH:MM:SS」=冷却中不可用（墙钟时间，
+    到点即好）。实测 boss# 技能回复会附面板：
+    =====我的技能=====【神威斩】cd:00:26:44【天帝之怒】cd:00:26:50…
+    判定：名字后跟「cd:墙钟」且未到点=不能放；到点/「可用/可以」=能放；
+    跟 X/Y 且 Y>=X=能放；Y<X 或技能不在面板/读不出=不能放（保守）。
+    """
+    ready = {}
+    if not blob:
+        return ready
+    now = now if now is not None else time.time()
+    tm = time.localtime(now)
+    now_sod = tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec
+    compact = blob.replace(" ", "")
+    for key, name in BOSS_SKILLS.items():
+        i = compact.find(name)
+        if i < 0:
+            ready[key] = False
+            continue
+        window = compact[i:i + 24]
+        # cd:HH:MM:SS（OCR 常把 : 读成其它分隔符，与争霸面板同款宽松匹配）
+        mcd = re.search(r"[Cc][Dd]\D{0,3}(\d{1,2})\D(\d{1,2})\D(\d{1,2})", window)
+        mok = re.search(r"可用|可以", window)
+        mnum = re.search(r"(\d+)[/／](\d+)", window)
+        if mcd and (mok is None or mcd.start() < mok.start()):
+            sod = int(mcd.group(1)) * 3600 + int(mcd.group(2)) * 60 + int(mcd.group(3))
+            ready[key] = sod <= now_sod   # 墙钟已过=冷却好了
+        elif mok:
+            ready[key] = True
+        elif mnum:
+            ready[key] = int(mnum.group(2)) >= int(mnum.group(1))
+        else:
+            ready[key] = False
+    return ready
+
+
+RE_HP = re.compile(r"(?:生命|血量|气血|HP)[：: ]*(\d+)[/／](\d+)")
+
+
+def parse_hp(blob):
+    """「状态」回复 → (当前血量, 上限)；读不出返回 None。
+
+    用户 2026-11-20：「状态」可以查询血量，血量低可以用「回血」回血。
+    「属性」回复里的 `生命：157770/157770` 同格式，OCR 常漏字所以多认几个键。
+    """
+    if not blob:
+        return None
+    m = RE_HP.search(blob.replace(" ", ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+RE_HEAL_CD_AT = re.compile(r"技能冷却[：:]\s*(\d{1,2})[:：](\d{2})[:：](\d{2})")
+
+
+def parse_heal_cd_at(blob, now=None):
+    """「回血成功162770/162770 技能冷却：07:29:00」→ 冷却到点的 Unix 时间戳。
+
+    用户 2026-11-27 截图确认：这行的 07:29:00 是墙钟（跟争霸面板 cd:HH:MM:SS
+    同一写法），表示 07:29 才能再回血，不是「还剩 7 小时 29 分」。
+    已经过去的时间按「明天这一刻」顺延，避免把昨天/上午的到点当成刚结束；
+    读不出返回 None，调用方退回本地 heal_cd_sec 兜底。
+    """
+    if not blob:
+        return None
+    m = RE_HEAL_CD_AT.search(blob.replace(" ", ""))
+    if not m:
+        return None
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if hh > 23 or mm > 59 or ss > 59:
+        return None
+    now = now or time.time()
+    lt = time.localtime(now)
+    try:
+        cand = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, ss, 0, 0, -1))
+    except (OverflowError, ValueError):
+        return None
+    if cand <= now - 60:      # 到点已过 → 顺延到明天
+        cand += 86400
+    return cand
+
+
+RE_BOSS_QUOTA = re.compile(r"(?:进攻|召唤)[:：\s]*(\d+)\s*/\s*(\d+)")
+
+
+def parse_boss_quota(blob):
+    """「状态」回复 → (今日已召唤场次, 每天召唤上限)；读不出返回 None。
+
+    实测：`世界boss:今日已进攻1/24场`。用户 2026-11-21：这个 24 是每天召唤
+    上限，技能攻击不限次数（冷却好了就发），所以只用来给召唤降频。
+    """
+    if not blob:
+        return None
+    m = RE_BOSS_QUOTA.search(blob.replace(" ", ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+RE_XP_LEFT = re.compile(r"剩余(\d+)小时(?:(\d+)分钟)?|剩余(\d+)分钟|剩余(\d+)天(?:(\d+)小时)?")
+
+
+def parse_xp_left(blob):
+    """「状态」回复 → 双倍经验卡剩余分钟数；读不出返回 None。
+
+    实测：`双倍经验卡生效中(剩余113小时21分钟)`。0 分钟也算读出了（刚到期）。
+    """
+    if not blob:
+        return None
+    b = blob.replace(" ", "")
+    m = RE_XP_LEFT.search(b)
+    if not m:
+        return None
+    if m.group(1):
+        return int(m.group(1)) * 60 + int(m.group(2) or 0)
+    if m.group(3):
+        return int(m.group(3))
+    return int(m.group(4)) * 1440 + int(m.group(5) or 0) * 60
+
+
+# 争霸技能 = 通用四技能面板 + 争霸出击说明（2026-11-21 实测：
+# `=====争霸技能=====【神威斩】可用【天帝之怒】可用【神恩浩荡】可用【天道裁决】可用 …`）
+ZHENGBA_SKILLS = [("a", "神威"), ("q", "天帝"), ("w", "神恩"), ("e", "天道")]
+
+
+def parse_zhengba_board(blob, now=None):
+    """「争霸技能」回复 → ({技能: 已就绪}, 最早可发时间戳或 None)。
+
+    实测：`=====争霸技能=====【神威斩】可用【天帝之怒】可用…`（技能名=通用面板，
+    对应 争霸#a/#q/#w/#e）；cd 是墙钟时间（各技能独立冷却 5 分钟），到点即好；
+    「可用/可以」= 无冷却。四个技能都没读到就返回 ({}, None)。
+    """
+    if not blob:
+        return {}, None
+    now = now if now is not None else time.time()
+    tm = time.localtime(now)
+    now_sod = tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec
+    ready = {}
+    nxt = None
+    for key, anchor in ZHENGBA_SKILLS:
+        i = blob.find(anchor)
+        if i < 0:
+            continue
+        window = blob[i:i + 28]
+        m = re.search(r"(?:cd|ed|od|∞)\D{0,3}(\d{1,2})\D(\d{1,2})\D(\d{1,2})", window)
+        ok_pos = min([p for p in (window.find("可用"), window.find("可以")) if p >= 0] or [-1])
+        if ok_pos >= 0 and (m is None or ok_pos < m.start()):
+            ready[key] = True
+            continue
+        if m:
+            sod = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            if sod <= now_sod:
+                ready[key] = True
+            elif nxt is None or sod < nxt:
+                nxt = sod
+    nxt_ts = None
+    if nxt is not None:
+        nxt_ts = now + (nxt - now_sod)
+    return ready, nxt_ts
+
+
+_WEALTH_ALIASES = {
+    "金币": ("金币", "国金市", "金市", "金钱"),
+    "钻石": ("钻石", "砖石", "钻右", "砖右"),
+}
+
+
+def parse_wealth(blob):
+    """「财富」回复 → 金币 / 钻石数量（写 hourly wealth 台账）。
+
+    实测回复（2026-11-26 真实 OCR）：
+      ======我的财富====== 国金市:64,262,328 钻石:6,292 轮回石:0/0 副本经验加成0%
+    「金币」被 OCR 读成「国金市」这类形近字，所以按别名表匹配；万/亿单位也认。
+    读不出返回 {}，原文照样进台账。
+    """
+    text = ocr.normalize(blob or "").replace(" ", "")
+    # 群里常把更早的播报（秘境收益「金币:14,768,011」等）留在可视区，
+    # 从「我的财富」往后截，避免把历史金币当成本次余额。
+    idx = text.find("我的财富")
+    if idx >= 0:
+        text = text[idx:]
+    out = {}
+    for key, aliases in _WEALTH_ALIASES.items():
+        for alias in aliases:
+            m = re.search(alias + r"[：:]?([\d,]+(?:\.\d+)?)\s*([亿万]?)", text)
+            if not m:
+                continue
+            try:
+                num = float(m.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            num *= {"万": 10000, "亿": 100000000}.get(m.group(2), 1)
+            out[key] = int(num) if num.is_integer() else num
+            break
+    # 轮回石：「轮回石:持有/上限」（x/y 双数，不能套别名表单数正则）。
+    # 实测 OCR 常在前头粘一个杂字（c轮回石 / q轮回石），re.search 从子串匹配即可。
+    # 取第一个数当持有量：凌晨轮回boss 要按「有几个轮回石」发「轮回boss#N」。
+    m = re.search(r"轮回石[：:]?\s*(\d+)\s*/\s*(\d+)", text)
+    if m:
+        out["轮回石"] = int(m.group(1))
+        out["轮回石上限"] = int(m.group(2))
+    return out
+
+
+REPLY_PARSERS = {
+    "zhenfa": parse_zhenfa,
+    "mats": parse_qiantian,
+    "heishi": parse_heishi,
+    "role": parse_role,
+    "wealth": parse_wealth,
+}
+
+
+# ---- 花钻门禁（spend 任务）：查「属性」→ 钻石超门槛才执行寻宝/摘星扫荡 ----
+
+
+RE_SKY_ANCHOR = re.compile(r"^[@＠]\S{0,5}$")
+
+
+def _last_sky_block(lines):
+    """最后一个 @ 开头短行（游戏回复头）及其后连续的左侧文本；遇到下一行 @ 或右侧气泡截断。
+
+    OCR 常把「@sky」读成「@8」「@8ky」之类，所以只认 @/＠ 开头的短行做锚点，
+    不锚定具体字符。玩家气泡靠右（x 大），不会被当成回复头。
+    """
+    idxs = [i for i, l in enumerate(lines) if RE_SKY_ANCHOR.match(ocr.normalize(l.text.strip()))]
+    if not idxs:
+        return ""
+    i = idxs[-1]
+    w = max((l.x + l.w) for l in lines) or 1
+    parts = []
+    for l in lines[i:]:
+        if l.x > 0.55 * w:
+            break
+        if parts and "@" in l.text:
+            break
+        parts.append(l.text)
+    return "".join(ocr.normalize(t) for t in parts)
+
+
+RE_KV = re.compile(r"([\u4e00-\u9fff]{1,6})[：:]([\d,]+)")
+
+
+def parse_stats(blob):
+    """「属性」回复 → 数值字典（去千分位逗号）。"""
+    stats = {}
+    for k, v in RE_KV.findall(blob):
+        try:
+            stats[k] = int(v.replace(",", ""))
+        except ValueError:
+            pass
+    return stats
+
+
+def parse_daily_progress(blob):
+    """「状态」/进度回复 → 今日打怪、合欢魔主次数（2026-11-25 台账用）。
+
+    游戏实测回执形如「今日打怪 7/8」；合欢格式未实测，做宽松兼容。读不出
+    的字段不写进结果，调用方用本地发送计数兜底，原文进台账可核对。
+    """
+    text = ocr.normalize(blob or "").replace(" ", "")
+    out = {}
+    m = re.search(r"今日打怪[：:]?(\d+)\s*/\s*(\d+)", text) or re.search(r"打怪[：:]?(\d+)\s*/\s*(\d+)", text)
+    if m:
+        out["daguai"], out["daguai_cap"] = int(m.group(1)), int(m.group(2))
+    m = (re.search(r"今日合欢[：:]?(\d+)\s*/\s*(\d+)", text)
+         or re.search(r"合欢魔主[：:]?(\d+)\s*/\s*(\d+)", text))
+    if m:
+        out["hehuan"], out["hehuan_cap"] = int(m.group(1)), int(m.group(2))
+    return out
+
+
+def parse_zhaixing_progress(blob):
+    """「今日摘星」回复 → 可扫最高层、历史通关、轮回石额度、今日阵亡状态。
+
+    实测原文（2026-11-26 台账）：
+      「今日挑战层数:8/50 历史最高通关:第8层 今日可扫最高:第7层
+        当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开
+        轮回石额度:0/2」
+    2026-11-27 用户要求：发「今日摘星」看今天有没有阵亡、死在哪一层，
+    死过（或今日挑战已结束）就不能再进下一层。这里多读三个字段：
+      · today_floor  = 今日挑战层数 N/50 → 死在/打到第 N 层
+      · died         = 含「曾阵亡/阵亡」→ 今天死过
+      · blocked_next = 含「今日挑战已结束/不可进下一层」→ 当日不得再进层
+    （退出也会让今日挑战结束并标不可进下一层，同样算 blocked_next。）
+    """
+    out = {}
+    blob = ocr.normalize(blob or "")
+    m = re.search(r"今日可扫最高[：:]*第?(\d+)层", blob)
+    if m:
+        out["sweep_max"] = int(m.group(1))
+    m = re.search(r"历史最高通关[：:]*第?(\d+)层", blob)
+    if m:
+        out["cleared"] = int(m.group(1))
+    m = re.search(r"今日挑战层数[：:]*(\d+)\s*/\s*\d+", blob)
+    if m:
+        out["today_floor"] = int(m.group(1))
+    # 今日死过：只认「曾阵亡/阵亡」，不把「退出」当死亡（但退出仍 blocked_next）
+    out["died"] = bool(re.search(r"阵亡", blob))
+    out["blocked_next"] = bool(re.search(
+        r"今日挑战已结束|不可进下一层|不可再进|不可进层|不能进下一层", blob))
+    m = re.search(r"轮回石额度[：:](\d+)/(\d+)", blob)
+    if m:
+        out["quota"], out["quota_max"] = int(m.group(1)), int(m.group(2))
+    # 摘星令余额（面板若印）：0 就不必再发「进入#摘星楼#摘星令」白挨一句不足
+    # 摘星令余额（面板若印）：0 就不必再发「进入#摘星楼#摘星令」白挨一句不足。
+    # 括号两种都收：面板「【摘星令】14」闭括号；背包「［24］摘星令（14）」
+    # 是开括号（用户 2026-11-30 实测原文）。
+    m = re.search(r"摘星令[【\[\(（】\]\)）]?[：:]?\s*[×xX*]?\s*(\d+)(?:/(\d+))?", blob)
+    if m:
+        out["token"] = int(m.group(1))
+        if m.group(2):
+            out["token_max"] = int(m.group(2))
+    elif re.search(r"没有摘星令|无摘星令", blob):
+        out["token"] = 0
+    return out
+
+
+RE_XIXING_ROAD = re.compile(r"西行|劫难|\d{1,2}\s*/\s*81")
+
+
+def _is_xixing_road_reply(blob):
+    """「我的西行路」回复判定。旧版用「难/层/妖魔/冷却/结束」这类泛词，VM 上把
+    「我的状态…结束双修」当成了西行面板（2026-11-28 实测），这里只认面板特征。
+    """
+    return bool(RE_XIXING_ROAD.search(blob or ""))
+
+
+RE_XIXING_NAN = re.compile(r"劫难|当前总进度|金币|证道|冷却中")
+
+
+def _is_xixing_nan_reply(blob):
+    """「闯劫难」回复判定。旧版 accept 恒真，群聊刷屏时会把别人的播报
+    （如「你在【通天石阶】俯身搜寻」）当成闯劫难结果记进台账（11-28 VM 实测）。
+    """
+    return bool(RE_XIXING_NAN.search(blob or ""))
+
+
+RE_XIXING_SLAY = re.compile(
+    r"斩妖魔|妖王|击杀|击败|斩杀|败退|后退|退3层|胜利|失败|冷却")
+
+
+def _is_xixing_slay_reply(blob):
+    """「斩妖魔#x」回复判定（同上，别把群聊播报当战果）。
+
+    2026-11-28 起斩妖魔连发 a/q/w/e，冷却中的技能会回「技能冷却中」，也算
+    本次斩妖魔的回复（否则会被当成「无回复」而误判成机器人没反应）。
+    """
+    return bool(RE_XIXING_SLAY.search(blob or ""))
+
+
+def _is_xixing_reward_reply(blob):
+    """「领取#证道功德」回复判定。
+
+    必须先把西行履历面板排除掉：面板底部本来就印着「抵达并斩杀第81难妖王即可
+    证道」，旧 accept 只看「证道」二字 → 把面板当成领奖成功（2026-11-28 23:20
+    实测把「已闯劫难层数:81/81…即可证道」记成了 confirmed）。
+    """
+    if not blob or _is_xixing_road_reply(blob):
+        return False
+    return bool(re.search(r"证道|功德|领取|已领|奖励|获得", blob))
+
+
+def parse_xixing_road(blob):
+    """「我的西行路」/「闯劫难」回复 → 西行状态（宽松启发式）。
+
+    真实回复格式未实测：识别不出的字段一律不写进结果，由 _run_xixing 按
+    时间兜底；只有明确命中的阻断信号（结束/通关/金币不足/冷却/待斩妖魔）
+    才停发。避免 OCR 抖动时把正常状态误判成停机。
+    """
+    if not blob:
+        return {}
+    text = ocr.normalize(blob)
+    out = {}
+    # 层数：优先认明确字段「已闯劫难层数:10/81」。真实面板（2026-11-28 实测）
+    # 底部还印着一行说明「抵达并斩杀第81难妖王即可证道」，若让「第X难」先匹配，
+    # 说明里的 81 会被当成当前层 → layer=81 → 误判通关下午就停手（20:04 踩过）。
+    # 所以顺序是：层数/81 → 裸 x/81 → 第X难（后面不能跟「妖王」）。
+    m = (re.search(r"劫难层数[：:]?\s*(\d{1,2})\s*/\s*81", text)
+         or re.search(r"(\d{1,2})\s*/\s*81", text)
+         or re.search(r"第(\d{1,2})难(?!妖王)", text)
+         or re.search(r"(?:层数|进度)[：:]?(\d{1,2})", text))
+    if m:
+        out["layer"] = int(m.group(1))
+    out["finished"] = (out.get("layer") == 81 or
+                       bool(re.search(r"已通关|已抵达(?:第)?81难|抵达81难|证道成功|已证道", text)))
+    out["ended"] = bool(re.search(
+        r"(?:活动|本期|西行)(?:已)?结束|(?:活动|本期)未开始|不在活动(?:时间|期间)|已截止", text))
+    out["no_coin"] = bool(re.search(r"金币不足|金币不够|金币余额不足", text))
+    # 「待斩妖魔：无/暂无」= 已清；明确「须先斩妖魔」或带妖王名 = 待打
+    pending = bool(re.search(r"须先斩妖魔|需先斩妖魔|先斩妖魔|镇守妖王|妖王镇守", text))
+    if re.search(r"待斩妖魔", text):
+        m = re.search(r"待斩妖魔[：:]?([^，,；;。\s]{0,12})", text)
+        val = (m.group(1) if m else "")
+        # 负向词表含「已通关/通关」：2026-11-28 23:0x 实测面板印「当前妖魔关卡:
+        # 已通关」，旧表没有它 → 误判还有妖王没斩，收尾不敢领功德。
+        pending = bool(val) and not re.match(
+            r"^(无|没有|暂无|已清|已斩|已通关|通关|已证道|已通过|否|none)", val)
+    # 真实面板（2026-11-28）用「当前妖魔关卡:无」；有名字才说明卡着要斩
+    if re.search(r"当前妖魔关卡", text):
+        m = re.search(r"当前妖魔关卡[：:]?([^，,；;。\s]{0,12})", text)
+        val = (m.group(1) if m else "")
+        # 已通关/通关 也要算「没有待斩妖魔」：2026-11-28 23:0x 实测面板印的是
+        # 「当前妖魔关卡:已通关」，旧负向词表没有它 → 判成还有妖王没斩，收尾
+        # 任务因此误判「今晚无法证道」而不发 领取#证道功德。
+        pending = bool(val) and not re.match(
+            r"^(无|没有|暂无|已清|已斩|已通关|通关|已证道|已通过|否|none)", val)
+    out["pending_demon"] = pending
+    m = re.search(r"剩余可用斗法次数[：:]?\s*(\d+)", text)
+    if m:
+        out["quota"] = int(m.group(1))
+    # 「可闯劫难/冷却已好」优先于倒计时字段：真实面板可能同时印着下次 CD
+    ready = bool(re.search(
+        r"可(?:立即)?闯|闯劫难可用|可以闯|冷却已好|冷却结束"
+        r"|下次闯劫难[：:]?\s*(?:现在|已可|可闯)", text))
+    cd = None if ready else re.search(r"(?:倒计时|冷却)[：:]?(\d{1,3})[:：分](\d{1,2})", text)
+    if cd:
+        out["cooldown_sec"] = int(cd.group(1)) * 60 + int(cd.group(2))
+    elif not ready:
+        # 真实面板把下次时间印成「下次闯劫难:20:09:48」——是**墙钟时刻**不是剩余
+        # 时长（20:04 查、CD 9 分钟 → 20:09:48）。换算成距现在多少秒，超过 1 小时
+        # 就当成 OCR 噪声不认，交给 routine 的间隔兜底。
+        hms = re.search(r"下次闯劫难[：:]?\s*(\d{1,2})[:：](\d{2})[:：](\d{2})", text)
+        if hms:
+            out["next_clock"] = "%s:%s:%s" % hms.groups()
+            lt = time.localtime()
+            target = (int(hms.group(1)) * 3600 + int(hms.group(2)) * 60
+                      + int(hms.group(3)))
+            now_sod = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+            delta = target - now_sod
+            if delta < 0:
+                delta += 86400
+            if 0 <= delta <= 3600:
+                out["cooldown_sec"] = delta
+        else:
+            sec = re.search(r"冷却[：:]?(\d{1,3})秒", text)
+            if sec:
+                out["cooldown_sec"] = int(sec.group(1))
+            elif re.search(r"冷却中|cd中|尚在冷却", text):
+                out["cooldown_sec"] = -1  # 命中冷却但读不出秒数
+    return out
+
+
+# ---- 秘境战斗挡道（用户 2026-11-28 截图：@好运气 ❌ 秘境战斗未结束）----
+# 秘境里打着怪时，别的指令（闯劫难/双修/争霸/打怪…）会被游戏直接挡回：
+# 「❌ 秘境战斗未结束。发送【秘境#a/q/w/e】出手，或【秘境逃跑】」。
+# 这条回复既不是本次指令的结果，也会让 routine 判成「无回复」→ 指令白丢。
+# 现在的处理：认出来 → 替它出手把这场打完（只发秘境#a，神威斩无 CD，不抢
+# q/w/e 的冷却）→ 原指令重发一次。
+RE_MIJING_BUSY = re.compile(r"秘境战斗未结束|秘境战斗(?:正在)?进行中|请先完成秘境")
+RE_MIJING_FIGHT = re.compile(
+    r"造成|敌方剩余|战斗胜利|倒下了|你击败了|挑战失败|你已阵亡|被传送回|气血")
+RE_MIJING_DONE = re.compile(r"战斗胜利|倒下了|你击败了|挑战失败|你已阵亡|被传送回")
+
+# 防递归：清理战斗时发的「秘境#a」本身也走 _query_reply，别又触发一次清理
+_MIJING_CLEARING = contextvars.ContextVar("mijing_clearing", default=False)
+
+
+def _mijing_busy(blob):
+    """这条回复是不是「秘境战斗未结束」的挡道提示。"""
+    return bool(RE_MIJING_BUSY.search((blob or "").replace(" ", "")))
+
+
+def _mijing_auto_clear(cfg):
+    """mission.auto_clear_mijing（默认 true）：被秘境战斗挡道时是否替它打完。"""
+    try:
+        sec = (cfg.raw.get("mission") or {})
+    except Exception:
+        return True
+    val = sec.get("auto_clear_mijing", True)
+    return bool(val)
+
+
+def _clear_mijing_battle(cfg, win, scale, hits=5):
+    """替卡住的秘境战斗出手，打完这场好让原指令能发出去。
+
+    返回 True = 战斗已有结果（胜利或战败被传送回）；False = 打不动/读不到，
+    本轮放弃（不刷屏，交给秘境主循环）。
+    """
+    if _MIJING_CLEARING.get():
+        return False
+    token = _MIJING_CLEARING.set(True)
+    try:
+        for i in range(hits):
+            if _stopped():
+                return False
+            blob = _query_reply(
+                cfg, win, scale, "秘境#a",
+                accept=lambda b: bool(RE_MIJING_FIGHT.search((b or "").replace(" ", ""))),
+                timeout=12, attempts=1)
+            if not blob:
+                return False
+            if RE_MIJING_DONE.search(blob.replace(" ", "")):
+                record_ledger(cfg, "mijing", event="cleared", hits=i + 1,
+                              reply=blob[:140])
+                return True
+        record_ledger(cfg, "mijing", event="clear_failed", hits=hits)
+        return False
+    finally:
+        _MIJING_CLEARING.reset(token)
+
+
+def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attempts=2):
+    """发一条查询指令，等 @sky 回复块出现且被 accept 命中；超时返回空串。
+
+    changed=False：查询回复可能与上一条完全一致（如重复查「角色」），文本变化
+    检测会把它当成"没回复"一直等到超时。此时改成确认发送回执后短等待，直接读
+    最后一块并只看 accept；这类查询都是只读的，读到的是同一份数据，无副作用。
+
+    attempts：群里消息刷屏时回复可能被顶出可视区，读不到就重发一次查询
+    （只读指令重发无害），每次重发重新抓 pre，避免上一轮迟到的回复干扰判断。
+
+    2026-11-25 摘星连查失败修复：群里所有消息（含打怪/BOSS 伤害播报）都以
+    @龙霸天 开头，目标回复（如「属性」面板）常被后续播报挤成非最后一块。
+    旧逻辑只看 _last_sky_block（最后一块）→ accept 永远不匹配 → 超时判「无回复」，
+    摘星因此连续 4 天卡在属性查询。改为扫描所有「本次新增」的 @ 块逐一跑 accept。
+    """
+    if _stopped():
+        return ""
+    # 「发指令+读回复」是一个原子事务：锁住防止其他任务线程在中间插进别的指令，
+    # 否则读到的回复可能是别人那条的。RLock 可重入，routine 里的连续查询各自加锁。
+    with act.SEND_LOCK:
+        last_exc = None
+        attempt = 0
+        busy_block = ""
+        retried = False
+        while attempt < attempts:
+            attempt += 1
+            pre_lines = ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+            pre = _last_sky_block(pre_lines)
+            # changed=True：记下发送前已有的全部块，之后只认「不在其中」的新块，
+            # 避免上一轮迟到的回复/旧面板被当成这次查询结果。
+            pre_blocks = _sky_blocks(pre_lines) if changed else []
+            for _ in range(2):
+                try:
+                    _guard_chat(cfg, win)
+                    act.type_into_composer(cfg, win, scale, text)
+                    act.confirm_sent(cfg, win, scale, text)
+                    break
+                except act.ActError as exc:
+                    # 校验失败=没发出去，重试一次（微信输入框偶发失焦）
+                    last_exc = exc
+                    time.sleep(0.6)
+            else:
+                raise last_exc
+            if not changed:
+                time.sleep(1.0)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if _stopped():
+                    return ""
+                time.sleep(0.7)
+                lines = ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+                if changed:
+                    # 扫描所有新增块（刷屏时目标回复不一定是最后一块）。
+                    # _sky_blocks 定义在后面，运行时解析，这里可安全调用。
+                    candidates = [b for b in _sky_blocks(lines) if b and b not in pre_blocks]
+                else:
+                    # changed=False（我的阵营/六界应援/争霸技能/六界榜单这类只读
+                    # 查询）：旧逻辑只读「最后一块」，且发完只等 1 秒。群里一刷屏
+                    # （秘境/打怪播报），面板回复就被顶到中间 → 永远读成空串，
+                    # 于是「争霸技能回复读不出」每轮跳过，争霸一条都不发
+                    # （2026-11-28 两台 VM 实测）。
+                    # 改为：轮询到 timeout，只认「自己这条指令之后」出现的块，
+                    # 既不会被别人后来的播报挤掉，也不会把上一条旧面板当结果。
+                    cut = _own_cmd_index(lines, text)
+                    tail = lines[cut + 1:] if cut is not None else lines
+                    candidates = _sky_blocks(tail) if cut is not None else [_last_sky_block(lines)]
+                for block in candidates:
+                    if block and accept(block):
+                        _note_group_reply(cfg)
+                        return block
+                    if block and _mijing_busy(block):
+                        busy_block = block
+            # 被「秘境战斗未结束」挡回：替它把这场打完，再把原指令重发一次。
+            # 只重发一次（retried），避免秘境一直打不完时死循环刷屏。
+            if busy_block and not retried and _mijing_auto_clear(cfg):
+                busy_block = ""
+                retried = True
+                if _clear_mijing_battle(cfg, win, scale):
+                    attempts += 1     # 给原指令一次重发机会
+                    time.sleep(1.0)
+        # 到这里就是「发了但一条合格回复都没有」：记一次群沉默，够数就换群
+        # （用户 2026-11-29：一直没回复的群自动切下一个）。换群不重发本条指令，
+        # 避免把消耗金币/次数的指令在另一个群再打一遍。
+        _note_group_silent(cfg, win, scale, what=text)
+        return ""
+
+
+def _spend_treasure(cfg, win, scale, count):
+    blob = _query_reply(
+        cfg, win, scale, "寻宝boss#%d" % count,
+        accept=lambda b: any(k in b for k in ("寻宝", "召唤", "boss")),
+    )
+    if not blob:
+        return {"status": "failed", "why": "寻宝召唤无回复", "command": "寻宝boss#%d" % count}
+    killed_in = None
+    for i in range(12):
+        skill = "寻宝#%s" % ("a" if i % 2 == 0 else "q")
+        reply = _query_reply(cfg, win, scale, skill, accept=lambda b: True, timeout=20)
+        if any(k in reply for k in ("结算", "击杀", "奖励", "掉落", "寻宝结束")):
+            killed_in = i + 1
+            break
+    out = {"status": "sent", "command": "寻宝boss#%d" % count, "killed_in": killed_in}
+    if killed_in is None:
+        out["why"] = "12 次技能未确认击杀，可能还在打，请留意群里"
+    return out
+
+
+def _tower_takes_quota(cfg):
+    """爬塔任务启用时，00:00 的自动扫荡让路（两者抢同一份轮回石额度）。
+
+    用户 2026-11-26 要的是逐层爬塔；扫荡须「今日未手动挑战」且同样按 10 点/层
+    扣额度，先扫荡完爬塔就没额度了。想恢复每日扫荡把 zhaixing_tower 的
+    priority_over_sweep 设成 false（或直接停用爬塔任务）。
+    """
+    sec = cfg.raw.get("zhaixing_tower") or {}
+    if sec.get("priority_over_sweep") is False:
+        return False
+    for t in cfg.tasks:
+        if t.get("routine") == "zhaixing_tower":
+            return t.get("enabled", True) is not False
+    return False
+
+
+def _spend_zhaixing(cfg, win, scale, stats, yao):
+    if _tower_takes_quota(cfg):
+        return {"status": "skipped",
+                "why": "已启用摘星楼爬塔（共用轮回石额度），今日不扫荡"}
+    if yao:
+        stats["流派"] = "妖族"
+    safe = zhaixing.max_safe_layer(stats)
+    if safe < 1:
+        return {"status": "skipped", "why": "闪避/生存不满足第 1 层斩杀线", "safe_layer": 0}
+    prog_blob = _query_reply(cfg, win, scale, "今日摘星", accept=lambda b: "可扫最高" in b)
+    prog = parse_zhaixing_progress(prog_blob)
+    sweep_max = prog.get("sweep_max", 0)
+    if sweep_max < 1:
+        return {"status": "skipped", "why": "今日可扫最高读不出（可能今日已扫或未通关）", "safe_layer": safe}
+    n = min(safe, sweep_max)
+    quota = prog.get("quota", 0)
+    if quota < n * 10:
+        return {
+            "status": "skipped",
+            "why": "轮回石额度 %d 不够扫 %d 层（需 %d）" % (quota, n, n * 10),
+            "safe_layer": safe, "sweep_max": sweep_max,
+        }
+    blob = _query_reply(cfg, win, scale, "扫荡摘星#%d" % n, accept=lambda b: any(k in b for k in ("扫荡", "摘星")))
+    if not blob:
+        # 请求回复读不到就不发确认（防误确认），时点内后续 tick 也不会重扫
+        return {
+            "status": "sent-unconfirmed",
+            "command": "扫荡摘星#%d" % n,
+            "safe_layer": safe, "sweep_max": sweep_max, "confirmed": False,
+        }
+    # 文档（2026-11-20 指令查询）：消耗轮回石额度，需【确认扫荡】才执行
+    done = _query_reply(cfg, win, scale, "确认扫荡",
+                        accept=lambda b: any(k in b for k in ("扫荡", "完成", "获得", "奖励", "钻石")),
+                        timeout=25)
+    return {
+        "status": "sent",
+        "command": "扫荡摘星#%d" % n,
+        "safe_layer": safe, "sweep_max": sweep_max, "confirmed": bool(done),
+        "confirm_reply": (done or "")[:80],
+    }
+
+
+# ---- 摘星楼爬塔（用户 2026-11-26 贴的官方指令原文）----
+# 原文要点：
+#   · 进入#摘星楼 / 进入#摘星楼#摘星令；每日仅一轮，0 点重置；共 50 层
+#   · 每层耗轮回石额度 10 点或 1 枚摘星令
+#   · 阵亡后可回血打完本层领奖，但不可进下一层／不可从第 1 层重开；退出同样结束今日
+#   · 当天用摘星令进入后，自己打 16 层及以后无钻石（改随机三级宝石）→ 停在 15 层
+#   · 扫荡摘星须今日未手动挑战，可扫层数=历史最高-1（见 _spend_zhaixing）
+#   · 摘星技能与秘境/世界boss 共用冷却；摘星进行中世界boss 不发、秘境不发技能
+ZHAIXING_FLAG_FILE = "zhaixing_active.json"
+
+ZX_TOWER_DIED = ("阵亡", "死亡", "战败", "被击败", "气血耗尽", "已倒下")
+ZX_TOWER_CLEAR = ("通关", "击败", "战胜", "通过本层", "进入下一层", "下一层", "已通过")
+
+
+def _zhaixing_flag_path(cfg):
+    return os.path.join(cfg.state_dir, ZHAIXING_FLAG_FILE)
+
+
+def zhaixing_active(cfg, now=None):
+    """摘星楼是否正在进行：返回 flag dict（含 until/floor），没在爬返回 None。
+
+    世界boss（调度线程）和秘境（mission 线程）都读这个文件决定让路。flag 自带
+    until，调度线程意外退出时最多 active_ttl_sec 后自动失效，不会永久压住世界boss。
+    """
+    now = now if now is not None else time.time()
+    try:
+        with open(_zhaixing_flag_path(cfg), "r", encoding="utf-8") as fh:
+            data = json.load(fh) or {}
+    except (OSError, ValueError, TypeError):
+        return None
+    if not data.get("active"):
+        return None
+    if float(data.get("until") or 0) <= now:
+        return None
+    return data
+
+
+def set_zhaixing_active(cfg, on, ttl=None, **extra):
+    """写/清「摘星进行中」标记；原子替换失败时降级直写（沙箱/占用场景）。"""
+    path = _zhaixing_flag_path(cfg)
+    os.makedirs(cfg.state_dir, exist_ok=True)
+    now = time.time()
+    payload = {"active": bool(on), "ts": now,
+               "until": now + float(ttl or 1800) if on else 0}
+    payload.update(extra)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+    return payload
+
+
+def parse_zhaixing_tower(blob):
+    """「进入#摘星楼」/「摘星#X」回复 → {floor, died, cleared, need_enter,
+    no_quota, token_short, ended}。
+
+    回复原文还没实测样本，只做宽松识别：层数取「第N层」，阵亡/通关取关键词，
+    额度不足取「轮回石额度不足/摘星令不足」，读不出就全部留空，由调用方保守停手
+    （宁可停一天，也不盲目连发消耗轮回石）。
+
+    token_short 单独标出「摘星令」这一类不足（用户 2026-11-26 实测回执
+    「❌ 摘星令不足」就是进不去）：这类不消耗轮回石，调用方可以当场改发
+    「进入#摘星楼」用轮回石进，别把一整天判死。
+    """
+    out = {"floor": None, "died": False, "cleared": False, "need_enter": False,
+           "no_quota": False, "token_short": False, "ended": False}
+    if not blob:
+        return out
+    text = ocr.normalize(blob)
+    m = re.search(r"第(\d{1,2})层", text)
+    if m:
+        out["floor"] = int(m.group(1))
+    # 2026-11-30 00:14 真实回执：进场成功是「摘星楼•1层|•枉死山魈【进入战斗】…
+    # 发送【摘星#技能】开战」——层数格式是「摘星楼•N层」不带「第」字。
+    if out["floor"] is None:
+        m2 = re.search(r"摘星楼[•·・]\s*(\d{1,2})\s*层", text)
+        if m2:
+            out["floor"] = int(m2.group(1))
+    out["died"] = any(k in text for k in ZX_TOWER_DIED)
+    out["cleared"] = any(k in text for k in ZX_TOWER_CLEAR)
+    # 2026-11-27 实测回执（用户截图，@好运气 群）：
+    #   「❌上一层已通关，请先发送【进入#摘星楼】挑战第5层（每层须先进入再发送
+    #     【摘星#技能】）」
+    # 含义是「当前层已过，但要进下一层必须先手动发进入指令」，这里含「通关」
+    # 会被 cleared 命中，但「第5层」是**目标层**不是已通关层，绝不能 +1。
+    # 单独标 need_enter，调用方据此把 floor 记成目标层 N 并立刻重发进入指令。
+    out["need_enter"] = bool(re.search(
+        r"上一层已通关|须先进入|请先.{0,12}进入.{0,12}摘星楼|每层须先进入", text))
+    out["token_short"] = bool(re.search(
+        r"摘星令(?:数量|额度|余额)?(?:不足|不够|已?用完|已用尽)"
+        r"|没有摘星令|无摘星令", text))
+    out["no_quota"] = out["token_short"] or bool(re.search(
+        r"轮回石(?:额度)?不足|额度不足|轮回石不足|额度已用(?:完|尽)", text))
+    # 2026-11-30 真实回执校准：「今日已挑战:1/50层」是**进度**（当前爬到第 1 层），
+    # 不是「已结束」——此前 ended 正则命中「今日已」把进场成功误判成当天弃疗
+    # （00:14 进了第 1 层后技能一发没发，白耗 1 个摘星令）。在场特征（【进入战斗】
+    # /开战提示/防守方血量）或进度数字存在时不判 ended。
+    battle_live = bool(re.search(
+        r"【进入战斗】|摘星#?技能】?\s*开战|防守方[\d,]+\s*/", text))
+    progress = bool(re.search(r"今日已挑战[:：]\s*\d+\s*/\s*\d+", text))
+    ended_hit = bool(re.search(
+        r"已结束|不可再进|明日再来|无法(?:进入|再进)|今日(?:已|挑战已|仅)", text))
+    out["ended"] = ended_hit and not battle_live and not progress
+    return out
+
+
+# ---- 摘星楼斩杀线（用户 2026-11-28 表格）----
+# 每层摘星怪属性：(攻击下限, 攻击上限, 法防/物防, 暴击, 防爆/命中, 生命)
+# ①命中斩杀线：自身闪避÷3 ≥ 摘星命中 → 100% 闪避（妖族 ÷2.7）
+# ②攻击斩杀线：自身生命÷5 + 自身最低防御×2 ≥ 摘星攻击上限 → 100% 不死
+#   （前提：自身防爆 ≥ 摘星暴击）
+ZHAIXING_FLOOR_REQ = [
+    (2800, 8400, 1200, 1800, 2400, 120000),
+    (5600, 16800, 2400, 3600, 4800, 240000),
+    (8400, 25200, 3600, 5400, 7200, 360000),
+    (11200, 33600, 4800, 7200, 9600, 480000),
+    (14000, 42000, 6000, 9000, 12000, 600000),
+    (16800, 50400, 7200, 10800, 14400, 720000),
+    (19600, 58800, 8400, 12600, 16800, 840000),
+    (22400, 67200, 9600, 14400, 19200, 960000),
+    (25200, 75600, 10800, 16200, 21600, 1080000),
+    (28000, 84000, 12000, 18000, 24000, 1200000),
+    (36400, 109200, 15600, 23400, 31200, 1560000),
+    (44800, 134400, 19200, 28800, 38400, 1920000),
+    (53200, 159600, 22800, 34200, 45600, 2280000),
+    (61600, 184800, 26400, 39600, 52800, 2640000),
+    (70000, 210000, 30000, 45000, 60000, 3000000),
+    (78400, 235200, 33600, 50400, 67200, 3360000),
+    (86800, 260400, 37200, 55800, 74400, 3720000),
+    (95200, 285600, 40800, 61200, 81600, 4080000),
+    (103600, 310800, 44400, 66600, 88800, 4440000),
+    (112000, 336000, 48000, 72000, 96000, 4800000),
+    (126000, 378000, 54000, 81000, 108000, 5400000),
+    (140000, 420000, 60000, 90000, 120000, 6000000),
+    (154000, 462000, 66000, 99000, 132000, 6600000),
+    (168000, 504000, 72000, 108000, 144000, 7200000),
+    (182000, 546000, 78000, 117000, 156000, 7800000),
+    (196000, 588000, 84000, 126000, 168000, 8400000),
+    (210000, 630000, 90000, 135000, 180000, 9000000),
+    (224000, 672000, 96000, 144000, 192000, 9600000),
+    (238000, 714000, 102000, 153000, 204000, 10200000),
+    (252000, 756000, 108000, 162000, 216000, 10800000),
+    (280000, 840000, 120000, 180000, 240000, 12000000),
+    (308000, 924000, 132000, 198000, 264000, 13200000),
+    (336000, 1008000, 144000, 216000, 288000, 14400000),
+    (364000, 1092000, 156000, 234000, 312000, 15600000),
+    (392000, 1176000, 168000, 252000, 336000, 16800000),
+    (420000, 1260000, 180000, 270000, 360000, 18000000),
+    (448000, 1344000, 192000, 288000, 384000, 19200000),
+    (476000, 1428000, 204000, 306000, 408000, 20400000),
+    (504000, 1512000, 216000, 324000, 432000, 21600000),
+    (532000, 1596000, 228000, 342000, 456000, 22800000),
+    (616000, 1848000, 264000, 396000, 528000, 26400000),
+    (700000, 2100000, 300000, 450000, 600000, 30000000),
+    (784000, 2352000, 336000, 504000, 672000, 33600000),
+    (868000, 2604000, 372000, 558000, 744000, 37200000),
+    (952000, 2856000, 408000, 612000, 816000, 40800000),
+    (1036000, 3108000, 444000, 666000, 888000, 44400000),
+    (1120000, 3360000, 480000, 720000, 960000, 48000000),
+    (1204000, 3612000, 516000, 774000, 1032000, 51600000),
+    (1288000, 3864000, 552000, 828000, 1104000, 55200000),
+    (1372000, 4116000, 588000, 882000, 1176000, 58800000),
+]
+ZHAIXING_MAX_FLOOR = len(ZHAIXING_FLOOR_REQ)
+
+
+def parse_attributes(blob):
+    """「属性」回复 → {level, hp, dodge, hit, crit, crit_guard, def_min, faction}。
+
+    实测格式（2026-11-28）：emoji 图标 + 「闪　避：44890」「生命：164550/164550」
+    「流派：神族」。OCR 去空白后按标签取数；读不出的字段留 None。
+    """
+    s = ocr.normalize(blob or "")
+    if not s or ("属性" not in s and "等级" not in s):
+        return {}
+
+    def num(label):
+        m = re.search(label + r"[^0-9]{0,4}([\d,，]{2,12})", s)
+        if not m:
+            return None
+        return int(re.sub(r"[,，]", "", m.group(1)))
+
+    attrs = {}
+    for key, label in (("level", "等级"), ("dodge", "闪避"), ("hit", "命中"),
+                       ("crit", "暴击"), ("crit_guard", "防爆"),
+                       ("def_phys", "物防"), ("def_magic", "法防"),
+                       ("power", "战力")):
+        attrs[key] = num(label)
+    m = re.search(r"生命[^0-9]{0,4}([\d,，]{2,12})", s)
+    attrs["hp"] = int(re.sub(r"[,，]", "", m.group(1))) if m else None
+    m = re.search(r"流派[:：]?([\u4e00-\u9fff]{1,4}?)(?:族|$)", s)
+    attrs["faction"] = (m.group(1) + "族") if m else None
+    if attrs["def_phys"] is not None and attrs["def_magic"] is not None:
+        attrs["def_min"] = min(attrs["def_phys"], attrs["def_magic"])
+    else:
+        attrs["def_min"] = attrs["def_phys"] or attrs["def_magic"]
+    return attrs
+
+
+def zhaixing_safe_floor(attrs):
+    """按斩杀线表算当前属性最高能安全打到的层数；属性读不出返回 None。
+
+    每层满足①（100% 闪避）或②（100% 不死，需防爆≥暴击）即可存活；
+    表格逐层递增，遇到第一层两条都不满足就停，返回上一层。
+    """
+    if not attrs:
+        return None
+    dodge, hp = attrs.get("dodge"), attrs.get("hp")
+    def_min, guard = attrs.get("def_min"), attrs.get("crit_guard")
+    if dodge is None and (hp is None or def_min is None or guard is None):
+        return None
+    div = 2.7 if (attrs.get("faction") or "").startswith("妖") else 3.0
+    safe = 0
+    for floor, (_, atk_max, _, crit, hit, _) in enumerate(ZHAIXING_FLOOR_REQ, 1):
+        dodge_ok = dodge is not None and dodge / div >= hit
+        survive_ok = (hp is not None and def_min is not None and guard is not None
+                      and hp / 5 + def_min * 2 >= atk_max and guard >= crit)
+        if not (dodge_ok or survive_ok):
+            break
+        safe = floor
+    return safe or None
+
+
+def _record_switch(cfg, task, target, ok, why=None, shot=None, title=None):
+    """记录自动切群结果；记录本身失败绝不能影响「发不发」这个安全判定。"""
+    payload = {"task": task, "target": target, "ok": ok}
+    if why:
+        payload["why"] = why
+    if shot:
+        payload["shot"] = shot
+    if title:
+        payload["title"] = title
+    try:
+        record(cfg, "auto_switch", **payload)
+    except Exception:
+        pass
+
+
+def _task_group(cfg, task):
+    """任务级目标群 → (校验用 needles, 切群用的列表关键词)。
+
+    config 写法两种都认::
+
+        group: 百级群                        # 校验和切群都用这一条
+        group: {name: 百级群, match: 百级群}  # 分开写：name 给左侧列表匹配，match 给标题区校验
+
+    2026-11-28 用户：乱斗报名和乱斗任务必须在「部落常驻🏠 ☯️百级群 🈲黄赌毒」
+    里做，不在就切过去。emoji 让 OCR 认不稳，所以校验只用「百级群」这种稳定子串，
+    切群也是点左侧列表里含「百级群」的那一行（act.switch_chat 要求唯一包含）。
+    """
+    spec = (task or {}).get("group") if isinstance(task, dict) else None
+    if not spec:
+        return [], ""
+    if isinstance(spec, str):
+        spec = {"name": spec, "match": spec}
+    if not isinstance(spec, dict):
+        return [], ""
+    name = str(spec.get("name") or "").strip()
+    match = str(spec.get("match") or name).strip()
+    return ([match] if match else []), name
+
+
+def _ensure_chat(cfg, win, task=None, img=None):
+    """群校验 + 自动切群：不在目标群时切到默认群，切完必须重新校验通过。
+
+    任务配了 ``group`` 时目标就是那个群（乱斗 → 百级群），否则按 target 白名单
+    与默认群。返回 (verify_info, img)。切不过去就把最后一次的 GuardError 抛给
+    调用方，保持原来「refused」的语义——宁可什么都不发，也不能发错群。
+    """
+    needles, switch_name = _task_group(cfg, _task_group_ctx.get())
+    extra = {"needles": needles} if needles else {}
+    img = img if img is not None else capture.capture(win)
+    try:
+        info = safety.verify_target(cfg, capture.title_crops(img, cfg), **extra)
+        matched = info.get("matched") or ""
+        # 换了群（自动切/用户手动点）→ 沉默计数从头数，别把上一个群的账记到新群上
+        if matched and matched != _GROUP_STATE.get("name"):
+            _GROUP_STATE["silent"] = 0
+        _GROUP_STATE["name"] = matched or _GROUP_STATE.get("name") or ""
+        return info, img
+    except safety.GuardError as exc:
+        # except 块结束后 exc 会被删除，必须另存一份给下面的兜底 raise 用
+        first = exc
+    try:
+        if not safety.auto_switch_enabled(cfg):
+            raise first
+        # 任务级群优先：切群目标就是那个群（不再退回「默认群」，否则乱斗会
+        # 被切到 4~15本群，随后校验失败，任务直接拒发）。
+        target = switch_name or (needles[0] if needles else "") or safety.default_target(cfg)
+        if not target:
+            raise first
+        try:
+            act.switch_chat(cfg, win, target)
+        except Exception as exc:  # ActError / 窗口丢失都算切换失败，不影响原判定
+            _record_switch(cfg, task, target, False, why=str(exc))
+            raise first
+        img2 = capture.capture(win)
+        try:
+            info = safety.verify_target(cfg, capture.title_crops(img2, cfg), **extra)
+        except safety.GuardError as second:
+            path = snapshot(cfg, win, "wrong-chat-switch")
+            _record_switch(cfg, task, target, False, why=str(second), shot=path)
+            raise second
+        _record_switch(cfg, task, target, True, title=info.get("title_text"))
+        _GROUP_STATE["name"] = info.get("matched") or target
+        return info, img2
+    except safety.GuardError:
+        raise
+    except Exception:
+        # 配置读不出/切群链路里任何意外：按原判定拒绝发送，绝不降级放行
+        raise first
+
+
+def _guard_chat(cfg, win, task=None):
+    """routine 中途用户可能切走会话，每次发送前重验标题区，防指令发错群。"""
+    try:
+        _ensure_chat(cfg, win, task)
+    except safety.GuardError as exc:
+        raise act.ActError("会话校验失败：%s" % exc)
+
+
+# ---- 群一直不回复就换下一个群（用户 2026-11-29）----
+# 群里的机器人被踢 / 被禁言 / 群消息被限流时，指令发得出去但永远等不到回复，
+# 任务就整晚空转。这里按「连续读不到回复」计数：同一个群连续 N 次（默认 3）
+# 没拿到任何符合 accept 的回复，就切到白名单里的下一个群接着跑，切完必须重新
+# 校验标题区才算成功；任何一条合格回复都清零。计数只在内存：重启后重新数，
+# 最多再多等 3 轮，不必落盘（state.json 是整份覆盖写，越少掺和越安全）。
+_GROUP_STATE = {"name": "", "silent": 0, "last_switch_at": 0.0,
+                "last_to": ""}
+
+
+def _target_cfg(cfg):
+    raw = getattr(cfg, "target", None)
+    return raw if hasattr(raw, "get") else {}
+
+
+def group_silent_limit(cfg):
+    """连续几次「无回复」才换群（target.silent_switch_after，默认 3）。"""
+    raw = _target_cfg(cfg).get("silent_switch_after")
+    try:
+        n = 3 if raw is None else int(raw)
+    except (TypeError, ValueError):
+        n = 3
+    return max(1, n)
+
+
+def group_switch_cooldown(cfg):
+    """两次换群之间至少隔多久（target.silent_switch_cooldown_sec，默认 600 秒）。
+
+    没有这个间隔，一个任务里连发几条查询就会把几个群一路点过去，反而把本来
+    正常的群也换掉。写 0 表示不设间隔（测试/手动调参用）。
+    """
+    raw = _target_cfg(cfg).get("silent_switch_cooldown_sec")
+    try:
+        n = 600 if raw is None else int(raw)
+    except (TypeError, ValueError):
+        n = 600
+    return max(0, n)
+
+
+def next_group(cfg, current=""):
+    """白名单里 current 的下一个群（循环）；current 认不出来就用第一个。"""
+    names = [n for n in safety.target_candidates(cfg) if n]
+    if not names:
+        return ""
+    if current in names:
+        return names[(names.index(current) + 1) % len(names)]
+    return names[0]
+
+
+def _note_group_reply(cfg=None):
+    """读到任何一条合格回复 → 这个群还活着，清零。"""
+    _GROUP_STATE["silent"] = 0
+
+
+def _note_group_silent(cfg, win, scale, what=""):
+    """又一次读不到回复：够数就换下一个群，换成功清零；换失败继续数。
+
+    换群只是兜底优化，任何异常（配置/窗口/OCR 出问题）都不许往上冒——
+    它挂在 `_query_reply` 的出口上，抛出去就等于整条发送链路崩了。
+    """
+    try:
+        # 任务自己锁了群的（乱斗必须百级群）不许乱换：换走也会被下次校验拽回来
+        if _task_group_ctx.get():
+            return False
+        if not safety.auto_switch_enabled(cfg):
+            return False
+        _GROUP_STATE["silent"] = int(_GROUP_STATE.get("silent") or 0) + 1
+        if _GROUP_STATE["silent"] < group_silent_limit(cfg):
+            return False
+        now = time.time()
+        if now - float(_GROUP_STATE.get("last_switch_at") or 0) < group_switch_cooldown(cfg):
+            return False
+        cur = _GROUP_STATE.get("name") or ""
+        target = next_group(cfg, cur)
+        if not target or target == cur:
+            return False
+        _GROUP_STATE["last_switch_at"] = now     # 失败也计时，不要连环点击
+        silent = _GROUP_STATE["silent"]
+        try:
+            act.switch_chat(cfg, win, target)
+            info = safety.verify_target(cfg, capture.title_crops(capture.capture(win), cfg),
+                                        needles=[target])
+        except Exception as exc:  # 切群任何异常都不能把发送链路带崩，只记账
+            record(cfg, "group_switch", frm=cur, to=target, ok=False, why=str(exc)[:200])
+            record_ledger(cfg, "group", event="switch_failed", frm=cur, to=target,
+                          silent=silent, what=what, why=str(exc)[:200])
+            return False
+        _GROUP_STATE.update(name=info.get("matched") or target, silent=0,
+                            last_to=target)
+        record(cfg, "group_switch", frm=cur, to=target, ok=True,
+               why="%d 次无回复" % silent, title=info.get("title_text"))
+        record_ledger(cfg, "group", event="switch", frm=cur, to=target, silent=silent,
+                      what=what, title=info.get("title_text"))
+        return True
+    except Exception:  # 配置读不出/记录失败等：当作没换，继续下一轮
+        return False
+
+
+def _send_plain(cfg, win, scale, text, wait=1.5):
+    """发一条指令并确认回执，不等回复内容。"""
+    with act.SEND_LOCK:
+        _guard_chat(cfg, win)
+        typed = act.type_into_composer(cfg, win, scale, text)
+        confirm = act.confirm_sent(cfg, win, scale, text)
+        time.sleep(wait)
+    return {"command": text, "ok": bool(confirm.get("ok")), "verified": typed["verified"]}
+
+
+# ---- 技能共用冷却 + 连发（用户 2026-11-22）----
+# 乱斗 / 世界boss 等非争霸活动共用一份技能冷却池（state.json 的 skill_cd：
+# {a/q/w/e: 可再发时间戳}）。发技能前先看池子，冷却中的直接跳过，不再靠
+# 「没回复 = 还在冷却」一条一条等回复超时；冷却好的技能一口气连发出去，
+# 发完统一读一次回复判散场/击杀。争霸仍然只发「争霸技能」看面板冷却
+# （各技能独立 5 分钟），但发完也把用掉的技能写进共用池，别的活动一起避开。
+SKILL_CD_KEY = "skill_cd"
+
+
+def _skill_cd_sec(cfg, kind=None):
+    """技能冷却时长：活动自己的 <kind>.skill_cd_sec 优先，其次 skills.cd_sec。
+
+    2026-11-23 起共用池只剩乱斗/争霸；世界boss 的独立池兜底也走这里，
+    现配 120 秒（实测游戏 CD 只有 20~90 秒）。乱斗等没单独配的走
+    skills.cd_sec（默认 300 秒）。
+    """
+    if kind:
+        sec = cfg.raw.get(kind) or {}
+        try:
+            own = int(sec.get("skill_cd_sec") or 0)
+        except (TypeError, ValueError):
+            own = 0
+        if own > 0:
+            return own
+    sec = cfg.raw.get("skills") or {}
+    try:
+        return int(sec.get("cd_sec", 300) or 300)
+    except (TypeError, ValueError):
+        return 300
+
+
+def _free_skills(cfg):
+    """无冷却、每轮必发的技能（默认 a = 神威斩），不写进共用池也不被它拦住。"""
+    sec = cfg.raw.get("skills") or {}
+    raw = sec.get("free_skills")
+    if raw is None:
+        raw = ["a"]
+    return {str(s).strip().lower() for s in raw if str(s).strip()}
+
+
+def _skills_ready(state, cfg, letters, now=None):
+    """按共用冷却池分流：返回 (可发技能列表, [(技能, 剩余秒数), ...])。"""
+    now = now or time.time()
+    pool = (state.data.get(SKILL_CD_KEY) or {}) if state is not None else {}
+    free = _free_skills(cfg)
+    ready, cooling = [], []
+    for key in letters:
+        key = str(key).strip().lower()
+        if not key:
+            continue
+        until = float(pool.get(key) or 0)
+        if key in free or now >= until:
+            ready.append(key)
+        else:
+            cooling.append((key, until - now))
+    return ready, cooling
+
+
+def _mark_skill_cd(state, cfg, letters, kind=None, now=None):
+    """把刚发过的技能写进共用池；返回本次冷却到点的时间戳。"""
+    if state is None:
+        return None
+    now = now or time.time()
+    free = _free_skills(cfg)
+    pool = dict(state.data.get(SKILL_CD_KEY) or {})
+    until = now + _skill_cd_sec(cfg, kind)
+    for key in letters:
+        key = str(key).strip().lower()
+        if key and key not in free:
+            pool[key] = until
+    state.data[SKILL_CD_KEY] = pool
+    state.save()
+    return until
+
+
+def _reply_skill_cooling(reply, skill_key=None):
+    """技能回复是否表示该技能在冷却（用户 2026-11-23：有 CD 字样=不可用）。
+
+    命中任一即判冷却：面板式 `cd:HH:MM:SS`、`CD` 字样、`冷却中/还需等待`。
+    但「造成伤害/暴击」等战斗文本优先——说明技能其实放出去了，不误判。
+    """
+    if not reply:
+        return False
+    # 真打出了伤害就不是冷却（面板可能附带旧 cd 行）
+    if any(k in reply for k in ("造成", "伤害", "暴击", "击败", "击杀", "结算")):
+        return False
+    compact = reply.replace(" ", "")
+    if re.search(r"[Cc][Dd][:：\s]*\d", compact) or re.search(r"[Cc][Dd]\d", compact):
+        return True
+    # 裸「CD」字样也算（如「该技能 CD」）；CD 后不是字母，避免误伤 cdkey 之类
+    if re.search(r"[Cc][Dd](?![A-Za-z])", compact):
+        return True
+    if "冷却中" in compact or "技能冷却" in compact or "尚在冷却" in compact:
+        return True
+    return False
+
+
+def _set_skill_cd(state, cfg, key, ready, kind=None, now=None):
+    """按技能回复面板设置/清除单个技能的冷却（用户 2026-11-23）。
+
+    ready=False（回复带 cd:）→ 写进共用池，本地计时兜底；
+    ready=True（回复「可用」/数值）→ 清掉池记录，下一轮立即可发。
+    与 _mark_skill_cd 的区别：这里由真实回复驱动，能修正本地计时偏差。
+    """
+    if state is None:
+        return
+    key = str(key).strip().lower()
+    if not key or key in _free_skills(cfg):
+        return
+    now = now or time.time()
+    pool = dict(state.data.get(SKILL_CD_KEY) or {})
+    if ready:
+        pool.pop(key, None)
+    else:
+        pool[key] = now + _skill_cd_sec(cfg, kind)
+    state.data[SKILL_CD_KEY] = pool
+    state.save()
+
+
+# ---- 秘境 + 世界boss 共用技能冷却池（用户 2026-11-25）----
+# 游戏里「秘境#a/q/w/e」和「boss#a/q/w/e」放的是同一组技能（神威斩/天帝之怒/
+# 神恩浩荡/天道裁决），冷却是共用的：秘境放过 q，世界boss 的 q 也在冷却里。
+# 用户明确：秘境、世界boss 的技能冷却时间共用，只有争霸不共用（争霸有自己的
+# 「争霸技能」面板 cd:HH:MM:SS），乱斗保持现状用自己的 skill_cd。
+# 共用池落在独立文件 .wxmacro/skill_cd_shared.json：秘境线程（mission.json）
+# 与调度线程（state.json）各读各写，谁也别把对方的整块状态覆盖掉；读写都走
+# 原子替换 + 进程锁，读到的真实面板 CD（cd:HH:MM:SS 墙钟到点）会覆盖本地兜底。
+SHARED_SKILL_CD_FILE = "skill_cd_shared.json"
+_shared_cd_lock = threading.RLock()
+
+
+def _shared_cd_path(cfg):
+    return os.path.join(cfg.state_dir, SHARED_SKILL_CD_FILE)
+
+
+def _shared_skill_pool(cfg):
+    """秘境+世界boss 共用池：{a/q/w/e: 可再发 Unix 时间戳}。"""
+    try:
+        with open(_shared_cd_path(cfg), "r", encoding="utf-8") as fh:
+            raw = json.load(fh) or {}
+        return {str(k): float(v) for k, v in raw.items()}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_shared_skill_pool(cfg, pool):
+    path = _shared_cd_path(cfg)
+    os.makedirs(cfg.state_dir, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(pool, fh, ensure_ascii=False)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        # 原子替换被拒（沙箱/占用）时降级直写：技能冷却池写不进去会让所有战斗
+        # 都卡在「冷却中」，宁可短暂非原子也要落盘。
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(pool, fh, ensure_ascii=False)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _shared_skills_ready(cfg, letters, now=None):
+    """按共用池分流，返回 (可发技能列表, [(技能, 剩余秒数), ...])。"""
+    now = now or time.time()
+    pool = _shared_skill_pool(cfg)
+    free = _free_skills(cfg)
+    ready, cooling = [], []
+    for key in letters:
+        key = str(key).strip().lower()
+        if not key:
+            continue
+        until = float(pool.get(key) or 0)
+        if key in free or now >= until:
+            ready.append(key)
+        else:
+            cooling.append((key, until - now))
+    return ready, cooling
+
+
+def _mark_shared_skill_cd(cfg, letters, now=None):
+    """刚发过的技能写进共用池（本地兜底，用 worldboss.skill_cd_sec）。"""
+    now = now or time.time()
+    free = _free_skills(cfg)
+    with _shared_cd_lock:
+        pool = _shared_skill_pool(cfg)
+        until = now + _skill_cd_sec(cfg, "worldboss")
+        for key in letters:
+            key = str(key).strip().lower()
+            if key and key not in free:
+                pool[key] = until
+        _save_shared_skill_pool(cfg, pool)
+    return until
+
+
+def _apply_shared_skill_board(cfg, blob, now=None):
+    """用真实面板 CD 修正共用池；争霸面板与乱斗的 skill_cd 不受影响。"""
+    now = now or time.time()
+    board = parse_worldboss_skill_board_cd(blob, now=now)
+    if not board:
+        return board
+    free = _free_skills(cfg)
+    with _shared_cd_lock:
+        pool = _shared_skill_pool(cfg)
+        for key, (ready, until) in board.items():
+            if key in free:
+                continue
+            if ready:
+                pool.pop(key, None)
+            elif until:
+                pool[key] = until
+        _save_shared_skill_pool(cfg, pool)
+    return board
+
+
+def parse_worldboss_skill_board_cd(blob, now=None):
+    """连发回复里的「=====我的技能=====」→ {key: (可用?, 到点时间戳|0)}。
+
+    实测（20261121 00:26:24 / 20261122 04:59:54 的 worldboss_attack raw）：
+    `【神威斩】cd:00:26:44【天帝之怒】cd:00:26:50…【回血】可用`
+    cd:HH:MM:SS 是墙钟到点时刻（当时只差 20~90 秒），不是剩余时长；
+    「可用/可以」或 X/Y（Y>=X，实测是技能数值不是冷却）= 立即可放。
+    面板里没出现该技能名 → 不返回该 key，交给本地计时兜底（旧逻辑把「没读到」
+    一律判不可用并再压 600 秒，正是 e/w/q 长期被锁的原因）。
+    """
+    now = now if now is not None else time.time()
+    out = {}
+    if not blob:
+        return out
+    tm = time.localtime(now)
+    now_sod = tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec
+    compact = blob.replace(" ", "")
+    for key, name in BOSS_SKILLS.items():
+        i = compact.find(name)
+        if i < 0:
+            continue
+        window = compact[i:i + 26]
+        mcd = re.search(r"[Cc][Dd]\D{0,3}(\d{1,2})\D(\d{1,2})\D(\d{1,2})", window)
+        mok = re.search(r"可用|可以", window)
+        mnum = re.search(r"(\d+)[/／](\d+)", window)
+        if mcd and (mok is None or mcd.start() < mok.start()):
+            sod = int(mcd.group(1)) * 3600 + int(mcd.group(2)) * 60 + int(mcd.group(3))
+            delta = sod - now_sod
+            if delta < -3600:          # 跨天：23:59 时面板写 00:00:30
+                delta += 86400
+            out[key] = (delta <= 0, now + delta if delta > 0 else 0)
+        elif mok or (mnum and int(mnum.group(2)) >= int(mnum.group(1))):
+            out[key] = (True, 0)
+        elif mnum:
+            out[key] = (False, 0)     # Y<X 保守判冷却，但无到点时间 → 兜底不动
+    return out
+
+
+def _worldboss_skill_pool(state):
+    """兼容旧调用：秘境+世界boss 共用池（已从 state.json 挪到独立文件）。"""
+    cfg = getattr(state, "cfg", None)
+    return _shared_skill_pool(cfg) if cfg is not None else {}
+
+
+def _worldboss_skills_ready(state, cfg, letters, now=None):
+    return _shared_skills_ready(cfg, letters, now=now)
+
+
+def _mark_worldboss_skill_cd(state, cfg, letters, now=None):
+    return _mark_shared_skill_cd(cfg, letters, now=now)
+
+
+def _apply_worldboss_skill_board(state, cfg, blob, now=None):
+    """用真实面板 CD 修正共用池（面板没列出的技能保持本地兜底）。"""
+    return _apply_shared_skill_board(cfg, blob, now=now)
+
+
+def _burst_send(cfg, win, scale, commands, gap=0.8):
+    """技能连发：一条接一条发出去，每条只确认回执，不等机器人回复。
+
+    冷却已经由共用池（_skills_ready）判断过，所以这里不再靠「没回复」逐条
+    等超时——原先四个技能各等 10~20 秒，冷却中的还白等一整轮。
+    """
+    out = []
+    with act.SEND_LOCK:
+        for text in commands:
+            _guard_chat(cfg, win)
+            typed = act.type_into_composer(cfg, win, scale, text)
+            confirm = act.confirm_sent(cfg, win, scale, text)
+            out.append({"command": text, "ok": bool(confirm.get("ok")),
+                        "verified": typed["verified"]})
+            if gap:
+                time.sleep(gap)
+    return out
+
+
+def _capture_lines(cfg, win):
+    return ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+
+
+def _pre_sky_block(cfg, win):
+    """连发前记下最后一条回复，连发后据此只收新增的回复块。"""
+    try:
+        return _last_sky_block(_capture_lines(cfg, win))
+    except Exception:
+        return ""
+
+
+def _own_cmd_index(lines, text):
+    """在消息区 OCR 结果里找「自己刚发的那条指令」，返回行号（找不到 None）。
+
+    changed=False 的只读查询靠它切时间线：只有它之后的 @ 块才算这次查询的
+    回复。群里播报很密时，游戏面板常常夹在别人消息中间，只看最后一块读不到。
+    """
+    want = ocr.normalize(text)
+    if not want:
+        return None
+    # 只认右侧气泡（自己发的），否则会把回复面板里同名的「=====争霸技能=====」
+    # 当成自己那条，切点跑到回复后面去，反而读不到。
+    w = max((l.x + l.w) for l in lines) or 1
+    fallback = None
+    for i in range(len(lines) - 1, -1, -1):
+        if want not in ocr.normalize(lines[i].text):
+            continue
+        if lines[i].x > 0.55 * w:
+            return i
+        if fallback is None:
+            fallback = i
+    return fallback
+
+
+def _sky_blocks(lines):
+    """把消息区切成 @ 锚点开头的回复块（_last_sky_block 的多块版本）。"""
+    idxs = [i for i, l in enumerate(lines) if RE_SKY_ANCHOR.match(ocr.normalize(l.text.strip()))]
+    if not idxs:
+        return []
+    w = max((l.x + l.w) for l in lines) or 1
+    blocks = []
+    for n, i in enumerate(idxs):
+        end = idxs[n + 1] if n + 1 < len(idxs) else len(lines)
+        parts = []
+        for l in lines[i:end]:
+            if l.x > 0.55 * w:
+                break
+            if parts and "@" in l.text:
+                break
+            parts.append(l.text)
+        blocks.append("".join(ocr.normalize(t) for t in parts))
+    return blocks
+
+
+# 争霸连发后只收内容确实在讲争霸的回复块。_sky_blocks 只按 @ 锚点切块，
+# 别人发的秘境战斗/西行回复也会进候选（2026-11-22 事故：@蓝可乐 的秘境
+# 战斗回复被记成争霸 reply），更糟的是真实「未应援」可能被 want 条数挤掉。
+ZHENGBA_REPLY_HINTS = ("争霸", "奋勇", "出击", "阵营", "应援", "进攻", "积分")
+
+
+def _is_zhengba_reply(block):
+    return any(k in block for k in ZHENGBA_REPLY_HINTS)
+
+
+def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0, accept=None):
+    """连发技能后统一读一次消息区，返回本轮新增回复拼成的文本。
+
+    收到 want 条新回复就立刻返回（不等满 timeout）；读不到（截图失败/OCR 空）
+    返回空串——这里只用来判散场/击杀，读不到不该打断技能连发。
+    accept: 可选内容过滤（如争霸只收含争霸关键词的块），None 表示全收。
+    """
+    if settle:
+        time.sleep(settle)
+    deadline = time.time() + max(0.0, timeout)
+    want = max(1, int(want))
+    while True:
+        try:
+            blocks = _sky_blocks(_capture_lines(cfg, win))
+        except Exception:
+            return ""
+        new = []
+        if blocks:
+            idx = -1
+            if pre_block:
+                for j in range(len(blocks) - 1, -1, -1):
+                    if blocks[j] == pre_block:
+                        idx = j
+                        break
+            new = blocks[idx + 1:] if idx >= 0 else blocks[-want:]
+        if accept:
+            new = [b for b in new if accept(b)]
+        if len(new) >= want:
+            return "".join(new)
+        if time.time() >= deadline:
+            return "".join(new)
+        time.sleep(0.7)
+
+
+# ---- 双修↔副本 12 小时状态机（用户 2026-11-23）----
+# 规则（用户确认）：
+#   1) 双修按「实际开始时间」满 12 小时才结束；早于 12h 一律不结束双修。
+#   2) 满 12h 后结束双修：当天打怪次数没用完 → 开副本去打怪；用完了 → 再双修（重新计时 12h）。
+#   3) 副本中：打怪 + 合欢魔主当天都做完 → 立刻结束副本回双修（不再挂满 12h）。
+# 状态存 state.data["dual_dungeon"] = {"phase": "dual"|"dungeon", "started_at": ts}。
+DUAL_CYCLE_SEC = 12 * 3600
+
+# 游戏「状态」回复实测（2026-11-25）：
+#   副本探索中 / 双修中(与【玩家255x】) / 当前未在副本中
+#   「持续时长13小时41分钟」「持续时长7分钟」都出现过，OCR 常吃掉空格。
+# 之前只按 state.data["dual_dungeon"] 的 phase 判，游戏里早已结束副本/双修时
+# 本地还以为在挂机，于是 12h 到了也不收尾。现在以游戏状态为准。
+RE_DD_HOURS = re.compile(r"持续时长\D{0,6}(\d+)\s*小时(?:\D{0,3}(\d+)\s*分钟)?")
+RE_DD_MINUTES = re.compile(r"持续时长\D{0,6}(\d+)\s*分钟")
+
+
+def parse_dd_status(blob):
+    """从「状态」回复读挂机模式和已持续分钟数。
+
+    返回 {"mode": "dungeon"|"dual"|"none"|None, "minutes": int|None, "blob": 原文}。
+    模式读不出时返回 None，调用方必须保守跳过，不能凭本地状态乱发结束指令。
+    """
+    norm = ocr.normalize(blob or "")
+    if "副本探索中" in norm:
+        mode = "dungeon"
+    elif "双修中" in norm:
+        mode = "dual"
+    elif "当前未在副本中" in norm or "未在副本" in norm:
+        mode = "none"
+    else:
+        mode = None
+    minutes = None
+    m = RE_DD_HOURS.search(norm)
+    if m:
+        minutes = int(m.group(1)) * 60 + int(m.group(2) or 0)
+    else:
+        m = RE_DD_MINUTES.search(norm)
+        if m:
+            minutes = int(m.group(1))
+    return {"mode": mode, "minutes": minutes, "blob": blob or ""}
+
+
+def _dd_observe(cfg, win, scale):
+    """查一次游戏状态；读不出时明确失败，不拿旧 phase 猜。"""
+    blob = _query_reply(cfg, win, scale, "状态",
+                        accept=lambda b: "状态" in b or "血量" in b or "副本" in b,
+                        timeout=20, changed=False)
+    obs = parse_dd_status(blob)
+    if not blob or obs["mode"] is None:
+        return None, "状态读不出，不擅自结束副本/双修"
+    return obs, ""
+
+
+# 副本占用回执（用户 2026-11-26 实测）：
+#   ❌【龙霸天徒弟king】正在副本中，请先【结束副本】
+# 双修 / 进入副本 撞上它，说明旧副本还挂着（「状态」可能读成「未在副本中」）。
+# 处理：先发「结束副本」把旧副本踢掉，再按原意重来——要进副本就重新进，
+# 要双修就重新双修。否则之后每条指令都会被这条提示拦住，白转一整轮。
+RE_DD_BUSY = re.compile(r"正在副本中|请先.{0,6}结束副本")
+
+
+def parse_dd_busy(blob):
+    """回执是不是「正在副本中，请先【结束副本】」这类占用提示。"""
+    return bool(RE_DD_BUSY.search(ocr.normalize(blob or "")))
+
+
+def _reply_mark(cfg, win):
+    """记下屏幕上已有的 @ 回复块，事后只认新增的，避免把旧提示当成这次的回复。"""
+    try:
+        lines = ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+    except Exception:
+        return None
+    return set(_sky_blocks(lines))
+
+
+def _peek_reply(cfg, win, mark=None, wait=1.2):
+    """只读：等一小会儿取「新出现的」@ 回复（不发指令）。读不到/异常返回空串。
+
+    mark=None（发送前没抓到屏）时退回读最后一块。群里 worldboss 伤害播报也是
+    @ 开头的块，可能把目标回复挤到中间，所以新增块全部拼起来再判。
+    """
+    if wait:
+        time.sleep(wait)
+    try:
+        lines = ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+    except Exception:
+        return ""
+    if mark is None:
+        return _last_sky_block(lines)
+    blocks = _sky_blocks(lines)
+    new = [b for b in blocks if b not in mark]
+    return "".join(new or blocks[-2:])
+
+
+def _dd_dungeon_layer(cfg, win, scale):
+    """按等级算副本层数（等级÷10，1~20 层）；等级读不出按 1 层。"""
+    try:
+        role = parse_role(_query_reply(cfg, win, scale, "角色",
+                                       accept=lambda b: "等级" in b, timeout=20))
+        level = int(role.get("level", 1) or 1)
+    except (TypeError, ValueError):
+        level = 1
+    return level, max(1, min(20, level // 10))
+
+
+def _dd_sync_observation(state, obs, now_ts):
+    """游戏状态与本地 phase 不一致时纠正，并按持续时长回推实际开始时间。"""
+    dd = _dd_state(state, now_ts)
+    if obs["mode"] in ("dungeon", "dual") and obs["minutes"] is not None:
+        started = now_ts - obs["minutes"] * 60
+    else:
+        started = dd.get("started_at") or now_ts
+    drifted = (dd.get("phase") != obs["mode"]
+               or abs(started - float(dd.get("started_at") or started)) > 120)
+    if drifted:
+        _dd_transition(state, obs["mode"], started)
+    return started, drifted
+
+
+def _dd_daily_cap(cfg, name):
+    for t in cfg.tasks:
+        if t.get("name") == name:
+            return int(t.get("daily_max") or 0)
+    return 0
+
+
+# 任务次数写共享库（2026-11-28 用户）：三台实例各写自己那一行，控制台直接读
+# task_counter 就知道每台今天各做了几次，不用登 VM 翻 state.json。
+# 2026-11-28 用户追加：① 所有带上限的计数都写（不只打怪/合欢）；② 用「设置的
+# 微信号昵称」（mission.reply_mentions，控制台覆盖优先）当 instance 区分，而不是
+# 主机名。注意只改 task_counter 这一路，六界押注的 instance 机制完全不动。
+
+
+def counter_instance(cfg):
+    """次数统计用的实例标识 = 本机微信号昵称（去掉 @），读不到回退 instance_name。
+
+    优先级：mission.json 的 cfg_override.reply_mentions（控制台「回复识别」改的）
+      > config.yaml 的 mission.reply_mentions > ledgerdb.instance_name（主机名/instance.txt）
+    昵称取第一个、去 @ 与空白；为空才回退。这样三台号在控制台次数表里直接显示
+    「龙霸天/好运气/…」而不是 192 / mac 这种主机名。
+    """
+    mentions = []
+    try:
+        state_dir = getattr(cfg, "state_dir", "") or ""
+        path = os.path.join(state_dir, "mission.json") if state_dir else ""
+        if path and os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                ov = (json.load(fh) or {}).get("cfg_override") or {}
+            raw = ov.get("reply_mentions")
+            if isinstance(raw, str):
+                mentions = [x for x in (p.strip() for p in raw.split(",")) if x]
+            elif isinstance(raw, (list, tuple)):
+                mentions = [str(x) for x in raw]
+    except Exception:
+        mentions = []
+    if not mentions:
+        try:
+            raw = (cfg.raw.get("mission") or {}).get("reply_mentions")
+            if isinstance(raw, str):
+                mentions = [x for x in (p.strip() for p in raw.split(",")) if x]
+            elif isinstance(raw, (list, tuple)):
+                mentions = [str(x) for x in raw]
+        except Exception:
+            mentions = []
+    if mentions:
+        name = re.sub(r"^@+", "", str(mentions[0]).strip()).strip()
+        if name:
+            return name[:32]
+    return ledgerdb.instance_name(cfg)
+
+
+def _zhengba_fire_on(cfg):
+    """争霸允许「真发技能」的实例白名单；None = 没配置，保持老行为（全部发）。
+
+    用户 2026-11-28：只有主号进攻，其他号只发「争霸技能」看冷却、不发 争霸#x。
+    config 写法：``zhengba.fire_on: [mac]``（主机名或角色昵称都认，
+    空列表 ``[]`` = 这台机子谁都不发，两台 VM 共用一份 windows/config.yaml 走这条）。
+    """
+    raw = (cfg.zhengba or {}).get("fire_on")
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = [x.strip() for x in raw.split(",")]
+    return [str(x).strip() for x in (raw or []) if str(x).strip()]
+
+
+def _zhengba_can_fire(cfg):
+    """本机是否有资格发 争霸#x：返回 ``(能不能发, 本机名字)``。"""
+    allow = _zhengba_fire_on(cfg)
+    names = []
+    for fn in (ledgerdb.instance_name, counter_instance):
+        try:
+            val = str(fn(cfg) or "")
+        except Exception:
+            val = ""
+        if val and val not in names:
+            names.append(val)
+    who = names[0] if names else "unknown"
+    if allow is None:
+        return True, who
+    hit = [n for n in names if n in allow]
+    return (bool(hit), hit[0] if hit else who)
+
+
+def _counter_rows(cfg, state):
+    """组装本机当日所有「有上限」的次数行：[(task_key, value, cap), ...]。
+
+    · tasks 里带 daily_max 的任务 → state.task_sent_today(name)（发送成功才计数）
+    · 合欢魔主 → 真实召唤成功次数 _hehuan_summons（查面板/补打不占额度）
+    · 世界boss → 「今日已进攻 X/24」的 quota_used/quota_total（召唤次数）
+    · 摘星兑换 → exchange_day_count / exchange_daily_max
+    每一项都带 cap（上限），方便控制台显示「次数 / 上限」。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    rows = []
+    for t in getattr(cfg, "tasks", []) or []:
+        name = t.get("name")
+        cap = int(t.get("daily_max") or 0)
+        if not name or not cap:
+            continue
+        if name == "hehuan_mozhu":
+            continue  # 合欢按真实召唤次数单独写，不用任务触发轮次
+        rows.append((name, int(state.task_sent_today(name)), cap))
+    # 合欢：真实召唤成功（游戏 5 次上限）
+    hehuan_cap = _hehuan_cap(cfg)
+    if hehuan_cap:
+        rows.append(("hehuan", _hehuan_summons(state, today), hehuan_cap))
+    # 世界boss：今日已进攻 X/24（召唤次数；攻击次数不限，不记）
+    wb = state.data.get("worldboss") or {}
+    if wb.get("day") == today and wb.get("quota_used") is not None:
+        wb_total = int(wb.get("quota_total") or 0) or int(
+            ((cfg.raw.get("worldboss") or {}).get("summon_max")) or 0)
+        if wb_total:
+            rows.append(("worldboss_summon", int(wb.get("quota_used") or 0), wb_total))
+    # 摘星兑换：每日最多 exchange_daily_max 次
+    zx = state.data.get("zhaixing_tower") or {}
+    zx_cap = int((cfg.raw.get("zhaixing_tower") or {}).get("exchange_daily_max") or 0)
+    if zx_cap and zx.get("day") == today:
+        rows.append(("zhaixing_exchange",
+                     int(zx.get("exchange_day_count") or 0), zx_cap))
+    return rows
+
+
+def _sync_counter(cfg, state, task=None, name=None):
+    """把本机当日所有有上限的次数刷进共享库；异常一律吞掉（台账不影响发送）。
+
+    每次调用全量刷一遍（而不是只刷当前任务）：不同任务的计数会在对方的轮次里
+    更新（如秘境探测补算打怪数），全量刷保证控制台看到的一直是最新值。
+    """
+    if state is None:
+        return
+    today = datetime.now().strftime("%Y-%m-%d")
+    who = counter_instance(cfg)
+    for key, value, cap in _counter_rows(cfg, state):
+        try:
+            ledgerdb.set_counter(cfg, key, value, cap=cap, day=today, instance=who)
+        except Exception:
+            pass
+
+
+_TASK_NOTE = {}           # task name -> (结论 key, 时间戳)，只压重复心跳，不落盘
+_TASK_NOTE_SEC = 600      # 同任务同结论 10 分钟只记一条，避免刷库
+
+
+def _note_task_result(cfg, task, result):
+    """把每轮任务的结论推进共享库，用来远程区分「根本没跑」和「跑了但跳过」。
+
+    2026-11-28：两台 VM「一条争霸都不发」，共享库里只有结果型台账（fire/halt），
+    任务被窗口/群校验/门禁拦掉时一行都不写，远端完全看不出是哪种情况。这里每轮
+    收尾写一条 task 心跳（节流 10 分钟），控制台/直接查库都能看到 status+why。
+    """
+    if not isinstance(result, dict):
+        return
+    name = str((task or {}).get("name") or "")
+    status = str(result.get("status") or "")
+    if not name or not status:
+        return
+    why = str(result.get("why") or "")[:140]
+    key = status + "|" + why
+    now = time.time()
+    prev = _TASK_NOTE.get(name)
+    if prev and prev[0] == key and now - prev[1] < _TASK_NOTE_SEC:
+        return
+    _TASK_NOTE[name] = (key, now)
+    try:
+        ledgerdb.append(cfg, "task", {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "task": name, "event": status, "status": status, "why": why,
+        })
+    except Exception:
+        pass
+
+
+def _dd_daguai_done(cfg, state, now_ts=None):
+    """当天打怪是否已做完（次数达 daily_max）。"""
+    cap = _dd_daily_cap(cfg, "daguai")
+    return bool(cap) and state.task_sent_today("daguai", now_ts) >= cap
+
+
+def _hehuan_cap(cfg):
+    """今日可召唤次数（游戏内 5 次）：优先任务里的 max_summons，其次 daily_max。"""
+    for t in cfg.tasks:
+        if t.get("name") == "hehuan_mozhu":
+            return int(t.get("max_summons") or t.get("daily_max") or 5)
+    return 5
+
+
+def _hehuan_summons(state, day):
+    """今日**真实召唤成功**次数（不含查面板/补打这类空转轮次）。"""
+    d = state.data.get("hehuan_day") or {}
+    return int(d.get("summons") or 0) if d.get("date") == day else 0
+
+
+def _hehuan_bump(state, day):
+    d = state.data.get("hehuan_day") or {}
+    if d.get("date") != day:
+        d = {"date": day, "summons": 0}
+        state.data["hehuan_day"] = d
+    d["summons"] = int(d.get("summons") or 0) + 1
+    return d["summons"]
+
+
+# 合欢魔主回执识别（用户 2026-11-26）。踩过的坑：boss 面板里写着「下次召唤冷却：
+# 30分钟」，旧逻辑把「冷却」当召唤失败，整晚只查面板不打，boss 从 00:00 活到 05:00。
+# 现在：面板=我的 boss 在场；「你已有合欢魔主，请先完成当前战斗」= 上一场还没打完
+# ——两种情况都不再重召唤，直接进技能循环打完。
+_HEHUAN_ALIVE_KEYS = (
+    "boss:合欢魔主", "boss：合欢魔主", "boss合欢魔主",
+    "合欢魔主hp", "魔主hp", "剩余存活", "战斗指令",
+    "已有合欢魔主", "请先完成当前战斗",
+)
+_HEHUAN_GONE_KEYS = ("没有你召唤", "已消散", "消散", "不存在", "已被击杀", "已被击败")
+_HEHUAN_REFUSE_KEYS = (
+    "无法召唤", "召唤失败", "次数已用完", "次数用尽", "次数已用尽", "用尽", "用完",
+    "召唤次数已达", "已达上限", "召唤冷却中", "不在召唤时间",
+)
+
+
+def _hehuan_boss_alive(blob):
+    text = ocr.normalize(blob or "")
+    return any(ocr.normalize(k) in text for k in _HEHUAN_ALIVE_KEYS)
+
+
+def _hehuan_refused(blob):
+    text = ocr.normalize(blob or "")
+    return any(ocr.normalize(k) in text for k in _HEHUAN_REFUSE_KEYS)
+
+
+def _dd_hehuan_done(cfg, state, now_ts=None):
+    """当天合欢魔主是否已做完：还有 boss 没打完就不算完（先打完再收尾双修）。"""
+    today = time.strftime("%Y-%m-%d", time.localtime(now_ts or time.time()))
+    if (state.data.get("hehuan_boss_alive") or "") == today:
+        return False
+    if (state.data.get("hehuan_halt") or "") == today:
+        return True
+    return _hehuan_summons(state, today) >= _hehuan_cap(cfg)
+
+
+def _dd_state(state, now_ts=None):
+    """读取状态机状态；首次运行从旧 dungeon_loop/dungeon_close 触发时间推断当前阶段。"""
+    now_ts = now_ts or time.time()
+    dd = state.data.get("dual_dungeon") or {}
+    phase, started = dd.get("phase"), dd.get("started_at")
+    if phase in ("dual", "dungeon") and isinstance(started, (int, float)):
+        return {"phase": phase, "started_at": float(started)}
+    loop_at = state.last_fire("dungeon_loop") or 0
+    close_at = state.last_fire("dungeon_close") or 0
+    if loop_at > close_at:
+        phase, started = "dungeon", loop_at
+    else:
+        phase, started = "dual", close_at or now_ts
+    dd = {"phase": phase, "started_at": float(started)}
+    state.data["dual_dungeon"] = dd
+    state.save()
+    return dd
+
+
+def _dd_transition(state, phase, started_at):
+    state.data["dual_dungeon"] = {"phase": phase, "started_at": float(started_at)}
+    state.save()
+
+
+def _run_dual_dungeon(cfg, win, scale, state):
+    """推进双修↔副本状态机：dungeon_loop 与 dungeon_close 两个 routine 共用。
+
+    2026-11-25 改为「先查游戏状态」：本地 phase 只作兜底。状态里写
+    「当前未在副本中」就开始双修；副本/双修的 12 小时按游戏回复的
+    「持续时长」算，避免游戏里早已结束而本地还以为在挂机。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    now_ts = time.time()
+    obs, err = _dd_observe(cfg, win, scale)
+    if obs is None:
+        return {"status": "skipped", "why": err}
+
+    mode = obs["mode"]
+    # 状态里没挂机：直接双修（用户 2026-11-25）。
+    if mode == "none":
+        mark = _reply_mark(cfg, win)
+        steps = [_send_plain(cfg, win, scale, "双修")]
+        if not parse_dd_busy(_peek_reply(cfg, win, mark)):
+            _dd_transition(state, "dual", now_ts)
+            return {"status": "sent", "phase": "dual", "steps": steps,
+                    "why": "状态显示当前未在副本挂机，开始双修"}
+        # 状态读成「未在副本中」，游戏却回「正在副本中，请先结束副本」：
+        # 先结束旧副本，再按原意重来（用户 2026-11-26）。
+        steps.append(_send_plain(cfg, win, scale, "结束副本"))
+        if not _dd_daguai_done(cfg, state, now_ts):
+            level, layer = _dd_dungeon_layer(cfg, win, scale)
+            steps += [
+                _send_plain(cfg, win, scale, "开始副本"),
+                _send_plain(cfg, win, scale, "进入副本#%d" % layer),
+            ]
+            _dd_transition(state, "dungeon", now_ts)
+            return {"status": "sent", "phase": "dungeon", "level": level,
+                    "layer": layer, "steps": steps,
+                    "why": "旧副本还挂着（双修被拒），结束副本后进副本打怪"}
+        steps.append(_send_plain(cfg, win, scale, "双修"))
+        _dd_transition(state, "dual", now_ts)
+        return {"status": "sent", "phase": "dual", "steps": steps,
+                "why": "旧副本还挂着（双修被拒），结束副本后重新双修"}
+
+    started, drifted = _dd_sync_observation(state, obs, now_ts)
+    elapsed = obs["minutes"] * 60 if obs["minutes"] is not None else now_ts - started
+    hours = elapsed / 3600.0
+    d_done = _dd_daguai_done(cfg, state, now_ts)
+    h_done = _dd_hehuan_done(cfg, state, now_ts)
+    full = elapsed >= DUAL_CYCLE_SEC
+    drift_note = "（已按游戏状态纠正本地记录）" if drifted else ""
+
+    if mode == "dungeon":
+        # 原来只有打怪+合欢都做完才收尾；现在满 12h 也必须结束副本（用户 2026-11-25）。
+        if not (full or (d_done and h_done)):
+            return {"status": "skipped",
+                    "why": "副本中 %.1f/12h，打怪%s/合欢%s 未都做完%s" % (
+                        hours, "已完" if d_done else "未完",
+                        "已完" if h_done else "未完", drift_note)}
+        mark = _reply_mark(cfg, win)
+        if full and not d_done:
+            # 2026-11-26 用户定：副本满 12h 且当天打怪没做完 → 结束副本后立刻重开重进，
+            # 不回双修（不然刚开出来的 12h 双修档期里今天的打怪次数就废了）。
+            level, layer = _dd_dungeon_layer(cfg, win, scale)
+            steps = [
+                _send_plain(cfg, win, scale, "结束副本"),
+                _send_plain(cfg, win, scale, "开始副本"),
+                _send_plain(cfg, win, scale, "进入副本#%d" % layer),
+            ]
+            if parse_dd_busy(_peek_reply(cfg, win, mark)):
+                # 结束副本没生效（回执还是「正在副本中」）→ 补发一轮，防死循环只补一次。
+                steps += [
+                    _send_plain(cfg, win, scale, "结束副本"),
+                    _send_plain(cfg, win, scale, "开始副本"),
+                    _send_plain(cfg, win, scale, "进入副本#%d" % layer),
+                ]
+            _dd_transition(state, "dungeon", now_ts)
+            return {"status": "sent", "phase": "dungeon", "level": level,
+                    "layer": layer, "steps": steps,
+                    "why": "副本满 12h 且打怪未完，结束副本后重新进副本" + drift_note}
+        steps = [
+            _send_plain(cfg, win, scale, "结束副本"),
+            _send_plain(cfg, win, scale, "双修"),
+        ]
+        if parse_dd_busy(_peek_reply(cfg, win, mark)):
+            # 结束副本没生效（回执还是「正在副本中」）→ 补发一次再双修，只补一轮防死循环。
+            steps += [
+                _send_plain(cfg, win, scale, "结束副本"),
+                _send_plain(cfg, win, scale, "双修"),
+            ]
+        _dd_transition(state, "dual", now_ts)
+        reason = "副本满 12h 且打怪已做完，结束副本回双修" if full else "打怪+合欢做完，结束副本回双修"
+        return {"status": "sent", "phase": "dual", "steps": steps,
+                "why": reason + drift_note}
+
+    # 双修中：按游戏实际持续时长，满 12h 才结束
+    if not full:
+        return {"status": "skipped",
+                "why": "双修未满 12 小时（%.1f/12h）%s" % (hours, drift_note)}
+    mark = _reply_mark(cfg, win)
+    steps = [_send_plain(cfg, win, scale, "结束双修")]
+    if not d_done:
+        # 还有打怪任务可做 → 开副本去打
+        level, layer = _dd_dungeon_layer(cfg, win, scale)
+        steps += [
+            _send_plain(cfg, win, scale, "开始副本"),
+            _send_plain(cfg, win, scale, "进入副本#%d" % layer),
+        ]
+        if parse_dd_busy(_peek_reply(cfg, win, mark)):
+            # 「进入副本」被旧副本拦住 → 结束旧副本后重新开+进同一层（用户 2026-11-26）。
+            steps += [
+                _send_plain(cfg, win, scale, "结束副本"),
+                _send_plain(cfg, win, scale, "开始副本"),
+                _send_plain(cfg, win, scale, "进入副本#%d" % layer),
+            ]
+        _dd_transition(state, "dungeon", now_ts)
+        return {"status": "sent", "phase": "dungeon", "level": level, "layer": layer,
+                "steps": steps, "why": "双修满 12h，开副本打怪" + drift_note}
+    # 打怪已做完 → 再双修（重新计时 12h）
+    steps.append(_send_plain(cfg, win, scale, "双修"))
+    if parse_dd_busy(_peek_reply(cfg, win, mark)):
+        steps += [
+            _send_plain(cfg, win, scale, "结束副本"),
+            _send_plain(cfg, win, scale, "双修"),
+        ]
+    _dd_transition(state, "dual", now_ts)
+    return {"status": "sent", "phase": "dual", "steps": steps,
+            "why": "双修满 12h 且打怪已做完，再双修" + drift_note}
+
+
+def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
+    """一键觉醒阵灵（用户 2026-11-28）：背包数量 + 装备进度双闸门。
+
+    流程：发「背包 阵灵」读各阵灵持有量 → 发「装备」读 10 槽觉醒进度 →
+    只对「配置了装备序号 + 进度 < 阈值（默认65，等于也不发） + 对应阵灵
+    持有量 > 阈值（默认20）」的槽位发「一键觉醒阵灵#序号#数量」。
+    任一查询读不出就整轮停手，绝不靠猜去消耗阵灵。
+    """
+    sec = cfg.zhenling or {}
+    task = task or {}
+
+    slots = task.get("awaken_slots")
+    if slots is None:
+        slots = sec.get("slots") or []
+    try:
+        slots = [int(x) for x in slots]
+    except (TypeError, ValueError):
+        return {"status": "failed", "why": "装备序号配置非法"}
+    slots = [s for s in dict.fromkeys(slots) if 1 <= s <= 10]
+    if not slots:
+        return {"status": "skipped", "why": "没配装备序号（页面勾选后保存）"}
+
+    def cfg_int(name, default):
+        raw = task.get("awaken_" + name)
+        if raw is None:
+            raw = sec.get(name, default)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return default
+
+    count = cfg_int("count", 10)
+    min_stock = cfg_int("min_stock", 20)
+    max_progress = cfg_int("max_progress", 65)
+    if count <= 0 or min_stock < 0 or not 0 <= max_progress <= 100:
+        return {"status": "failed", "why": "数量/库存/进度阈值配置非法"}
+
+    bag_cmd = str(sec.get("bag_cmd") or "背包 阵灵").strip()
+    equip_cmd = str(sec.get("equip_cmd") or "装备").strip()
+    tpl = str(sec.get("awaken_cmd") or "一键觉醒阵灵#{slot}#{count}").strip()
+
+    bag_blob = _query_reply(cfg, win, scale, bag_cmd,
+                            accept=lambda b: "阵灵" in b and ("背包" in b or "[" in b or "已使用" in b),
+                            timeout=20, changed=False)
+    stock = parse_bag_spirits(bag_blob)
+    if not stock:
+        return {"status": "failed", "why": "背包阵灵数量读不出，整轮停手"}
+
+    equip_blob = _query_reply(cfg, win, scale, equip_cmd,
+                              accept=lambda b: "阵灵" in b or "取下#序号" in b,
+                              timeout=20, changed=False)
+    pieces = parse_equip(equip_blob)
+    if not pieces:
+        return {"status": "failed", "why": "装备回复读不出阵灵进度"}
+    if state is not None:
+        record_ledger(cfg, "zhenling", event="progress", pieces=pieces)
+
+    by_slot = {p["slot"]: p for p in pieces}
+
+    def spirit_stock(name):
+        if name in stock:
+            return stock[name]
+        # OCR 偶尔把阵灵名多读/少读一个字；只有唯一候选时才认，避免把
+        # 「天罡阵灵」误配到别的阵灵上导致误消耗
+        hits = [n for n in stock if name in n or n in name]
+        return stock[hits[0]] if len(hits) == 1 else None
+
+    sent, skipped = [], []
+    for slot in slots:
+        p = by_slot.get(slot)
+        if not p or not p.get("spirit") or p.get("progress") is None:
+            skipped.append({"slot": slot, "why": "装备进度读不出"})
+            continue
+        progress, spirit = p["progress"], p["spirit"]
+        if progress >= max_progress:
+            skipped.append({"slot": slot, "progress": progress, "spirit": spirit,
+                            "why": "觉醒%d%%≥%d%%，本人手动" % (progress, max_progress)})
+            continue
+        have = spirit_stock(spirit)
+        if have is None:
+            skipped.append({"slot": slot, "spirit": spirit, "why": "背包对应阵灵数量读不出"})
+            continue
+        if have <= min_stock:
+            skipped.append({"slot": slot, "spirit": spirit, "have": have,
+                            "why": "背包%s%d≤%d，保留不觉醒" % (spirit, have, min_stock)})
+            continue
+        if have < count:
+            skipped.append({"slot": slot, "spirit": spirit, "have": have,
+                            "why": "背包%s%d不够一次%d颗" % (spirit, have, count)})
+            continue
+        cmd = tpl.format(slot=slot, count=count, spirit=spirit)
+        step = _send_plain(cfg, win, scale, cmd)
+        sent.append({"slot": slot, "spirit": spirit, "progress": progress,
+                     "have": have, "command": cmd, "ok": step["ok"]})
+
+    if state is not None:
+        record_ledger(cfg, "zhenling", event="awaken", items=sent, skipped=skipped,
+                      count=count, min_stock=min_stock, max_progress=max_progress)
+    if not sent:
+        return {"status": "skipped", "why": "没有满足条件的槽位", "skipped": skipped,
+                "stock": stock, "pieces": pieces}
+    return {"status": "sent", "sent": sent, "skipped": skipped,
+            "stock": stock, "pieces": pieces}
+
+
+# ---- 每满 10 级领奖（用户 2026-11-28）----
+LEVEL10_STEP = 10
+
+
+def _ledger_level(cfg):
+    """台账里最新的角色等级 → (level, ts)。
+
+    只读本机 ``.wxmacro/level.jsonl``，不合并共享库：VM 是别的号，把它们的等级
+    合进来会拿错档位（本机 105 级、VM 130 级 → 误判到档去领）。
+    """
+    path = os.path.join(cfg.state_dir, "level.jsonl")
+    if not os.path.exists(path):
+        return None, ""
+    level, ts = None, ""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    lv = int(row.get("level") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if lv <= 0:
+                    continue
+                when = str(row.get("ts") or "")
+                if when >= ts:
+                    level, ts = lv, when
+    except OSError:
+        return None, ""
+    return level, ts
+
+
+def _ledger_claim_state(cfg):
+    """台账里「已领到第几档」和最后一次领取日期 → (claimed, last_day)。
+
+    state.json 是整份覆盖写，控制台手动执行用的 State 实例和调度线程的实例会
+    互相盖掉（2026-11-28 实测：手动跑完 level10.level 被调度线程的旧快照冲掉）。
+    台账是追加写的，不会被覆盖，所以已领档位以台账为准，state 只是缓存。
+    """
+    path = os.path.join(cfg.state_dir, "level.jsonl")
+    claimed, last_day = 0, ""
+    if not os.path.exists(path):
+        return claimed, last_day
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(row, dict) or row.get("event") != "claim":
+                    continue
+                try:
+                    lv = int(row.get("claimed") or 0)
+                except (TypeError, ValueError):
+                    continue
+                claimed = max(claimed, lv)
+                last_day = max(last_day, str(row.get("ts") or "")[:10])
+    except OSError:
+        return claimed, last_day
+    return claimed, last_day
+
+
+def _run_level10(cfg, win, scale, state, task=None):
+    """每满 10 级领一次：08:00 先读台账等级，到档才发「领取10级奖励」。
+
+    用户 2026-11-28：100 级及以下已领完，下一次 110 级；等级可以发「角色」查，
+    查到的写进台账（level.jsonl + 共享库 ledger_event），以后每天先读台账再决定，
+    不用每天盲发一条（没到档发了也是白刷屏）。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    day = time.strftime("%Y-%m-%d")
+    d = state.data.setdefault("level10", {})
+    # 100 级及以下已领（用户 2026-11-28）；已领档位以台账为准（state 会被别的
+    # 线程的旧快照覆盖，见 _ledger_claim_state）
+    led_claimed, led_day = _ledger_claim_state(cfg)
+    claimed = max(int(d.get("claimed") or 0), led_claimed, 100)
+    if d.get("claim_day") == day or led_day == day:
+        return {"status": "skipped", "why": "今天已经领过（到 %d 级档）" % claimed}
+
+    level, ts = _ledger_level(cfg)
+    source = "台账"
+    if not level or ts[:10] != day:
+        # 台账没有今天的等级：发「角色」查一次并入库（每天最多这一条查询）
+        blob = _query_reply(cfg, win, scale, "角色",
+                            accept=lambda b: "等级" in b, timeout=20, changed=False)
+        role = parse_role(blob or "")
+        level = role.get("level")
+        source = "角色"
+        if not level:
+            record(cfg, "level10", action="failed", why="角色等级读不出",
+                   reply=(blob or "")[:120])
+            return {"status": "failed", "why": "角色等级读不出（台账也没有今天的）"}
+        record_ledger(cfg, "level", event="level", level=level, source="角色",
+                      blob=(blob or "")[:200])
+        d["level"] = level
+        state.save()
+
+    next_at = claimed + LEVEL10_STEP
+    if level < next_at:
+        record(cfg, "level10", action="skip", level=level, claimed=claimed,
+               next_at=next_at, source=source)
+        return {"status": "skipped",
+                "why": "角色 %d 级，%d 级档已领，%d 级才发（等级来源：%s）"
+                       % (level, claimed, next_at, source),
+                "level": level, "next_at": next_at}
+
+    reply = _query_reply(cfg, win, scale, "领取10级奖励", accept=lambda b: True,
+                         timeout=15, attempts=1)
+    text = ocr.normalize(reply or "")
+    bad = re.search(r"(已领取|已经领取|领取过|等级不足|未达到|未满足|不满足|无法领取)", text)
+    if bad:
+        # 游戏说没到档/已领过：不记已领，明天按台账再判（可能台账等级偏大）
+        record(cfg, "level10", action="skipped", level=level, reply=(reply or "")[:120])
+        return {"status": "skipped", "level": level,
+                "why": "回执「%s」，这次不算领取" % bad.group(1)}
+    if not reply:
+        return {"status": "sent-unconfirmed", "level": level,
+                "why": "「领取10级奖励」没有回复，明天再按台账判断"}
+
+    # 一次只提一档（110 → 120 …）：万一等级跳了两档，明天再来一次，避免重复领
+    d["claimed"] = next_at
+    d["claim_day"] = day
+    d["level"] = level
+    d["at"] = time.time()
+    state.save()
+    record(cfg, "level10", action="claim", level=level, claimed=d["claimed"],
+           reply=(reply or "")[:120])
+    record_ledger(cfg, "level", event="claim", level=level, claimed=d["claimed"],
+                  reply=(reply or "")[:200])
+    return {"status": "sent", "level": level, "claimed": d["claimed"],
+            "why": "角色 %d 级，已领 %d 级奖励，下次 %d 级"
+                   % (level, d["claimed"], d["claimed"] + LEVEL10_STEP)}
+
+
+# ---- 灵植园开发（用户 2026-11-29）----
+# 11:21 真实回执教训：页脚「指令：…」是常驻帮助文本，一键种植#灵植#阶、
+# 开垦#土地序号 都是占位符，绝不能当提示执行。查园动作改用正文结构化判定：
+#   灵植【名】生长中 x% / 成熟：N分钟后 → 生长中；已成熟等其余文案 → 待收
+GARDEN_SPY_PREFIX = ("偷",)   # 查探回执只认「偷…」提示（别人园子不能收获/开垦）
+RE_GARDEN_HINT = re.compile(r"【([^】]{1,24})】")
+RE_GARDEN_PLOT = re.compile(r"【(聚灵草|血灵花|玄阳果|九转莲)】\s*([^\n【]{0,30})")
+# 12:31 实测教训：\s* 会跨行吞数字——「可开垦上限：6」下一行若是别的数字
+# 就读成 67/613。数字必须与标签同一行；且园子总共 24 块地，超出即误读。
+RE_GARDEN_LANDS = re.compile(r"土地[:：][ \t]*(\d{1,2})[ \t]*/[ \t]*\d{1,2}")
+RE_GARDEN_CAP = re.compile(r"可开垦上限[:：][ \t]*(\d{1,2})")
+
+# 灵植商店购买序号（用户 2026-11-29 官方指令：1聚灵草 2血灵花 3玄阳果 4九转莲）
+GARDEN_PLANT_SEQ = {"聚灵草": 1, "血灵花": 2, "玄阳果": 3, "九转莲": 4}
+# 缺种子回执：种子/灵植词 与 匮乏词共现（间隔≤12字），避免「无法」等单字词误判。
+# 真实「没种子」文案还没见过，先宽匹配；如误判可在 garden.seed_lack_keywords 补关键词。
+RE_GARDEN_SEED_LACK = re.compile(
+    r"(种子|灵植|聚灵草|血灵花|玄阳果|九转莲)[^\n]{0,12}(不足|不够|缺少|没有|耗尽|用尽|为零)"
+    r"|(不足|不够|缺少|没有|耗尽|用尽|为零)[^\n]{0,12}(种子|灵植|聚灵草|血灵花|玄阳果|九转莲)")
+
+
+def _garden_page_state(blob):
+    """解析「我的灵植园」正文（自动剔除页脚指令列表）。
+
+    返回 mature（待收灵植数）/ growing（生长中数）/ pest（虫害）/
+    lands（已开垦块数）/ cap（可开垦上限）。
+    """
+    body = (blob or "").split("指令：", 1)[0]   # 页脚从「指令：」开始，剔除
+    mature = growing = 0
+    for _, seg in RE_GARDEN_PLOT.findall(body):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if "生长中" in seg or "分钟后" in seg or "小时后" in seg:
+            growing += 1
+        else:                       # 已成熟 / 可收获 / 100% 等非生长文案
+            mature += 1
+    lands = RE_GARDEN_LANDS.search(body)
+    cap = RE_GARDEN_CAP.search(body)
+    return {"mature": mature, "growing": growing,
+            # 「灵虫来袭」为 2026-11-29 22:39 真实回执文案（此前只认「虫害」等自造词，
+            # 真实页面有虫不会除虫）
+            "pest": any(k in body for k in ("虫害", "害虫", "生虫", "长虫", "灵虫")),
+            "lands": int(lands.group(1)) if lands else None,
+            "cap": int(cap.group(1)) if cap else None}
+
+
+def _garden_exec_hints(cfg, win, scale, blob, executed,
+                       prefixes=GARDEN_SPY_PREFIX):
+    """从游戏回执里提取【指令】提示并执行（前缀白名单 + 本轮去重）。
+
+    现只用于「查探灵植园」回执（偷菜提示）；查园页脚是常驻帮助文本，
+    一律走 _garden_page_state 结构化解析，不再做提示扫描。
+    """
+    sent = []
+    for m in RE_GARDEN_HINT.finditer(blob or ""):
+        cmd = m.group(1).strip()
+        if (not cmd or cmd in executed
+                or not cmd.startswith(prefixes)):
+            continue
+        executed.add(cmd)
+        r = _send_plain(cfg, win, scale, cmd, wait=2.0)
+        sent.append({"cmd": cmd, "ok": bool(r.get("ok"))})
+    return sent
+
+
+def _garden_seed_short(blob, cfg=None):
+    """判定「一键种植」回执是否在提示缺种子（2026-11-29 用户：缺则去商店买）。
+
+    双重判定：内置正则（种子/灵植词+匮乏词共现）或 gardan.seed_lack_keywords
+    里配置的关键词命中。回执读不出返回 False（不盲买）。
+    """
+    if not blob:
+        return False
+    if RE_GARDEN_SEED_LACK.search(blob):
+        return True
+    cfg = cfg or {}
+    extra = (cfg.raw.get("garden") or {}).get("seed_lack_keywords") or [] \
+        if hasattr(cfg, "raw") else []
+    return any(kw and kw in blob for kw in extra)
+
+
+def _garden_buy_seed(cfg, win, scale, plant, tier, qty, executed, steps):
+    """回执提示缺种子 → 发「购买灵植#阶#序号#数量」补货（用户 2026-11-29）。
+
+    序号从 GARDEN_PLANT_SEQ 映射（默认聚灵草=1），数量取 garden.seed_qty
+    （默认 6）。买入后不重发种植——下一轮查园见空地/成熟会再走补种链路，
+    避免同轮连发多条。买种子是「自动花金币」动作，仅在明确缺种子回执时触发。
+    """
+    seq = GARDEN_PLANT_SEQ.get(str(plant), 1)
+    cmd = "购买灵植#%d#%d#%d" % (tier, seq, qty)
+    if cmd in executed:
+        return
+    executed.add(cmd)
+    r = _send_plain(cfg, win, scale, cmd, wait=2.0)
+    steps.append({"step": "seed_buy", "cmd": cmd, "ok": bool(r.get("ok"))})
+
+
+def _run_garden(cfg, win, scale, state=None, task=None):
+    """灵植园护理（用户 2026-11-29，覆盖查园收获/补种/偷菜/升级/炼丹）：
+
+    1. 「查探灵植园」：30 分钟游戏冷却与任务间隔对齐；查到成熟可偷的
+       灵植时回执带【偷…】指令提示 → 自动执行；
+    2. 「我的灵植园#1~#pages」逐页查（garden.pages，默认 4；用户 2026-11-29
+       21:47 只查第 1 页），正文结构化解析（页脚「指令：…」帮助文本剔除）：
+       有成熟灵植 → 收获；有虫害 → 除虫；已开垦 < 可开垦上限（≤24 才可信）
+       且 garden.reclaim 未关 → 开垦#下一块；
+    3. 收获后发「一键种植#灵植#阶」并读回执：提示缺种子 → 去灵植商店
+       买「购买灵植#阶#序号#数量」（数量 garden.seed_qty 默认 6），
+       下一轮见空地再种；序号聚灵草=1/血灵花=2/玄阳果=3/九转莲=4；
+    4. 每日各一次：「灵植园升级」（garden.land_upgrade 可关）、
+       「炼丹#破界丹」（garden.pill 可关）；用户 21:47 两个都关——没钱升级。
+    回执读不出不盲发指令，全部动作记 record/台账，方便对着日志调参。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    day = time.strftime("%Y-%m-%d")
+    gd = state.data.setdefault("garden_day", {})
+    if gd.get("date") != day:
+        gd.clear()
+        gd["date"] = day
+    garden_cfg = (cfg.raw.get("garden") or {})
+    pages = int(garden_cfg.get("pages") or 4)
+    executed = set()
+    steps = []
+
+    # 1) 查探偷菜
+    spy = _query_reply(cfg, win, scale, "查探灵植园",
+                       accept=lambda b: "灵植园" in b or "成熟" in b or "偷" in b,
+                       timeout=20, changed=False)
+    if spy:
+        steps.append({"step": "spy", "reply": spy[:120]})
+        for s in _garden_exec_hints(cfg, win, scale, spy, executed):
+            steps.append({"step": "spy_exec", **s})
+
+    # 2) 查园翻页：结构化解析正文（页脚指令列表已剔除），只做有依据的动作：
+    #    有成熟灵植 → 收获 + 一键种植#灵植#阶 补种；有虫害 → 除虫；
+    #    已开垦 < 可开垦上限 → 开垦#下一块。本轮去重，绝不发占位符指令。
+    plant = str(garden_cfg.get("plant") or "聚灵草")
+    tier = int(garden_cfg.get("tier") or 1)
+    seed_qty = int(garden_cfg.get("seed_qty") or 6)  # 缺种子时购买数量（用户定 6）
+    replant_cmd = "一键种植#%s#%d" % (plant, tier)
+    replant_checked = False  # 一键种植每轮只读一次回执（4 页同指令，去重）
+    for p in range(1, pages + 1):
+        blob = _query_reply(cfg, win, scale, "我的灵植园#%d" % p,
+                            accept=lambda b: any(k in b for k in
+                                ("灵植园等级", "生长中", "已成熟", "土地：")),
+                            timeout=20, changed=False, attempts=3)
+        if not blob:
+            steps.append({"step": "page", "page": p, "reply": "读不出"})
+            continue
+        st = _garden_page_state(blob)
+        steps.append({"step": "page", "page": p, "mature": st["mature"],
+                      "growing": st["growing"], "pest": st["pest"],
+                      "lands": st["lands"], "cap": st["cap"],
+                      "reply": blob[:80]})
+        acts = []
+        if st["mature"]:
+            acts.append("收获")
+        if st["pest"]:
+            acts.append("除虫")
+        # 开垦闸门：园子总共 24 块地，cap>24 必是误读（12:31 曾误发 开垦#7）；
+        # 已开垦 < 上限 ≤24 才开下一块；garden.reclaim=false 整个停（用户
+        # 2026-11-29 21:47：没钱升级，开垦也是花钱动作）
+        if (garden_cfg.get("reclaim", True)
+                and st["lands"] is not None and st["cap"] is not None
+                and 0 < st["cap"] <= 24 and st["lands"] < st["cap"]):
+            acts.append("开垦#%d" % (st["lands"] + 1))
+        for cmd in acts:
+            if cmd in executed:
+                continue
+            executed.add(cmd)
+            r = _send_plain(cfg, win, scale, cmd, wait=2.0)
+            steps.append({"step": "page_exec", "cmd": cmd, "ok": bool(r.get("ok"))})
+
+        # 一键种植：读回执判断是否缺种子（用户 2026-11-29），缺则去灵植商店买。
+        # 每轮只读一次（4 页同指令），且放在收获之后，收获→补种顺序不乱。
+        if st["mature"] and not replant_checked:
+            replant_checked = True
+            executed.add(replant_cmd)
+            rr = _query_reply(cfg, win, scale, replant_cmd,
+                              accept=lambda b: any(k in b for k in
+                                  ("种植", "种子", "灵植", "不足", "缺少", "没有", "成功")),
+                              timeout=15, changed=False)
+            steps.append({"step": "replant", "cmd": replant_cmd,
+                          "reply": (rr or "读不出")[:120]})
+            if _garden_seed_short(rr, cfg):
+                _garden_buy_seed(cfg, win, scale, plant, tier, seed_qty, executed, steps)
+
+    # 3) 每日一次：升级 + 炼丹（garden.land_upgrade / garden.pill 可各自关闭，
+    #    用户 2026-11-29 21:47：没钱升级，两个都停）
+    dailies = []
+    if garden_cfg.get("land_upgrade", True):
+        dailies.append(("upgraded", "灵植园升级"))
+    if garden_cfg.get("pill", True):
+        dailies.append(("pill", "炼丹#破界丹"))
+    for key, cmd in dailies:
+        if gd.get(key):
+            continue
+        gd[key] = True
+        state.save()
+        blob = _query_reply(cfg, win, scale, cmd,
+                            accept=lambda b: bool(b), timeout=15, changed=False)
+        steps.append({"step": key, "cmd": cmd, "reply": (blob or "读不出")[:120]})
+
+    state.save()
+    record(cfg, "garden", steps=steps)
+    record_ledger(cfg, "garden", event="care", date=day,
+                  actions=[s["step"] for s in steps])
+    return {"status": "sent", "steps": steps,
+            "why": "灵植园护理：%s" % ("、".join(s["step"] for s in steps) or "无动作")}
+
+
+def _run_routine(cfg, win, scale, kind, state=None, task=None):
+    """免费日常流水线：全部纯金币/免费指令，按 kind 编排步骤。"""
+    if kind == "garden":
+        return _run_garden(cfg, win, scale, state, task)
+    if kind in ("dungeon", "dungeon_close"):
+        # 双修↔副本 状态机（用户 2026-11-23）：两个 routine 共用同一套判定，
+        # 谁先到谁推进状态；未满足条件时 skipped，下一 tick 再查。
+        return _run_dual_dungeon(cfg, win, scale, state)
+    if kind == "progress":
+        # 打怪 8 次 / 合欢魔主 5 次进度探测（用户 2026-11-25）：半小时一次，
+        # 发「状态」读游戏回执的「今日打怪 X/8」等，写 .wxmacro/progress.jsonl；
+        # 读不出用本地发送计数兜底，记满即标记当日 fulfilled，之后静默跳过。
+        if state is None:
+            return {"status": "failed", "why": "缺状态"}
+        day = time.strftime("%Y-%m-%d")
+        daguai_cap = _dd_daily_cap(cfg, "daguai") or 8
+        hehuan_cap = _hehuan_cap(cfg) or 5
+        prev = state.data.get("progress_day") or {}
+        if prev.get("date") == day and prev.get("fulfilled"):
+            return {"status": "skipped", "why": "今日打怪/合欢台账已记满，等明日重置"}
+        blob = _query_reply(cfg, win, scale, "状态",
+                            accept=lambda b: "打怪" in b or "状态" in b or "血量" in b or "合欢" in b,
+                            timeout=20, changed=False)
+        parsed = parse_daily_progress(blob)
+        daguai_n = parsed.get("daguai", state.task_sent_today("daguai"))
+        hehuan_n = parsed.get("hehuan", _hehuan_summons(state, day))
+        full = daguai_n >= daguai_cap and hehuan_n >= hehuan_cap
+        if full:
+            state.data["progress_day"] = {"date": day, "fulfilled": True, "at": time.time()}
+            state.save()
+        record_ledger(cfg, "progress", event="check", date=day,
+                      daguai=daguai_n, daguai_cap=daguai_cap,
+                      hehuan=hehuan_n, hehuan_cap=hehuan_cap,
+                      full=full, source="game" if parsed else "local", blob=(blob or "")[:200])
+        return {"status": "sent", "daguai": daguai_n, "daguai_cap": daguai_cap,
+                "hehuan": hehuan_n, "hehuan_cap": hehuan_cap, "full": full,
+                "why": "进度已记满" if full else "进度台账已更新"}
+    if kind == "hehuan":
+        # 2026-11-26 用户：回执「⚠️你已有合欢魔主，请先完成当前战斗！」/ boss 面板仍在
+        # → 不重新召唤，直接开打；只有真·召唤失败才跳过。
+        # 另外「今日召唤次数」只数真实召唤成功，查面板/补打不占额度（旧实现拿
+        # task_sent_today 计，4 次空转就把 5 次额度烧完，boss 反而没人打）。
+        if state is None:
+            return {"status": "failed", "why": "缺状态"}
+        today = time.strftime("%Y-%m-%d")
+        cap = _hehuan_cap(cfg)
+        flagged = (state.data.get("hehuan_boss_alive") or "") == today
+        if not flagged:
+            if (state.data.get("hehuan_halt") or "") == today:
+                return {"status": "skipped", "why": "今日召唤次数已用尽，等明日 0 点重置"}
+            have = _hehuan_summons(state, today)
+            if have >= cap:
+                return {"status": "skipped", "why": "今日已召唤 %d/%d 次，无待打 boss" % (have, cap)}
+        blob = _query_reply(
+            cfg, win, scale, "合欢魔主",
+            accept=lambda b: any(k in b for k in ("合欢", "召唤", "魔主", "已召唤", "已存在", "BOSS", "boss")),
+        )
+        if not blob:
+            # 召唤回复读不出：不知道有没有 boss，宁可不打（空打=刷屏报错）
+            return {"status": "skipped", "why": "召唤回复读不出，跳过本轮攻击"}
+        alive = _hehuan_boss_alive(blob)
+        if not alive and any(k in blob for k in _HEHUAN_GONE_KEYS):
+            state.data.pop("hehuan_boss_alive", None)
+            state.save()
+            return {"status": "skipped", "why": "我的 boss 已不在（%s）" % blob[:30]}
+        if not alive and _hehuan_refused(blob):
+            if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
+                state.data["hehuan_halt"] = today
+                state.save()
+            return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
+        if alive:
+            record_ledger(cfg, "hehuan", event="resume", date=today,
+                          summons=_hehuan_summons(state, today), cap=cap, blob=(blob or "")[:200])
+            # 补打轮次也刷一次共享库：次数不变，但 updated_at 会动，控制台能看出
+            # 这台在打收尾（不是卡住）
+            _sync_counter(cfg, state, name="hehuan_mozhu")
+        else:
+            n = _hehuan_bump(state, today)
+            state.save()
+            record_ledger(cfg, "hehuan", event="summon", date=today,
+                          summons=n, cap=cap, blob=(blob or "")[:200])
+            # 召唤成功立刻入库（技能循环可能要打十几轮，别等整轮结束才计数）
+            _sync_counter(cfg, state, name="hehuan_mozhu")
+
+        def settle(killed, why=None, **extra):
+            """收尾记账：打死/消失了清标记，还活着挂标记让下一轮继续补打。"""
+            if killed:
+                state.data.pop("hehuan_boss_alive", None)
+            else:
+                state.data["hehuan_boss_alive"] = today
+            state.save()
+            record_ledger(cfg, "hehuan", event="kill" if killed else "pending",
+                          date=today, summons=_hehuan_summons(state, today),
+                          cap=cap, why=why, **extra)
+
+        killed_in = None
+        silent = 0
+        skipped_cd = []
+        for i in range(10):
+            skill_key = "a" if i % 2 == 0 else "q"
+            skill = "合欢#%s" % skill_key
+            reply = _query_reply(cfg, win, scale, skill, accept=lambda b: True, timeout=15)
+            if not reply:
+                silent += 1
+                if silent >= 2:
+                    settle(False, why="连续两次读不到攻击回复，停止")
+                    return {"status": "sent", "summon_replied": True, "killed_in": None,
+                            "why": "连续两次读不到攻击回复，停止"}
+                continue
+            silent = 0
+            if any(k in reply for k in ("结算", "击杀", "奖励", "掉落", "结束")):
+                killed_in = i + 1
+                settle(True, killed_in=killed_in, skipped_cd=skipped_cd)
+                break
+            if "没有你召唤" in reply or "消散" in reply:
+                settle(True, why="boss 已不在", killed_in=None)
+                return {"status": "sent", "summon_replied": True, "killed_in": None,
+                        "why": "boss 已不在（%s），停止攻击" % reply[:30]}
+            # 2026-11-23 用户：技能回复带 cd: 字样=该技能冷却中不可用，轮流发另一个，
+            # 不把「技能还没冷却好」当成沉默/失败。用 BOSS_SKILLS 的技能名做匹配，
+            # 兼容面板格式（【神威斩】cd:00:26:44）和裸 cd 字样。
+            if _reply_skill_cooling(reply, skill_key):
+                skipped_cd.append(skill_key)
+                continue
+        if killed_in is None:
+            settle(False, why="10 轮未结算，挂待打标记下轮继续", skipped_cd=skipped_cd)
+        return {"status": "sent", "summon_replied": True, "killed_in": killed_in,
+                "skipped_cd": skipped_cd}
+    if kind == "equip":
+        # 装备升级：角色每升一级才发一次「批量免费一键升级#1~#10」（只花免费次数，
+        # 覆盖全部 10 个槽位）。装备等级上限=角色等级；角色没升级时上限不动，跳过不发。
+        sec = cfg.equip or {}
+        cmd = str(sec.get("batch_command") or "").strip()
+        if not cmd:
+            return {"status": "skipped", "why": "equip 段没配 batch_command"}
+        role = parse_role(_query_reply(cfg, win, scale, "角色", accept=lambda b: "等级" in b, timeout=20, changed=False))
+        char_level = int(role.get("level", 0) or 0)
+        if not char_level:
+            # 群里刷屏时回复可能被顶出可视区（重发两轮仍读不到）：有缓存等级就
+            # 按缓存跳过（升级窗口只是晚一天，页面「立即执行」可手动补），没缓存才失败
+            prev = None
+            if state is not None:
+                prev = (state.data.get("equip_level") or {}).get("level")
+            if prev is not None:
+                return {"status": "skipped", "why": "角色等级读不出，按上次等级 %s 跳过" % prev}
+            return {"status": "failed", "why": "角色等级读不出"}
+        prev = None
+        if state is not None:
+            prev = (state.data.get("equip_level") or {}).get("level")
+        if prev is not None and char_level <= int(prev):
+            return {"status": "skipped", "why": "角色等级 %d 没变，装备等级上限没动" % char_level, "char_level": char_level}
+        step = _send_plain(cfg, win, scale, cmd)
+        if state is not None:
+            state.data["equip_level"] = {"level": char_level, "at": time.time()}
+            state.save()
+        return {"status": "sent", "char_level": char_level, "command": cmd, "ok": step["ok"]}
+    if kind == "zhenling":
+        # 阵灵觉醒：用户 2026-11-19 决定——单件/一键觉醒全部本人手动（阵灵>10 才会
+        # 一键，否则越觉醒越低）。脚本绝不发觉醒指令，只发「装备」把 10 槽进度记台账。
+        equip_accept = lambda b: "阵灵" in b or "取下#序号" in b
+        blob = _query_reply(cfg, win, scale, "装备", accept=equip_accept, timeout=20, changed=False)
+        pieces = parse_equip(blob)
+        if not pieces:
+            return {"status": "failed", "why": "装备回复读不出阵灵进度"}
+        if state is not None:
+            record_ledger(cfg, "zhenling", event="progress", pieces=pieces)
+        return {
+            "status": "skipped",
+            "why": "觉醒由你本人决定，脚本只记录进度",
+            "pieces": pieces,
+        }
+    if kind == "zhenling_auto":
+        # 2026-11-28 用户新规则：一键觉醒阵灵改为自动，但只处理进度 <65%
+        # 且背包对应阵灵 >20 的槽位；65% 以上仍由本人手动。
+        return _run_zhenling_auto(cfg, win, scale, state, task)
+    if kind == "zhenfa":
+        # 阵法逐件升级：按优先级逐件发「升级阵法#N」，材料够游戏就升，
+        # 不够会回复缺什么（记台账）；纯金币/材料，无钻石消耗。
+        # 顺序 = 页面覆盖（task.slots）> config zhenfa.upgrade_slots。
+        sec = cfg.zhenfa or {}
+        slots = (task or {}).get("slots") if task else None
+        if slots is None:
+            slots = sec.get("upgrade_slots") or []
+        slots = [int(x) for x in slots]
+        if not slots:
+            return {"status": "skipped", "why": "没配升级槽位顺序（页面留空=用 config zhenfa.upgrade_slots）"}
+        items = []
+        for slot in dict.fromkeys(slots):
+            blob = _query_reply(cfg, win, scale, "升级阵法#%d" % slot,
+                                accept=lambda b: "阵" in b or "不足" in b or "缺" in b or "成功" in b,
+                                timeout=20, changed=False)
+            items.append({"slot": slot, "reply": blob, "ok": bool(blob)})
+        if state is not None:
+            record_ledger(cfg, "zhenfa", event="upgrade", items=items)
+        return {"status": "sent", "items": items}
+    if kind == "xp_card":
+        # 双倍经验卡补货（用户 2026-11-27 改）：查「状态」剩余时长，低于阈值
+        # （默认 24h）或没卡时，一次买 10 张（金币购买#22*10，50万/张共500万），
+        # 买完立刻发「双倍经验卡*10」把 10 张用掉。剩余充足不动；状态读不出
+        # 绝不买（防误花金币）；每天最多补一次，买过记 state 防重复。
+        # 指令/阈值都可配：xp_card.buy_cmd / use_cmd / threshold_hours。
+        if state is None:
+            return {"status": "failed", "why": "缺状态"}
+        sec = cfg.raw.get("xp_card") or {}
+        buy_cmd = str(sec.get("buy_cmd") or "金币购买#22*10")
+        use_cmd = str(sec.get("use_cmd") or "双倍经验卡*10")
+        try:
+            threshold_min = max(0, int(float(sec.get("threshold_hours", 24))) * 60)
+        except (TypeError, ValueError):
+            threshold_min = 24 * 60
+        day = time.strftime("%Y-%m-%d")
+        prev = state.data.get("xp_card") or {}
+        if prev.get("day") == day and prev.get("bought"):
+            return {"status": "skipped", "why": "今天已买过经验卡，不再重复买"}
+        blob = _query_reply(cfg, win, scale, "状态",
+                            accept=lambda b: "当前血量" in b or "血量" in b,
+                            timeout=20, changed=False)
+        if not blob:
+            return {"status": "skipped", "why": "状态读不出，不买（防误花金币）"}
+        left = parse_xp_left(blob) if "双倍" in blob else None
+        explicit_expired = any(k in blob for k in ("过期", "到期", "失效"))
+        no_card = ("双倍" not in blob) or explicit_expired or left == 0
+        # 有「双倍」字样但读不出剩余、又没明说过期：保守跳过，绝不盲买。
+        unreadable = ("双倍" in blob and left is None and not explicit_expired)
+        if unreadable:
+            why = "双倍经验卡剩余时间读不出，保守跳过"
+            record(cfg, "xp_card", action="skip", why=why, blob=blob[:160])
+            return {"status": "skipped", "why": why}
+        if not no_card and left is not None and left >= threshold_min:
+            h, m = divmod(left, 60)
+            why = "双倍经验卡剩余%dh%dm（≥%dh阈值），无需补货" % (h, m, threshold_min // 60)
+            record(cfg, "xp_card", action="skip", why=why, blob=blob[:160])
+            return {"status": "skipped", "why": why}
+        # 需要补货：一次买 10 张 + 立刻用掉。
+        buy = _query_reply(cfg, win, scale, buy_cmd,
+                           accept=lambda b: "购买" in b or "成功" in b or "双倍" in b or "金币" in b,
+                           timeout=20)
+        use = _query_reply(cfg, win, scale, use_cmd,
+                           accept=lambda b: "使用" in b or "成功" in b or "生效" in b or "经验" in b or "双倍" in b,
+                           timeout=20)
+        state.data["xp_card"] = {"day": day, "bought": True, "at": time.time(),
+                                 "buy_cmd": buy_cmd, "use_cmd": use_cmd, "left_before": left}
+        state.save()
+        record_ledger(cfg, "xpcard", event="buy_and_use", buy_cmd=buy_cmd, use_cmd=use_cmd,
+                      confirmed=bool(buy), used=bool(use), reply=(buy or "")[:160],
+                      use_reply=(use or "")[:160])
+        record(cfg, "xp_card", action="buy_and_use", confirmed=bool(buy), used=bool(use),
+               reply=(buy or "")[:160], use_reply=(use or "")[:160])
+        why = "经验卡不足/已无，已发 %s（10张）+ %s（用掉）" % (buy_cmd, use_cmd)
+        if not buy or not use:
+            why += "（回复读不到无法确认）"
+        return {"status": "sent", "bought": True, "used": bool(use),
+                "steps": [buy_cmd, use_cmd], "why": why}
+    if kind == "zhengba":
+        # 争霸交战（用户 2026-11-21 重定；2026-11-28 定稿节奏）：
+        # 单数点 :00~:50 窗口内**每 5 分钟把 a/q/w/e 四个技能各发一遍**，
+        # :50 一到就停（窗口左闭右开；:50 起是六界榜单的时段）。
+        # 技能 cd 本身就是 5 分钟，所以不再「按面板 cd 抠哪个好了发哪个」——
+        # 面板只在两处用：① 面板自己写着「未应援」→ 当天熔断（省掉四条白发）；
+        # ② 面板读不出 → 本轮跳过（不盲发，避免对着错群刷屏）。
+        # 争霸不写共用技能池（乱斗/秘境/世界boss 各自算），避免连坐。
+        if state is None:
+            return {"status": "failed", "why": "缺状态"}
+        day = time.strftime("%Y-%m-%d")
+        if (state.data.get("zhengba_halt") or "") == day:
+            return {"status": "skipped", "why": "今日未应援无法进攻，等明日 08:00 应援后自动恢复"}
+        sec = cfg.zhengba or {}
+        skills = [str(s) for s in (sec.get("skills") or ["a"])]
+        if not skills:
+            return {"status": "skipped", "why": "zhengba.skills 没配技能"}
+        interval = int((task or {}).get("interval_sec") or 300)
+        if interval <= 0:
+            interval = 300
+        now = time.time()
+        nxt = state.data.get("zhengba_next")
+        if nxt and now < nxt:
+            return {"status": "skipped",
+                    "why": "本轮已发（每 %d 分钟一轮），%d 秒后再发"
+                           % (max(1, interval // 60), int(nxt - now))}
+        blob = _query_reply(cfg, win, scale, "争霸技能",
+                            accept=lambda b: "争霸" in b or "冷却" in b or "cd" in b.lower() or "可用" in b,
+                            timeout=20, changed=False)
+        if not blob:
+            # 2026-11-28：面板读不出时把原因也记进共享库，否则远端那台
+            # 「一条争霸都不发」在台账里完全看不出来（只能看到没结果）。
+            record_ledger(cfg, "zhengba", event="panel_unreadable",
+                          task=(task or {}).get("name"))
+            return {"status": "skipped", "why": "争霸技能回复读不出，跳过本轮"}
+        # 面板读到就压住下一轮：固定按任务间隔（默认 5 分钟），不再被面板 cd
+        # 提前放宽（旧逻辑会把下次检查压到最早 cd 结束，导致 1~2 分钟就再发一轮）。
+        state.data["zhengba_next"] = now + interval
+        state.save()
+        ready, _ = parse_zhengba_board(blob, now)
+        ready_keys = [s for s in skills if ready.get(s)]
+        # 用户 2026-11-28：除了主号，其他号只发「争霸技能」看冷却时间、不发 争霸#x。
+        # 面板刚查过，冷却时间就在日志/状态里，本轮到此为止（不发指令也不落共享库，
+        # 免得每个号每场十条 watch 把台账刷满）。
+        can_fire, who = _zhengba_can_fire(cfg)
+        if not can_fire:
+            record(cfg, "zhengba", action="watch", ready=ready_keys, blob=blob[:120])
+            return {"status": "skipped",
+                    "why": "本机(%s)只查冷却不发技能（只有主号进攻），就绪：%s"
+                           % (who, "、".join(ready_keys) or "无"),
+                    "ready": ready_keys}
+        if "未应援" in blob or "尚未应援" in blob:
+            state.data["zhengba_halt"] = day
+            state.save()
+            record(cfg, "zhengba", action="halt", why="未应援(面板)")
+            record_ledger(cfg, "zhengba", event="halt",
+                          task=(task or {}).get("name"), why="未应援",
+                          reply=blob[:160])
+            return {"status": "halted",
+                    "why": "面板显示未应援，今日争霸停止（等明日应援）"}
+        # 四个技能一次性连发：不再逐条等回复（每轮只查一次面板、只等一次回执）
+        cmds = ["争霸#%s" % s for s in skills]
+        pre = _pre_sky_block(cfg, win)
+        sends = _burst_send(cfg, win, scale, cmds)
+        hit_blob = _collect_burst_replies(cfg, win, pre, want=len(cmds),
+                                          accept=_is_zhengba_reply)
+        fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(skills, sends)]
+        if "未应援" in hit_blob or "尚未应援" in hit_blob:
+            state.data["zhengba_halt"] = day
+            state.save()
+            record(cfg, "zhengba", action="halt", why="未应援", fired=fired)
+            record_ledger(cfg, "zhengba", event="halt",
+                          task=(task or {}).get("name"), why="未应援",
+                          fired=fired, reply=hit_blob[:160])
+            return {"status": "halted", "why": "回复显示未应援，今日争霸停止（等明日应援）", "fired": fired}
+        record(cfg, "zhengba", action="fire", fired=fired, reply=hit_blob[:200],
+               ready=ready_keys)
+        record_ledger(cfg, "zhengba", event="fire",
+                      task=(task or {}).get("name"), fired=fired,
+                      ready=ready_keys,
+                      reply=hit_blob[:160])
+        return {"status": "sent", "fired": fired,
+                "why": "已连发 %s（每 %d 分钟一轮）"
+                       % ("、".join(cmds), max(1, interval // 60))}
+    if kind == "paiwei":
+        return _run_paiwei(cfg, win, scale, state)
+    if kind == "worldboss":
+        return _run_worldboss(cfg, win, scale, state)
+    if kind == "daguai":
+        return _run_daguai(cfg, win, scale, state, task)
+    if kind == "zhaixing_tower":
+        return _run_zhaixing_tower(cfg, win, scale, state, task)
+    if kind == "lunhui_boss":
+        return _run_lunhui_boss(cfg, win, scale, state, task)
+    if kind == "xixing":
+        return _run_xixing(cfg, win, scale, state, task)
+    if kind == "jiuzhou":
+        return _run_jiuzhou(cfg, win, scale, state, task)
+    if kind == "luandou":
+        return _run_luandou(cfg, win, scale, state)
+    if kind == "letai_signup":
+        return _run_letai_signup(cfg, win, scale, state, task)
+    if kind == "letai":
+        return _run_letai(cfg, win, scale, state, task)
+    if kind == "letai_status":
+        return _run_letai_status(cfg, win, scale, state)
+    if kind == "level10":
+        return _run_level10(cfg, win, scale, state, task)
+    raise ValueError("未知 routine %r" % kind)
+
+
+def _run_xixing(cfg, win, scale, state, task=None):
+    """西行证道（用户 2026-11-21，2026-11-28 改节奏）：只闯劫难 + 遇妖魔斩妖魔
+    a/q/w/e 四技能，绝不发斗法#a。
+
+    一轮：查「我的西行路」→ 停机判定（活动结束/抵达81难/金币不足）→ 冷却判定
+    → 有妖魔才连发「斩妖魔#a/q/w/e」（用户 2026-11-28：四个技能一起发；没妖魔
+    就一条都不发，直接等下一轮）→ 发一次「闯劫难」（attempts=1，绝不因回复读不到
+    而重发消耗指令）。间隔 600 秒 = 用户要的「每十分钟发一次闯劫难」。
+    81/81 是终点：最后一关必须斩妖魔，斩完当天收工，**不在这里领功德** ——
+    「领取#证道功德」要等活动 22:00 结束后发（用户 2026-11-28 22:5x），交给
+    xixing_finish（22:00-23:30）那一轮发一次。
+    「我的西行路」读不出时按距上次闯劫难的间隔兜底，防 OCR 抖动整晚空转；
+    状态读不出时不自动斩妖魔（避免盲打）。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    sec = cfg.xixing or {}
+    interval = int(sec.get("interval_sec", 600) or 600)
+    max_slay = int(sec.get("max_slay_per_round", 3) or 3)
+    slay_skills = [str(s) for s in (sec.get("slay_skills") or ["a", "q", "w", "e"])]
+    day = time.strftime("%Y-%m-%d")
+    data = state.data.setdefault("xixing", {})
+    # 22:00 收尾任务（xixing_finish）要在白天那轮「到 81 停机」之后接着领功德，
+    # 所以先在停机判断之前把它认出来（用户 2026-11-28：22 点发 领取#证道功德）。
+    finish_only = bool((task or {}).get("finish_only"))
+    if data.get("day") != day:
+        data.update(day=day, halt_day=None, halt_reason=None, count=0,
+                    last_nan_at=0, reward_day=None, reward_skip_day=None,
+                    reward_skip_reason=None, final_day=None, final_cleared=False)
+    # 收尾任务今晚已判定「证道不了」（没到 81 / 妖王没斩）：不再每 5 分钟发一次
+    # 「我的西行路」去刷群、也不再重试领取。
+    if finish_only and data.get("reward_skip_day") == day:
+        return {"status": "skipped",
+                "why": "收尾任务：今晚已判定无法证道（%s），不再重试"
+                       % (data.get("reward_skip_reason") or "未达条件")}
+    stale_halt = None
+    if data.get("halt_day") == day:
+        reason = data.get("halt_reason") or "活动结束/通关"
+        if finish_only and data.get("reward_day") != day:
+            # 收尾任务的活就是补发功德：白天「81/81 已到终点」这类停机不能
+            # 把它一起挡掉，交给下面的 finish_only 分支自己判断。
+            stale_halt = None
+        # 自愈：旧解析把面板说明里的「第81难妖王」当成层数，误写过
+        # 「已抵达 81 难通关」的当日停机（11-28 mac / VM 都踩了）。这种条目不
+        # 直接信，先查一次面板复核；层数 <81 就当场解除，省得白等一天。
+        # final_day 是今天亲眼确认过 81 的标记：有它就说明停机是真的，别再复核
+        # （否则每 10 分钟白查一次面板）。
+        elif ("81" in reason
+              and ("通关" in reason or "抵达" in reason or "终点" in reason)
+              and data.get("final_day") != day):
+            stale_halt = reason
+        else:
+            return {"status": "skipped", "why": "今日已停：%s" % reason}
+
+    def halt(reason, **extra):
+        # 注意：status 不能用 "halted"——run_loop 见到它会退出整个调度循环
+        data.update(halt_day=day, halt_reason=reason)
+        state.save()
+        record(cfg, "xixing_halt", reason=reason, **extra)
+        record_ledger(cfg, "xixing", event="halt", reason=reason, **extra)
+        return {"status": "skipped", "why": reason, **extra}
+
+    def slay():
+        """斩妖魔：一次连发 a/q/w/e 四个技能（用户 2026-11-28）。
+
+        读不到回复 / 败退 / 技能全在冷却就停手，绝不盲目连打；确认斩杀即收工。
+        一轮四个技能，最多 max_slay_per_round 轮。
+        """
+        logs = []
+        cmds = ["斩妖魔#%s" % s for s in slay_skills]
+        for rnd in range(max(1, max_slay)):
+            pre = _pre_sky_block(cfg, win)
+            sends = _burst_send(cfg, win, scale, cmds)
+            hit = _collect_burst_replies(cfg, win, pre, want=len(cmds),
+                                         accept=_is_xixing_slay_reply)
+            logs.append({"round": rnd + 1,
+                         "ok": [s.get("ok") for s in sends],
+                         "reply": (hit or "")[:200]})
+            if not hit:
+                return False, logs, "斩妖魔无回复，停止（不盲目连打）"
+            if any(k in hit for k in ("败退", "战败", "被击败", "失败", "后退3层", "退3层")):
+                return False, logs, "斩妖魔败退（掉 3 层），本轮停"
+            if any(k in hit for k in ("斩杀", "击杀", "击败", "通关", "胜利", "通过", "已斩")):
+                return True, logs, "妖王已斩"
+            if "冷却" in hit:
+                return False, logs, "斩妖魔技能冷却中，本轮停"
+        return False, logs, "%d 轮斩妖魔未确认过关" % max_slay
+
+    def claim_reward():
+        """领「证道功德」（用户 2026-11-28 22:5x：西行任务 22 点发）.
+
+        游戏侧「领取#证道功德」要等活动 22:00 结束才生效，所以 81/81 斩完妖王
+        当场不发，统一由 xixing_finish（22:00-23:30）发一次。
+        当天只领一次：`reward_day` 落 state，重启/state 被覆盖也不会重复发。
+        """
+        if data.get("reward_day") == day:
+            return ""
+        reply = _query_reply(
+            cfg, win, scale, "领取#证道功德",
+            accept=_is_xixing_reward_reply,
+            timeout=15, attempts=1,
+        )
+        data["reward_day"] = day
+        state.save()
+        record(cfg, "xixing_reward", confirmed=bool(reply), reply=(reply or "")[:160])
+        record_ledger(cfg, "xixing", event="reward", confirmed=bool(reply),
+                      reply=(reply or "")[:200])
+        return reply
+
+    def finish_81(parsed, source):
+        """81/81：最后一关必须斩妖魔（有才斩），斩完当天收工，功德等 22 点再领。
+
+        用户 2026-11-28：到 81 层的最后一关是妖王，必须先斩妖魔才能证道；
+        斩不过就本轮收手、下轮再试，绝不在 81 层白刷闯劫难（100 万金币/次）。
+
+        「领取#证道功德」不在这里发：领取要等活动 22:00 结束才生效（用户
+        2026-11-28 22:5x），统一交给 xixing_finish 那一轮发一次。
+        22:00 之后（finish_only）也不再斩：实测 22:26 发的四条斩妖魔全被游戏
+        挡回「❌ 斩妖魔仅在 西行闯关时段开放」。
+        """
+        pending = bool(parsed.get("pending_demon") or info.get("pending_demon"))
+        logs = []
+        if pending:
+            cleared, logs, why = slay()
+            record_ledger(cfg, "xixing", event="slay", cleared=cleared, why=why,
+                          replies=logs, at="81", source=source)
+            if not cleared:
+                return {"status": "sent",
+                        "why": "81/81 最后一关妖魔未斩：%s（下轮再试）" % why,
+                        "slay": logs}
+        data["final_cleared"] = True
+        data["final_day"] = day
+        state.save()
+        extra = {}
+        if logs:
+            extra["slay"] = logs
+        return halt("81/81 已到终点（最后一关已处理），22:00 收尾发 领取#证道功德",
+                    **extra)
+
+    road = _query_reply(
+        cfg, win, scale, "我的西行路",
+        # 收窄 accept：旧版带「结束/难/层」等泛词，VM 上把「我的状态…结束双修」
+        # 这类的错块当成了西行面板（2026-11-28 实测 blob 是双修面板）。
+        accept=_is_xixing_road_reply,
+        timeout=20, changed=False,
+    )
+    info = parse_xixing_road(road)
+    record_ledger(cfg, "xixing", event="road", parsed=info, blob=(road or "")[:200])
+    if stale_halt:
+        layer = info.get("layer")
+        if layer is not None and layer < 81:
+            data.update(halt_day=None, halt_reason=None)
+            state.save()
+            record_ledger(cfg, "xixing", event="halt_cleared", reason=stale_halt, layer=layer)
+        elif layer == 81:
+            # 81 是真的：这条停机理应作废，转去收尾（斩最后一关 + 领功德）。
+            # 2026-11-28 22:13 旧代码在真 81 上写了「已抵达 81 难通关」的停机，
+            # 新逻辑如果继续认这条，就永远走不到 finish_81。
+            data.update(halt_day=None, halt_reason=None)
+            state.save()
+            record_ledger(cfg, "xixing", event="halt_cleared", reason=stale_halt,
+                          layer=layer, note="81 属实，转入收尾")
+        else:
+            return {"status": "skipped",
+                    "why": "今日已停：%s（面板读不出层数，下轮再查）" % stale_halt}
+    # ---- 22:00 收尾（xixing_finish）：只发「领取#证道功德」----
+    # 用户 2026-11-28 22:5x：「西行任务 22 点发 领取#证道功德」。领取指令要等
+    # 活动 22:00 结束才生效，所以 81/81 斩完当场不领，统一在这里发一次。
+    # 这段必须在「活动已结束」判定之前：22:00 一过面板就会报活动结束，判早了
+    # 就永远走不到领功德这一步。22:00 后斩妖魔已被游戏关闭（22:26 实测四条全被
+    # 「斩妖魔仅在 西行闯关时段开放」挡回），这里一条斩妖魔都不发。
+    if finish_only:
+        if data.get("reward_day") == day:
+            return {"status": "skipped", "why": "收尾任务：今日功德已领，不再发"}
+        layer = info.get("layer")
+        pending = bool(info.get("pending_demon"))
+        # state 里今天亲眼确认过「最后一关已斩」就直接领；面板读不出（OCR 抖动
+        # /群刷屏）也按最有利情况发一次 —— 领取不烧金币，宁可多发一条也别把
+        # 整周的证道功德漏掉。
+        confirmed = data.get("final_day") == day or bool(data.get("final_cleared"))
+        if not confirmed and layer is not None:
+            if layer < 81:
+                data["reward_skip_day"] = day
+                data["reward_skip_reason"] = "当前 %s/81 未到终点" % layer
+                state.save()
+                return halt("收尾任务：当前 %s/81 未到终点，22:00 后斩妖魔已关，今晚无法证道"
+                            % layer)
+            if pending:
+                data["reward_skip_day"] = day
+                data["reward_skip_reason"] = "81/81 但妖王未斩"
+                state.save()
+                return halt("收尾任务：81/81 但妖王未斩，22:00 后斩妖魔已关，今晚无法证道")
+        reward = claim_reward()
+        return halt("22:00 收尾：已发 领取#证道功德（%s）"
+                    % ("已回" if reward else "无回复"), reward=bool(reward), layer=layer)
+    if info.get("ended"):
+        return halt("活动已结束/未开始，今日停发闯劫难")
+    if info.get("no_coin"):
+        return halt("金币不足，今日停发闯劫难")
+    # 81/81 是终点：最后一关先斩妖魔，功德不在这里领（22:00 收尾任务发）
+    if info.get("finished") or info.get("layer") == 81:
+        return finish_81(info, "road")
+    if info.get("cooldown_sec"):
+        return {"status": "skipped",
+                "why": "闯劫难冷却中（%s 秒），下轮再试" % info["cooldown_sec"], "parsed": info}
+
+    now = time.time()
+    last_nan = float(data.get("last_nan_at") or 0)
+    if now - last_nan < interval:
+        return {"status": "skipped",
+                "why": "距上次闯劫难 %.0fs < %ds，跳过（防冷却中静默空发）" % (now - last_nan, interval)}
+
+    slay_logs = []
+    if road and info.get("pending_demon"):
+        cleared, slay_logs, why = slay()
+        record_ledger(cfg, "xixing", event="slay", cleared=cleared, why=why, replies=slay_logs)
+        if not cleared:
+            return {"status": "sent", "why": "待斩妖魔：%s，本轮不闯（防卡点空发）" % why,
+                    "slay": slay_logs, "parsed": info}
+
+    # 消耗指令只发一次：attempts=1，绝不因回复读不到而重发（100 万金币/次）
+    reply = _query_reply(cfg, win, scale, "闯劫难", accept=_is_xixing_nan_reply,
+                         timeout=20, attempts=1)
+    data["last_nan_at"] = now
+    data["count"] = int(data.get("count") or 0) + 1
+    state.save()
+    after = parse_xixing_road(reply)
+    record_ledger(cfg, "xixing", event="nan", no=data["count"], layer=info.get("layer"),
+                  confirmed=bool(reply), parsed=after, reply=(reply or "")[:200])
+    if after.get("ended"):
+        return halt("活动已结束，今日停发闯劫难")
+    if after.get("no_coin"):
+        return halt("金币不足，今日停发闯劫难")
+    # 这一闯刚好到 81：立刻打最后一关，收工等 22:00 收尾任务领功德
+    if after.get("finished") or after.get("layer") == 81:
+        out = finish_81(after, "nan")
+        out.setdefault("no", data["count"])
+        return out
+
+    # 落点刚好 9 的倍数：本轮就把妖王打了，不用等下一轮（用户授权自动打）
+    if reply and after.get("pending_demon"):
+        cleared, more, why = slay()
+        slay_logs += more
+        record_ledger(cfg, "xixing", event="slay", cleared=cleared, why=why, replies=more)
+    out = {
+        "status": "sent", "command": "闯劫难", "confirmed": bool(reply),
+        "layer": info.get("layer"), "no": data["count"],
+        "why": "已发闯劫难%s" % ("（回复读不到，按发送回执记账）" if not reply else ""),
+    }
+    if slay_logs:
+        out["slay"] = slay_logs
+    return out
+
+
+RE_JIUZHOU_DEFEND = re.compile(
+    r"(驻守|防守中|本宗请用.{0,8}九州防守|本宗已(?:占领|占据|占))"
+)
+
+# 指令大全（2026-11-22）：九州进攻#a 外宗优先打守军、清空再打城防；
+# 九州攻城#a 外宗优先扣城防、城破再打守军；九州防守#a 本宗占州驻守。
+# 只有游戏明确回「请用【九州攻城】/无守军请攻城」才切攻城，避免说明文字误判。
+RE_JIUZHOU_SIEGE = re.compile(
+    r"(本宗请用.{0,8}九州攻城|(?:守军已?清空|无守军).{0,12}(?:请用|改用|可用).{0,8}攻城)"
+)
+
+# 2026-11-27 实测：周五 20:48 明明在窗口内，发「九州进攻#a」仍回
+# 「❌ 九州进攻仅 周五 20:00~21:00 开放」。这不是"该改发防守/攻城"能救的，
+# 而是该号本周没有参战资格（未入宗满 1 小时 / 本周未报名 / 州郡已锁），
+# 换指令也没用。识别到就当日停手，别每 150 秒往群里刷一条同样的无效指令。
+RE_JIUZHOU_CLOSED = re.compile(
+    r"仅.{0,20}开放|未开放|不在开放(?:时间|时段)|活动(?:尚未|还未|未)开始|活动已结束"
+)
+
+JIUZHOU_CMD = {
+    "attack": "九州进攻#a",
+    "defend": "九州防守#a",
+    "siege": "九州攻城#a",
+}
+
+# 乱斗（用户 2026-11-22）：技能跟世界boss/争霸同一套 a/q/w/e，每轮轮流各打一次。
+LUANDOU_SKILLS = ("a", "q", "w", "e")
+RE_LUANDOU_STOP = re.compile(
+    r"(没有进行中的乱斗|乱斗(?:已|尚未)结束|乱斗已结束|未报名|尚未报名|已被淘汰|你已阵亡|不在乱斗)"
+)
+
+
+def _luandou_priority_block(cfg, state, name):
+    """乱斗时段（19:00 起）其他任务让路（用户 2026-11-28）。
+
+    用户：「乱斗还是 19 点，其他任务先暂停，优先乱斗，一般 19:10 就结束了」。
+    做法：luandou_a 的 window 命中期间，除乱斗自己的任务外一律 skip；乱斗
+    routine 判到「没有进行中的乱斗/已淘汰」会写 state.luandou.halt，命中后
+    立刻解除让路，不用等到 19:30 窗口结束。
+    """
+    if str(name or "").startswith("luandou"):
+        return None
+    day = time.strftime("%Y-%m-%d")
+    d = (state.data.get("luandou") or {}) if state is not None else {}
+    if d.get("halt") and d.get("day") == day:
+        return None
+    task = next((t for t in cfg.tasks if t.get("name") == "luandou_a"), None)
+    if not task:
+        return None
+    # 页面把乱斗停用了就别让路了（状态里 enabled 覆盖优先于 config）
+    ov = (state.task_cfg("luandou_a") or {}) if state is not None else {}
+    if not bool(ov.get("enabled", task.get("enabled", True))):
+        return None
+    windows = task.get("window") or []
+    span = in_time_spans(windows, datetime.now()) if windows else None
+    if span:
+        return "乱斗优先（%s），其他任务让路" % span
+    return None
+
+
+def _run_luandou(cfg, win, scale, state):
+    """乱斗：19:00 开打，冷却好的技能连发（乱斗#a/q/w/e），散场立即停机。
+
+    指令大全：乱斗#技能 随机攻击对手（阵法被动生效）。用户 2026-11-22：
+    - 发技能不再一条一条等回复：先看共用技能冷却池（乱斗/世界boss/争霸共用，
+      见 _skills_ready），池里还在冷却的跳过，剩下的连发出去，发完统一读一次
+      回复判散场（不再靠「没回复」逐条等 10 秒超时）。
+    - 发过的技能按 luandou.skill_cd_sec（默认 skills.cd_sec）记进共用池，
+      世界boss/争霸也知道它还在冷却。
+    回复出现「没有进行中的乱斗 / 未报名 / 已淘汰 / 已阵亡」当天立即停机，
+    避免散场后还在空刷。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    day = time.strftime("%Y-%m-%d")
+    data = state.data.setdefault("luandou", {})
+    if data.get("day") != day:
+        data.update(day=day, halt=None, rounds=0, last=None)
+        state.save()
+    if data.get("halt"):
+        return {"status": "skipped", "why": "今日乱斗已停：%s" % data["halt"]}
+
+    sec = cfg.luandou or {}
+    skills = [str(s).strip().lower() for s in (sec.get("skills") or LUANDOU_SKILLS)]
+    skills = [s for s in skills if s]
+    if not skills:
+        return {"status": "skipped", "why": "luandou.skills 没配技能"}
+
+    ready, cooling = _skills_ready(state, cfg, skills)
+    if not ready:
+        left = min((sec_left for _, sec_left in cooling), default=0)
+        return {"status": "skipped",
+                "why": "技能都在共用冷却里（最快 %d 秒后可发）" % int(left or 0),
+                "cooling": [k for k, _ in cooling]}
+
+    cmds = ["乱斗#%s" % s for s in ready]
+    pre = _pre_sky_block(cfg, win)
+    sends = _burst_send(cfg, win, scale, cmds)
+    blob = _collect_burst_replies(cfg, win, pre, want=len(cmds))
+    _mark_skill_cd(state, cfg, ready, kind="luandou")
+    fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(ready, sends)]
+
+    hit = RE_LUANDOU_STOP.search(ocr.normalize(blob))
+    if hit:
+        data["halt"] = hit.group(1)
+        state.save()
+        record(cfg, "luandou", action="halt", why=hit.group(1),
+               fired=fired, reply=blob[:200])
+        record_ledger(cfg, "luandou", event="halt", why=hit.group(1),
+                      cmds=cmds, reply=blob[:200])
+        return {"status": "halted", "fired": fired,
+                "why": "回复「%s」，今日乱斗停止（散场/未报名/已淘汰）" % hit.group(1)}
+
+    data["rounds"] = int(data.get("rounds") or 0) + 1
+    data["last"] = time.time()
+    state.save()
+    record(cfg, "luandou", action="fire", fired=fired,
+           cooling=[k for k, _ in cooling], round=data["rounds"], reply=blob[:200])
+    record_ledger(cfg, "luandou", event="fire", round=data["rounds"],
+                  fired=[f["skill"] for f in fired], cooling=[k for k, _ in cooling])
+    if not any(f["ok"] for f in fired):
+        return {"status": "failed", "why": "技能连发一条都没发出去（输入框校验失败）"}
+    return {"status": "sent", "fired": fired,
+            "cooling": [k for k, _ in cooling],
+            "why": "已连发 %s" % "、".join(cmds)}
+
+
+# ---- 擂台赛（用户 2026-11-29）----
+# 官方指令：报名#擂台赛（周日 00:00~19:50，需全服排位前200，不可退出）；
+# 擂台#a/q/w/e 进攻窗口内随机攻击对方存活队员（阵亡不可攻，技能 CD 独立，
+# 时长同原技能）；擂台技能 查看冷却；擂台战况 / 擂台赛#N 查询（CD 10 秒）。
+# 设计：报名/进攻/查询拆成三个 routine；技能 CD 用擂台独立本地池（不进共用池、
+# 不写争霸面板），窗口与群由任务配置控制（19:50-20:30、百级群、周日 weekday=6）。
+RE_LETAI_STOP = re.compile(
+    r"(没有进行中的擂台|擂台(?:赛)?(?:已|尚未)结束|未报名|尚未报名|"
+    r"已被淘汰|你已阵亡|不在擂台|擂台赛未开始|尚未开赛|报名已截止)")
+
+
+def _run_letai_signup(cfg, win, scale, state, task=None):
+    """报名擂台赛：发「报名#擂台赛」，读回执记台账（周日窗口由任务配置控制）。"""
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    day = time.strftime("%Y-%m-%d")
+    d = state.data.setdefault("letai", {})
+    if d.get("day") != day:
+        d.update(day=day, signed=False, halt=None, rounds=0, last=None)
+    if d.get("signed"):
+        return {"status": "skipped", "why": "今日已报名擂台赛（不可退出，不重复报）"}
+    blob = _query_reply(cfg, win, scale, "报名#擂台赛",
+                        accept=lambda b: any(k in b for k in
+                            ("擂台", "报名", "成功", "排位", "名额", "截止")),
+                        timeout=15, changed=False)
+    d["signed"] = True
+    if blob and any(k in blob for k in ("排位", "前200", "名额已满", "报名已截止")):
+        d["halt"] = "报名未成功：%s" % blob[:60]
+    state.save()
+    record(cfg, "letai", action="signup", reply=(blob or "读不出")[:160])
+    record_ledger(cfg, "letai", event="signup", reply=(blob or "读不出")[:160])
+    return {"status": "sent", "reply": (blob or "读不出")[:160],
+            "why": "已发报名#擂台赛%s" % ("（回执：%s）" % blob[:40] if blob else "（回执读不出）")}
+
+
+def _run_letai(cfg, win, scale, state, task=None):
+    """擂台进攻：窗口内查「擂台技能」面板做门禁，连发 擂台#a/q/w/e。
+
+    - 面板读不出 → 本轮跳过（不盲发、不对错群刷屏）；
+    - 面板/技能回复出现散场关键词（未报名/已淘汰/阵亡/已结束）→ 当天 halt；
+    - 擂台技能 CD 独立：读面板 cd:HH:MM:SS 判断就绪（复用争霸技能锚点），
+      读不出单个技能 cd 时按配置 skills 全发；不写共用池、不影响争霸面板。
+    - 每 %d 分钟一轮由任务 interval_sec 控制（技能 CD 时长同原技能）。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    day = time.strftime("%Y-%m-%d")
+    d = state.data.setdefault("letai", {})
+    if d.get("day") != day:
+        d.update(day=day, signed=False, halt=None, rounds=0, last=None)
+        state.save()
+    if d.get("halt"):
+        return {"status": "skipped", "why": "今日擂台已停：%s" % d["halt"]}
+
+    sec = cfg.letai or {}
+    skills = [str(s).strip().lower() for s in (sec.get("skills") or LUANDOU_SKILLS)]
+    skills = [s for s in skills if s]
+    if not skills:
+        return {"status": "skipped", "why": "letai.skills 没配技能"}
+
+    panel = _query_reply(cfg, win, scale, "擂台技能",
+                         accept=lambda b: any(k in b for k in
+                             ("擂台", "技能", "冷却", "可用", "cd", "CD")),
+                         timeout=20, changed=False)
+    if not panel:
+        record_ledger(cfg, "letai", event="panel_unreadable")
+        return {"status": "skipped", "why": "擂台技能面板读不出，跳过本轮"}
+    if RE_LETAI_STOP.search(panel):
+        hit = RE_LETAI_STOP.search(panel).group(1)
+        d["halt"] = hit
+        state.save()
+        record(cfg, "letai", action="halt", why=hit, reply=panel[:160])
+        record_ledger(cfg, "letai", event="halt", why=hit, reply=panel[:160])
+        return {"status": "halted", "why": "擂台面板「%s」，今日停止" % hit}
+
+    # 面板 CD 解析：锚点与争霸技能同（神威/天帝/神恩/天道=a/q/w/e）。
+    # 有读到就绪技能就只发就绪的；一个都没读出（面板格式不同）则按配置全发。
+    ready_map, _ = parse_zhengba_board(panel, time.time())
+    ready_keys = [s for s in skills if ready_map.get(s)]
+    fire = ready_keys or skills
+
+    cmds = ["擂台#%s" % s for s in fire]
+    pre = _pre_sky_block(cfg, win)
+    sends = _burst_send(cfg, win, scale, cmds)
+    hit_blob = _collect_burst_replies(cfg, win, pre, want=len(cmds),
+                                      accept=lambda b: "擂台" in b or "淘汰" in b or "阵亡" in b)
+    fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(fire, sends)]
+
+    stop = RE_LETAI_STOP.search(hit_blob) if hit_blob else None
+    if stop:
+        d["halt"] = stop.group(1)
+        state.save()
+        record(cfg, "letai", action="halt", why=stop.group(1), fired=fired,
+               reply=hit_blob[:200])
+        record_ledger(cfg, "letai", event="halt", why=stop.group(1),
+                      fired=fired, reply=hit_blob[:160])
+        return {"status": "halted", "fired": fired,
+                "why": "技能回复「%s」，今日擂台停止" % stop.group(1)}
+
+    d["rounds"] = int(d.get("rounds") or 0) + 1
+    d["last"] = time.time()
+    state.save()
+    record(cfg, "letai", action="fire", fired=fired, ready=ready_keys,
+           round=d["rounds"], reply=hit_blob[:200])
+    record_ledger(cfg, "letai", event="fire", round=d["rounds"],
+                  fired=[f["skill"] for f in fired], reply=hit_blob[:160])
+    if not any(f["ok"] for f in fired):
+        return {"status": "failed", "why": "擂台技能一条都没发出去（输入框校验失败）"}
+    return {"status": "sent", "fired": fired, "ready": ready_keys,
+            "why": "已连发 %s（擂台独立 CD，每 %d 分钟一轮）"
+                   % ("、".join(cmds), max(1, int((task or {}).get("interval_sec") or 300) // 60))}
+
+
+def _run_letai_status(cfg, win, scale, state):
+    """擂台战况/对阵查询：查「擂台战况」「擂台赛」记台账，不主动打。
+
+    同群查询 CD 10 秒 → 两条之间等 11 秒；任务间隔由配置控制（默认 5 分钟）。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    out = []
+    cmds = ("擂台战况", "擂台赛")
+    for i, cmd in enumerate(cmds):
+        blob = _query_reply(cfg, win, scale, cmd,
+                            accept=lambda b: any(k in b for k in
+                                ("擂台", "血量", "对手", "对阵", "报名", "队伍", "剩余")),
+                            timeout=15, changed=False)
+        out.append({"cmd": cmd, "reply": (blob or "读不出")[:160]})
+        record(cfg, "letai_status", cmd=cmd, reply=(blob or "读不出")[:200])
+        record_ledger(cfg, "letai", event="status", cmd=cmd,
+                      reply=(blob or "读不出")[:160])
+        if i < len(cmds) - 1:
+            time.sleep(11)  # 官方同群查询 CD 10 秒，两条之间等一次
+    return {"status": "sent", "queries": out,
+            "why": "查擂台战况/对阵：%s"
+                   % "、".join("%s(%s)" % (q["cmd"], "读出" if q["reply"] != "读不出" else "读不出")
+                               for q in out)}
+
+
+def parse_jiuzhou_mode(blob):
+    """「我的九州」回复 → attack / defend / siege。
+
+    指令大全：九州进攻#a 打外宗守军/城防，九州防守#a 是本宗已占州郡的驻守，
+    九州攻城#a 直接扣城防。只有明确出现「驻守 / 防守中 / 本宗已占领 /
+    本宗请用九州防守 / 本宗请用九州攻城」才改判，单纯出现「防守」「攻城」二字
+    不算（说明文字里常有），「本宗尚未占领」「本宗占州时」也不会命中。
+    读不出或两可时按 attack——多数情况是去攻别人的州，且 send 后还有
+    「本宗请用【九州防守】/【九州攻城】」自纠正兜底。
+    """
+    b = ocr.normalize(blob or "")
+    if not b:
+        return "attack"
+    if RE_JIUZHOU_DEFEND.search(b):
+        return "defend"
+    if RE_JIUZHOU_SIEGE.search(b):
+        return "siege"
+    return "attack"
+
+
+def _run_jiuzhou(cfg, win, scale, state, task=None):
+    """九州战场（用户 2026-11-22：先查「我的九州」再决定攻/守）。
+
+    指令大全：九州进攻#a 外宗优先打守军、守军清空再打城防；九州防守#a 是本宗
+    已占州郡的驻扎守军。当日首轮发「我的九州」判定 mode 存 state，之后复用；
+    发送后若游戏回「本宗请用【九州防守】」，立刻切防守重发一次（误判自纠正，
+    防整晚白打）。jiuzhou.mode 写死 attack / defend 可跳过探测。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    sec = cfg.jiuzhou or {}
+    forced = str(sec.get("mode") or "auto").lower()
+    day = time.strftime("%Y-%m-%d")
+    data = state.data.setdefault("jiuzhou", {})
+    if data.get("day") != day:
+        data.update(day=day, mode=None, halt=None, probes=0,
+                    halt_day=None, halt_why=None)
+        state.save()
+
+    if data.get("halt_day") == day:
+        return {"status": "skipped",
+                "why": "今日九州已停：%s" % (data.get("halt_why") or "未开放")}
+
+    mode = forced if forced in JIUZHOU_CMD else data.get("mode")
+    if mode not in JIUZHOU_CMD:
+        blob = _query_reply(
+            cfg, win, scale, "我的九州",
+            accept=lambda b: any(k in b for k in ("九州", "州", "气血", "杀敌", "攻城", "阵亡")),
+            timeout=20, changed=False,
+        )
+        mode = parse_jiuzhou_mode(blob)
+        data["mode"] = mode
+        data["probes"] = int(data.get("probes") or 0) + 1
+        state.save()
+        record(cfg, "jiuzhou", action="probe", mode=mode, blob=(blob or "")[:160])
+        record_ledger(cfg, "jiuzhou", event="probe", mode=mode, probe=data["probes"],
+                      blob=(blob or "")[:300])
+
+    cmd = JIUZHOU_CMD[mode]
+    # 只认真正属于九州的回执：秘境镇魂之战/技能面板会同时刷屏，accept 放宽成
+    # True 会把别人的战斗播报当成九州回复（2026-11-27 实测读到「我的技能」「镇魂
+    # 之战胜利」），后面既判不了未开放，也把假回复记进台账。
+    reply = _query_reply(
+        cfg, win, scale, cmd,
+        accept=lambda b: ("九州" in b or "开放" in b
+                          or any(k in b for k in ("杀敌", "攻城", "阵亡", "气血"))),
+        timeout=15, attempts=1)
+
+    # 窗口内也回「仅周五 20:00~21:00 开放」→ 该号本周没资格，当日停手
+    if reply and RE_JIUZHOU_CLOSED.search(ocr.normalize(reply)):
+        data["halt_day"] = day
+        data["halt_why"] = (reply or "").strip().replace("\n", " ")[:40]
+        state.save()
+        record(cfg, "jiuzhou", action="closed", reply=(reply or "")[:120])
+        record_ledger(cfg, "jiuzhou", event="closed", cmd=cmd, mode=mode,
+                      reply=(reply or "")[:200])
+        return {"status": "skipped", "command": cmd,
+                "why": "九州未开放（%s），今日不再发" % data["halt_why"]}
+
+    # 误判自纠正：游戏明确提示「请用【九州防守】/【九州攻城】」就立刻改发一次
+    hinted = None
+    if reply and mode != "defend" and "九州防守" in reply and \
+            re.search(r"(请用|改用).{0,8}九州防守", ocr.normalize(reply)):
+        hinted = "defend"
+    elif reply and mode != "siege" and RE_JIUZHOU_SIEGE.search(ocr.normalize(reply)):
+        hinted = "siege"
+    if hinted:
+        data["mode"] = hinted
+        state.save()
+        record(cfg, "jiuzhou", action="switch", why="回复提示改用%s" % hinted,
+               reply=reply[:120])
+        record_ledger(cfg, "jiuzhou", event="switch", cmd=cmd, to=hinted,
+                      reply=reply[:200])
+        cmd = JIUZHOU_CMD[hinted]
+        reply = _query_reply(cfg, win, scale, cmd, accept=lambda b: True,
+                             timeout=15, attempts=1)
+        record_ledger(cfg, "jiuzhou", event="attack", mode=hinted, cmd=cmd,
+                      reply=(reply or "")[:200], switched=True)
+        return {"status": "sent", "command": cmd, "mode": hinted,
+                "switched": True, "reply": (reply or "")[:120]}
+
+    record_ledger(cfg, "jiuzhou", event="attack", mode=mode, cmd=cmd,
+                  reply=(reply or "")[:200])
+    return {"status": "sent", "command": cmd, "mode": mode,
+            "reply": (reply or "")[:120]}
+
+
+def exchange_zhaixing_token(cfg, win, scale, sec, ledger, day,
+                            ex_cmd=None, bag_cmd=None, source="tower"):
+    """两段式兑换摘星令（用户 2026-11-27 实测）：兑换#1 → 确认兑换 → 复核背包。
+
+    只发「兑换#1」时游戏只弹一句确认提示、不会到账，必须再发「确认兑换」；
+    发完重查背包张数，读到 >0 才算兑换成功（返回值 tokens 供调用方决定要不要
+    接着进场）。确认指令也命中 forbidden，只在本 routine 内部构造发送。
+    """
+    ex_cmd = ex_cmd or sec.get("exchange_cmd") or "兑换#1"
+    confirm_cmd = sec.get("exchange_confirm_cmd") or "确认兑换"
+    bag_cmd = (bag_cmd or sec.get("token_bag_cmd") or sec.get("status_cmd")
+               or "背包 摘星")
+    prompt = _query_reply(cfg, win, scale, ex_cmd,
+                          accept=lambda b: any(k in b for k in
+                                               ("兑换", "摘星令", "确认", "是否")),
+                          timeout=20, changed=False)
+    record_ledger(cfg, ledger, event="exchange", command=ex_cmd,
+                  blob=(prompt or "")[:160], day=day, source=source)
+    # 缺这条确认就到不了账；回执读不出也照发（没有待确认时它只会回一句无效）
+    sent = _send_plain(cfg, win, scale, confirm_cmd)
+    record_ledger(cfg, ledger, event="exchange_confirm", command=confirm_cmd,
+                  ok=sent.get("ok"), prompt=(prompt or "")[:120], day=day,
+                  source=source)
+    time.sleep(1.2)
+    prog, bag_blob = {}, ""
+    for _ in range(2):      # 到账有延迟，查两次；第二次仍 0 就交给调用方判失败
+        bag_blob = _query_reply(cfg, win, scale, bag_cmd,
+                                accept=lambda b: any(k in b for k in
+                                                     ("摘星", "背包", "物品",
+                                                      "未找到", "没有")),
+                                timeout=20, changed=False)
+        prog = parse_zhaixing_progress(bag_blob or "")
+        if (prog.get("token") or 0) > 0:
+            break
+        time.sleep(2.0)
+    record_ledger(cfg, ledger, event="token_after_exchange", parsed=prog,
+                  blob=(bag_blob or "")[:160], day=day, source=source)
+    return {"prompt": prompt or "", "confirmed": bool(sent.get("ok")),
+            "tokens": prog.get("token"), "bag": bag_blob or ""}
+
+
+def _run_zhaixing_tower(cfg, win, scale, state, task=None):
+    """摘星楼逐层爬塔（用户 2026-11-26 官方指令原文）。
+
+    一轮：先查「今日摘星」判断今天能不能做（死过/今日已结束 → 当日停手，绝不进
+    下一层；用户 2026-11-30 定为先看能不能做再查令）→ 查「背包 摘星」确认有令 →
+    进入#摘星楼（可选用摘星令）→ 循环「摘星#技能」：a（神威斩）每轮必发，q/w/e 走秘境+世界boss 共用冷却池，
+    冷却中的跳过，放过的写进共用池；发完统一收一次回复。
+
+    收工条件（原文）：
+      · 今日摘星显示曾阵亡/今日挑战已结束 → 当日停手，不进下一层（2026-11-27）
+      · 阵亡 → 先发「回血」打完本层领奖，然后今日停手（不可进下一层、不可重开）
+      · 通关 50 层 → 收工
+      · 摘星令进入的当日 16 层起无钻石 → 停在第 15 层
+      · 轮回石额度不足 / 回复连续读不出 → 停手（不盲目连发）
+
+    用户 2026-11-26 补充的硬门槛：做摘星任务必须先发查指令「背包 摘星」，有摘星令
+    才能做，没有令就不能做（不发进入指令、更不用轮回石顶替）。
+    用户 2026-11-30：令 0 且轮回石 0（「财富」显示 0/0）→ 无法兑换，
+    写 paused_day 当日暂停，不再每 15 分钟空查；次日或流水线补到令自动解除。
+
+    爬塔进行中写 .wxmacro/zhaixing_active.json：世界boss 暂停、秘境不发技能。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    sec = cfg.raw.get("zhaixing_tower") or {}
+    enter_cmd = sec.get("enter_cmd") or "进入#摘星楼"
+    token_cmd = sec.get("enter_cmd_token") or "进入#摘星楼#摘星令"
+    use_token = bool(sec.get("use_token"))
+    prefix = sec.get("skill_prefix") or "摘星#"
+    heal_cmd = sec.get("heal_cmd") or "回血"
+    next_cmd = sec.get("next_cmd") or enter_cmd
+    status_cmd = sec.get("status_cmd") or "背包 摘星"
+    max_floor = int(sec.get("max_floor", 50) or 50)
+    token_stop = int(sec.get("token_stop_floor", 16) or 0)   # 0 = 不因摘星令收益封顶而停
+    per_floor = int(sec.get("quota_per_floor", 10) or 10)
+    ttl = int(sec.get("active_ttl_sec", 1800) or 1800)
+    step_wait = int(sec.get("step_wait_sec", 20) or 20)
+    max_steps = int(sec.get("max_steps", 40) or 40)
+    deadline = time.time() + int(sec.get("max_round_sec", 2400) or 2400)
+    ledger = sec.get("log_to") or "zhaixing"
+    day = time.strftime("%Y-%m-%d")
+    data = state.data.setdefault("zhaixing_tower", {})
+    name_key = (task or {}).get("name") or "zhaixing_tower"
+    if data.get("day") != day:
+        # 跨天重置，但保留当日暂停标记（00:02 轮回流水线先跑、
+        # 摘星塔 00:10 才首跑：暂停标记不能被首跑的 clear() 抹掉）
+        paused = data.get("paused_day") if data.get("paused_day") == day else None
+        data.clear()
+        data["day"] = day
+        if paused:
+            data["paused_day"] = paused
+
+    def finish(reason, status="skipped"):
+        """今日收工：写 done_day 让后续 tick 静默，清进行中标记放世界boss出来。"""
+        data["done_day"] = day
+        data["done_reason"] = reason
+        # 同时写 task_halt：due() 今天不再派发这个任务，省得每 15 分钟记一条空转日志
+        halt = state.data.get("task_halt") or {}
+        halt[name_key] = day
+        state.data["task_halt"] = halt
+        state.save()
+        set_zhaixing_active(cfg, False)
+        record(cfg, "zhaixing_tower_done", why=reason, floor=data.get("floor"))
+        record_ledger(cfg, ledger, event="tower_done", why=reason, floor=data.get("floor"),
+                      steps=data.get("steps"), day=day)
+        return {"status": status, "why": reason, "floor": data.get("floor")}
+
+    if data.get("done_day") == day:
+        return {"status": "skipped",
+                "why": "今日摘星楼已收工：%s" % (data.get("done_reason") or "")}
+
+    # 0.5) 当日暂停（用户 2026-11-30）：00:02 轮回流水线判定「无摘星令且轮回石
+    #      0 无法兑换」时写 paused_day，之后每 15 分钟不再空查背包，次日自动解除。
+    if data.get("paused_day") == day:
+        return {"status": "skipped",
+                "why": "无摘星令且轮回石 0 无法兑换，今日摘星暂停（轮回流水线判定）"}
+
+    # 1) 第一条发「今日摘星」（用户 2026-11-30：发送今日摘星可以查看摘星任务
+    #    是否可以做）。实测回执（带空格/全角冒号，normalize 已兼容）：
+    #    「今日挑战层数：7/50 …当前进度：今日挑战已结束（曾阵亡/退出），
+    #    不可进下一层或从第 1 层重开 轮回石额度：0/0（每层消耗10）」。
+    #    死过/今日已结束 → 当日收工，连背包都不用查（兑换每天 1 次，留给明天）。
+    progress_cmd = sec.get("progress_cmd") or "今日摘星"
+    daily_blob = _query_reply(
+        cfg, win, scale, progress_cmd,
+        accept=lambda b: any(k in b for k in (
+            "今日摘星", "今日挑战", "可扫最高", "当前进度", "轮回石额度")),
+        timeout=20, changed=False)
+    daily = parse_zhaixing_progress(daily_blob or "")
+    record_ledger(cfg, ledger, event="tower_daily_check", parsed=daily,
+                  blob=(daily_blob or "")[:280], day=day)
+    if daily.get("today_floor"):
+        data["today_floor"] = daily["today_floor"]
+        state.save()
+    if daily.get("died") or daily.get("blocked_next"):
+        if daily.get("died"):
+            reason = "第 %s 层曾阵亡" % (daily.get("today_floor") or "?")
+        else:
+            reason = "今日挑战已结束（曾退出），不可进下一层"
+        return finish("「%s」显示%s，今日不再进下一层"
+                      % (progress_cmd, reason))
+
+    # 2) 第二条查「背包 摘星」：包里有摘星令才能做（用户 2026-11-26/27）。
+    #    用户强调过三次，令是门槛；没令直接兑换或跳过。
+    prog_blob = _query_reply(cfg, win, scale, status_cmd,
+                             accept=lambda b: any(k in b for k in (
+                                 "摘星", "背包", "轮回石", "层", "物品", "未找到", "没有")),
+                             timeout=20, changed=False)
+    prog = parse_zhaixing_progress(prog_blob or "")
+    record_ledger(cfg, ledger, event="tower_status", parsed=prog,
+                  blob=(prog_blob or "")[:200], day=day)
+    quota = prog.get("quota")
+    # 查令没回复 = 没确认有没有令：当场停手（用户 2026-11-27）
+    if use_token and prog.get("token") is None and not prog_blob:
+        return {"status": "sent-unconfirmed",
+                "why": "查「%s」没有回复，没确认有无摘星令，下轮再查" % status_cmd}
+
+    if use_token:
+        have = prog.get("token")
+        if have is not None and have <= 0:
+            # 令 0（用户 2026-11-26）：先「兑换#1」再「确认兑换」换 15 个（用户
+            # 2026-11-27：缺确认这步不会到账），换到就当场接着进场，不用等下一轮。
+            # 每天最多 exchange_daily_max 次，防兑换失败时每 15 分钟白换一圈。
+            record(cfg, "zhaixing_no_token", blob=(prog_blob or "")[:80], day=day)
+            record_ledger(cfg, ledger, event="tower_no_token", parsed=prog,
+                          why="背包摘星令 0", day=day)
+            ex_cmd = sec.get("exchange_cmd") or ""
+            do_exchange = sec.get("exchange_when_no_token", True) is not False
+            ex_max = int(sec.get("exchange_daily_max", 1) or 0)
+            ex_done = int(data.get("exchange_day_count") or 0) if data.get("exchange_day") == day else 0
+            if do_exchange and ex_cmd and ex_done < ex_max:
+                # 兑换消耗轮回石（用户 2026-11-30）：先「财富」确认有石头，
+                # 0 就不白换，直接今日暂停（包里没令、也没法换）。
+                wealth_blob = _query_reply(
+                    cfg, win, scale, sec.get("wealth_cmd") or "财富",
+                    accept=lambda b: "财富" in b or "轮回石" in b,
+                    timeout=20, changed=False)
+                stones = int(parse_wealth(wealth_blob or "").get("轮回石") or 0)
+                record_ledger(cfg, ledger, event="tower_exchange_gate",
+                              stones=stones, day=day)
+                if stones <= 0:
+                    data["paused_day"] = day
+                    state.save()
+                    record_ledger(cfg, ledger, event="tower_paused",
+                                  why="摘星令 0 且轮回石 0 无法兑换，今日摘星暂停", day=day)
+                    return {"status": "skipped",
+                            "why": "摘星令 0 且轮回石 0 无法兑换，今日摘星暂停"}
+                got = exchange_zhaixing_token(cfg, win, scale, sec, ledger, day,
+                                              ex_cmd=ex_cmd, bag_cmd=status_cmd,
+                                              source="tower")
+                data["exchange_day"] = day
+                data["exchange_day_count"] = ex_done + 1
+                state.save()
+                tokens = got.get("tokens")
+                if tokens is not None and tokens > 0:
+                    have = tokens          # 换到了：当轮继续进场爬塔
+                    record_ledger(cfg, ledger, event="tower_exchange_ok",
+                                  tokens=tokens, day=day)
+                else:
+                    return {"status": "sent-unconfirmed", "command": ex_cmd,
+                            "why": "摘星令 0，已发「%s」+「%s」，背包仍读到 %s，下轮再试"
+                                   % (ex_cmd, sec.get("exchange_confirm_cmd") or "确认兑换",
+                                      tokens)}
+            else:
+                return {"status": "skipped",
+                        "why": "查「%s」显示摘星令 0，今日已兑换 %d 次，有令再来"
+                               % (status_cmd, ex_done)}
+    elif quota is not None and quota < per_floor:
+        return finish("轮回石额度 %d 不够 %d 点/层，今日不爬" % (quota, per_floor))
+
+    # 2.5) 属性斩杀线（用户 2026-11-28 表格）：进场前发「属性」读闪避/生命/最低
+    #      防御/防爆，按逐层表算出最高安全层数（①闪避÷3≥摘星命中 → 100% 闪避，
+    #      妖族÷2.7；②生命÷5+最低防御×2≥摘星攻击上限 → 100% 不死，需防爆≥暴击）。
+    #      今日下一层超过安全层数就当日收工，不硬闯送死（死了当天也进不了下一层）。
+    attr_cmd = sec.get("attr_cmd") or "属性"
+    attr_gate_on = sec.get("attr_gate", True) is not False
+    safe_floor = None
+    if attr_gate_on:
+        attr_blob = _query_reply(
+            cfg, win, scale, attr_cmd,
+            accept=lambda b: "属性" in b or "等级" in b, timeout=20, changed=False)
+        attrs = parse_attributes(attr_blob or "")
+        safe_floor = zhaixing_safe_floor(attrs)
+        data["attrs_day"] = day
+        data["attrs"] = attrs
+        data["safe_floor"] = safe_floor
+        state.save()
+        record_ledger(cfg, ledger, event="tower_attr_gate", attrs=attrs,
+                      safe_floor=safe_floor, blob=(attr_blob or "")[:200], day=day)
+        target = int(daily.get("today_floor") or 0) + 1
+        if safe_floor is not None and target > safe_floor:
+            return finish("属性斩杀线：当前属性最高安全到第 %d 层，今日下一层是第 %d 层，"
+                          "不进场硬闯（闪避/3、生命/5+防御×2 均不达标）" % (safe_floor, target))
+
+    # 3) 进场（每日仅一轮，进场后的状态记在 entered_day 上）
+    if data.get("entered_day") != day:
+        # 用令进（use_token）时绝不退回「进入#摘星楼」：没令就是做不了
+        cmd = token_cmd if use_token else enter_cmd
+        blob = _query_reply(cfg, win, scale, cmd,
+                            accept=lambda b: any(k in b for k in ("摘星", "第", "层", "轮回石", "摘星令")),
+                            timeout=25)
+        info = parse_zhaixing_tower(blob or "")
+        record_ledger(cfg, ledger, event="tower_enter", command=cmd, parsed=info,
+                      blob=(blob or "")[:300], day=day)
+        if not blob:
+            return {"status": "sent-unconfirmed", "command": cmd,
+                    "why": "进入回复读不出，下轮再试（已确认发送才记账）"}
+        if use_token and info["token_short"]:
+            # 回执说令不够 = 这轮做不了；不花轮回石、也不判死一整天
+            data["token_short_day"] = day
+            data["token_short_why"] = (blob or "").strip()[:60]
+            state.save()
+            record(cfg, "zhaixing_token_short", blob=(blob or "")[:60], day=day)
+            record_ledger(cfg, ledger, event="tower_no_token",
+                          why="进场回执摘星令不足", blob=(blob or "")[:200], day=day)
+            return {"status": "skipped",
+                    "why": "摘星令不足（%s），没令做不了，等有令再试"
+                           % (blob or "").strip()[:40]}
+        if info["no_quota"]:
+            return finish("轮回石额度不足，进不去")
+        if info["died"]:
+            return finish("进入即阵亡（今日已挑战过），明日 0 点重置")
+        if info["ended"] and not info["floor"]:
+            return finish("今日已挑战/已结束（每日仅一轮），明日 0 点重置")
+        data["entered_day"] = day
+        if info["floor"]:
+            data["floor"] = info["floor"]
+        state.save()
+
+    # 4) 逐层打：技能连发，a 必发，q/w/e 按共用冷却池
+    set_zhaixing_active(cfg, True, ttl,
+                        task=(task or {}).get("name") or "zhaixing_tower",
+                        floor=data.get("floor"))
+    misses = 0
+    steps = 0
+    for _ in range(max_steps):
+        if _stopped():
+            set_zhaixing_active(cfg, False)
+            return {"status": "stopped", "why": "已点停止"}
+        if time.time() > deadline:
+            data["steps"] = steps
+            state.save()
+            set_zhaixing_active(cfg, True, ttl, floor=data.get("floor"))
+            return {"status": "sent", "floor": data.get("floor"),
+                    "why": "本轮限时到（%d 步），下一轮继续" % steps}
+        now = time.time()
+        ready, cooling = _shared_skills_ready(cfg, ("e", "w", "q"), now=now)
+        order = [k for k in ("e", "w", "q") if k in ready] + ["a"]
+        cmds = [prefix + k for k in order]
+        pre = _pre_sky_block(cfg, win)
+        sends = _burst_send(cfg, win, scale, cmds)
+        blob = _collect_burst_replies(
+            cfg, win, pre, want=len(cmds),
+            accept=lambda b: any(k in b for k in ("摘星", "层", "阵亡", "气血", "轮回石")))
+        _mark_shared_skill_cd(cfg, order, now=now)
+        _apply_shared_skill_board(cfg, blob)
+        info = parse_zhaixing_tower(blob)
+        steps += 1
+        data["steps"] = steps
+        sent = [s["command"] for s in sends if s["ok"]]
+        record_ledger(cfg, ledger, event="tower_skill", commands=sent,
+                      cooling=[k for k, _ in cooling], parsed=info,
+                      floor=data.get("floor"), blob=(blob or "")[:300], day=day)
+        if info.get("floor"):
+            data["floor"] = info["floor"]
+        # 2026-11-27 实测（用户截图 @好运气）：技能被回「上一层已通关，请先
+        # 发送【进入#摘星楼】挑战第5层」。这里「第5层」是**目标层**（info.floor
+        # 已在上面记成 5，绝不能走 cleared 分支再 +1 成 6）。正确动作：立刻重发
+        # 进入指令进这一层；若重发后仍读成 need_enter，说明进不去，停手别刷屏。
+        if info["need_enter"]:
+            nxt = _query_reply(cfg, win, scale, next_cmd,
+                               accept=lambda b: any(k in b for k in ("摘星", "第", "层")),
+                               timeout=25)
+            ninfo = parse_zhaixing_tower(nxt or "")
+            record_ledger(cfg, ledger, event="tower_reenter", command=next_cmd,
+                          parsed=ninfo, blob=(nxt or "")[:300], day=day)
+            if not nxt:
+                return finish("进第 %s 层无回复，停在上一层" % (data.get("floor") or "?"),
+                              status="sent-unconfirmed")
+            if ninfo["need_enter"]:
+                # 重发进入后仍提示「须先进入」→ 单纯重发解决不了，停手避免每步刷屏
+                return finish("重发「%s」后仍需先进入第 %s 层，停手待人工确认"
+                              % (next_cmd, ninfo.get("floor") or "?"),
+                              status="sent-unconfirmed")
+            if ninfo["died"] or ninfo["ended"] or ninfo["no_quota"]:
+                why = ("阵亡" if ninfo["died"] else
+                       "摘星令不足" if ninfo["token_short"] else
+                       "轮回石额度不足" if ninfo["no_quota"] else "今日已结束")
+                return finish("进第 %s 层被拒（%s），停在上一层" % (data.get("floor") or "?", why))
+            if ninfo["floor"] and ninfo["floor"] >= int(data.get("floor") or 0):
+                data["floor"] = ninfo["floor"]
+            state.save()
+            set_zhaixing_active(cfg, True, ttl, floor=data.get("floor"))
+            continue
+        if info["died"]:
+            # 原文：阵亡后可回血打完本层领奖，但不可进下一层／不可重开
+            healed = _query_reply(cfg, win, scale, heal_cmd,
+                                  accept=lambda b: True, timeout=20)
+            record_ledger(cfg, ledger, event="tower_heal", blob=(healed or "")[:200], day=day)
+            return finish("第 %s 层阵亡，已回血打完本层（今日不进下一层）"
+                          % (data.get("floor") or "?"))
+        if info["no_quota"]:
+            return finish("%s，停在第 %s 层"
+                          % ("摘星令不足" if info["token_short"] else "轮回石额度不足",
+                             data.get("floor") or "?"))
+        if info["cleared"]:
+            data["floor"] = int(data.get("floor") or 0) + 1
+            state.save()
+            if data["floor"] >= max_floor:
+                return finish("已通关 %d 层" % max_floor)
+            if use_token and token_stop and data["floor"] >= token_stop:
+                return finish("摘星令进入的当日 %d 层起无钻石，停在第 %d 层"
+                              % (token_stop, data["floor"] - 1))
+            # 属性斩杀线：下一层超过安全层数就收工，不进场送死（2026-11-28）
+            if attr_gate_on and safe_floor is not None and data["floor"] > safe_floor:
+                return finish("属性斩杀线：当前属性最高安全到第 %d 层，第 %d 层不进"
+                              "（避免阵亡封今日进度）" % (safe_floor, data["floor"]))
+            # 进下一层：原文没给单独的「下一层」指令，按「再次进入」续层
+            nxt = _query_reply(cfg, win, scale, next_cmd,
+                               accept=lambda b: any(k in b for k in ("摘星", "第", "层")),
+                               timeout=25)
+            ninfo = parse_zhaixing_tower(nxt or "")
+            record_ledger(cfg, ledger, event="tower_next", command=next_cmd,
+                          parsed=ninfo, blob=(nxt or "")[:300], day=day)
+            if not nxt:
+                return finish("进第 %d 层无回复，停在上一层" % data["floor"],
+                              status="sent-unconfirmed")
+            if ninfo["died"] or ninfo["ended"] or ninfo["no_quota"]:
+                why = ("阵亡" if ninfo["died"] else
+                       "摘星令不足" if ninfo["token_short"] else
+                       "轮回石额度不足" if ninfo["no_quota"] else "今日已结束")
+                return finish("进第 %d 层被拒（%s），停在上一层"
+                              % (data["floor"], why))
+            if ninfo["floor"] and ninfo["floor"] >= data["floor"]:
+                # 层数只增不减：回复里若是「第 1 层」面板/回显，不能把进度倒回去
+                data["floor"] = ninfo["floor"]
+            state.save()
+            set_zhaixing_active(cfg, True, ttl, floor=data.get("floor"))
+            continue
+        if not blob:
+            misses += 1
+            if misses >= 3:
+                return finish("连续 3 轮摘星技能无回复，停手（不盲目连发）",
+                              status="sent-unconfirmed")
+        else:
+            misses = 0
+        time.sleep(step_wait)
+
+    state.save()
+    set_zhaixing_active(cfg, True, ttl, floor=data.get("floor"))
+    return {"status": "sent", "floor": data.get("floor"),
+            "why": "本轮 %d 步未收工，下一轮继续" % max_steps}
+
+
+def _lunhui_boss_active(block):
+    """屏幕回复块是否显示「轮回boss 战斗进行中」（别人召唤的）。
+
+    机器人播报实测（测试里的 BOSS_LUNHUI_BLOB）：
+      「轮回boss【××】战斗进行中，发送boss#a继续攻击」
+    只有同时出现「轮回boss」和进行中/继续攻击才算，避免把「你对boss累计伤害」
+    这类普通世界boss播报误判成轮回boss（那是自己/别人在打世界boss，不用等）。
+    """
+    s = ocr.normalize(block or "").replace(" ", "")
+    if "轮回boss" not in s:
+        return False
+    return any(k in s for k in ("战斗进行中", "继续攻击", "进行中", "战斗中"))
+
+
+def _run_lunhui_boss(cfg, win, scale, state, task=None):
+    """凌晨轮回boss + 兑换摘星令流水线（用户 2026-11-26）。
+
+    顺序（用户原话）：
+      1) 发「财富」读轮回石持有量 N（parse_wealth 的「轮回石」）
+      2) 屏幕 poll：别人发了轮回boss（战斗进行中）就等他打完，
+         期间自己不召唤、不抢；超时放弃本轮召唤
+      3) 没人打且 N>0 → 发「轮回boss#N」（有几个轮回石发几个），
+         紧接着立刻发「boss#a」抢归属，不让别人抢（用户选只发 a）
+      4) 发「背包 摘星」查令（用户 2026-11-30 改：原「背包 摘星令」读不出）。
+         兑换消耗轮回石：轮回石 0（如 0/0）→ 不白换；包里有令 → 摘星照常，
+         包里也没令 → 写 zhaixing_tower.paused_day，摘星任务当日暂停
+
+    「轮回boss#N」「兑换#1」命中 forbidden，但它们是用户明确授权的自动化，
+    由本 routine 内部构造发送（forbidden 只在 _execute_task 顶层按 command 查一次）。
+    每天一次：at 任务本身每天一次，done_day 兜底控制台「立即执行」的重复点击。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    sec = cfg.raw.get("lunhui_boss") or {}
+    wealth_cmd = sec.get("wealth_cmd") or "财富"
+    bag_cmd = sec.get("token_bag_cmd") or "背包 摘星令"
+    exchange_cmd = sec.get("exchange_cmd") or "兑换#1"
+    summon_tpl = sec.get("summon_cmd") or "轮回boss#%d"
+    grab_cmd = sec.get("grab_skill") or "boss#a"
+    wait_other = int(sec.get("wait_other_sec", 600) or 600)
+    poll_sec = max(2, int(sec.get("poll_sec", 15) or 15))
+    ledger = sec.get("log_to") or "lunhui"
+    day = time.strftime("%Y-%m-%d")
+
+    data = state.data.setdefault("lunhui_boss", {})
+    if data.get("done_day") == day:
+        return {"status": "skipped", "why": "今日轮回boss流水线已跑过"}
+    name_key = (task or {}).get("name") or "lunhui_boss"
+
+    def finish(status, why, **extra):
+        data["done_day"] = day
+        data["done_reason"] = why
+        # task_halt：今天不再派发这条 at 任务（控制台重复执行也静默）
+        halt = state.data.get("task_halt") or {}
+        halt[name_key] = day
+        state.data["task_halt"] = halt
+        state.save()
+        record_ledger(cfg, ledger, event="lunhui_done", status=status,
+                      why=why, day=day, **extra)
+        return {"status": status, "why": why, **extra}
+
+    # 1) 财富读轮回石持有量。changed=True 扫描新增块，避免被刷屏挤掉。
+    wealth_blob = _query_reply(
+        cfg, win, scale, wealth_cmd,
+        accept=lambda b: "财富" in b or "轮回石" in b,
+        timeout=20)
+    w = parse_wealth(wealth_blob or "")
+    stones = int(w.get("轮回石") or 0)
+    record_ledger(cfg, ledger, event="wealth", parsed=w, day=day)
+    if _stopped():
+        return {"status": "stopped", "why": "已点停止"}
+
+    # 2) 屏幕 poll：别人在打轮回boss 就等他打完，自己不插手
+    deadline = time.time() + wait_other
+    waited = 0
+    timed_out = False
+    while time.time() < deadline:
+        if _stopped():
+            return {"status": "stopped", "why": "已点停止"}
+        try:
+            blocks = _sky_blocks(_capture_lines(cfg, win))
+        except Exception:
+            blocks = []
+        if not any(_lunhui_boss_active(b) for b in blocks):
+            break
+        time.sleep(poll_sec)
+        waited += poll_sec
+    else:
+        timed_out = True
+    if timed_out:
+        return finish("skipped",
+                      "别人轮回boss战斗超过 %ds 仍未结束，本轮放弃召唤" % wait_other,
+                      waited=waited, stones=stones)
+    if waited:
+        record_ledger(cfg, ledger, event="waited_other", waited=waited, day=day)
+
+    # 3) 召唤 + 立刻发 a 抢归属。两条在 SEND_LOCK 内连发，间隔压到最小。
+    sent = {"stones": stones}
+    if stones > 0:
+        summon = summon_tpl % stones if "%d" in summon_tpl else summon_tpl
+        sends = _burst_send(cfg, win, scale, [summon, grab_cmd], gap=0.3)
+        record_ledger(cfg, ledger, event="summon",
+                      commands=[s["command"] for s in sends], stones=stones, day=day)
+        sent.update({"summon": summon, "grab": grab_cmd})
+    else:
+        record_ledger(cfg, ledger, event="no_stones", why="轮回石 0，不召唤", day=day)
+
+    # 4) 背包查摘星令（用户 2026-11-30：发「背包 摘星」，回执「［24］摘星令（14）」）。
+    #    兑换摘星令消耗轮回石：财富里「轮回石：0/0」= 无从兑换，只查包不白换；
+    #    包里有令 → 摘星照常做；包里也没令 → 今日暂停摘星（不再每 15 分钟空查）。
+    can_exchange = stones > 0
+    bag_blob = _query_reply(
+        cfg, win, scale, bag_cmd,
+        accept=lambda b: "摘星令" in b or "背包" in b,
+        timeout=20, changed=False)
+    prog = parse_zhaixing_progress(bag_blob or "")
+    tokens = prog.get("token")
+    exchanged = False
+    if can_exchange and tokens is not None and tokens <= 0:
+        # 两段式：兑换#1 → 确认兑换（用户 2026-11-27：只发兑换不到账）
+        got = exchange_zhaixing_token(cfg, win, scale, sec, ledger, day,
+                                      ex_cmd=exchange_cmd, bag_cmd=bag_cmd,
+                                      source="lunhui")
+        exchanged = True
+        if got.get("tokens") is not None:
+            tokens = got["tokens"]
+    zdata = state.data.setdefault("zhaixing_tower", {})
+    if tokens is not None and tokens > 0:
+        zdata.pop("paused_day", None)          # 有令了：解除可能的今日暂停
+        state.save()
+    elif tokens == 0 and not can_exchange:
+        zdata["paused_day"] = day              # 无令且无石：摘星任务今日暂停
+        state.save()
+        record_ledger(cfg, ledger, event="zhaixing_paused",
+                      why="轮回石 %d 无法兑换且背包无摘星令，今日摘星暂停" % stones,
+                      day=day)
+    record_ledger(cfg, ledger, event="token_check", tokens=tokens, day=day)
+    sent.update({"tokens": tokens, "exchanged": exchanged})
+    return finish("sent", "轮回石%d→%s，摘星令%s%s%s"
+                  % (stones, sent.get("summon") or "跳过召唤", tokens,
+                     "，已兑换并确认补令" if exchanged else "",
+                     "，今日摘星暂停" if (tokens == 0 and not can_exchange) else ""),
+                  **sent)
+
+
+# 打怪召唤出的怪（截图实测「阴影中窜出一只凶兽…【怪物档案】【龙骨守卫】…
+# 【boss#a】普攻 【boss#q/w/e】技能 【逃跑】」）和世界boss 是同一组 boss#a/q/w/e
+# 技能、共用一份冷却池。用户 2026-11-27：发完「打怪」必须接着发技能把怪打掉，
+# 不能像以前只发一条召唤就结束（08:01 召唤出龙骨守卫后 3 分钟没发技能，怪一直挂着）。
+def _is_daguai_summon_reply(blob):
+    """打怪召唤成功的回复：出现怪物档案/普攻提示/boss#a。"""
+    if not blob:
+        return False
+    compact = ocr.normalize(blob).replace(" ", "")
+    return any(k in compact for k in ("怪物档案", "普攻", "boss#a", "凶兽", "拦住了你的去路"))
+
+
+def _run_daguai(cfg, win, scale, state, task=None):
+    """打怪冒险：发「打怪」召唤怪 → 按共用冷却池连发 boss#a/q/w/e 打怪。
+
+    与世界boss/秘境共用技能冷却池（_shared_skill_pool）；争霸/乱斗不受影响。
+    怪没打死不要紧，下一次 daguai（半小时后）再召唤再打，daily_max 控制总次数。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    now = time.time()
+    day = time.strftime("%Y-%m-%d")
+    name = (task or {}).get("name") or "daguai"
+
+    # 0) 用户 2026-11-29：打怪优先于双修——先「结束双修」，再「进入副本#N」，
+    #    否则角色在双修里，「打怪」只会被「请先发送【开始副本】或【进入副本#层数】」
+    #    拦回，8 次配额全白烧。不在双修时「结束双修」回复无副作用；已在副本时
+    #    进层指令被拦也不影响后续召唤（有怪直接读档案接技能）。
+    #    层数按角色等级每 10 级 +1（107 级→#10，110 级→#11，2026-11-29 用户）：
+    #    enter_cmd 含 {layer} 占位符时，结束双修后发「角色」查等级动态算层；
+    #    等级读不出沿用上次成功层数兜底，再没有才回第 1 层；写死的按原文发。
+    dual_end_cmd = (task or {}).get("dual_end_cmd") or "结束双修"
+    enter_tpl = (task or {}).get("enter_cmd") or "进入副本#{layer}"
+    pre0 = _pre_sky_block(cfg, win)
+    sent0 = _send_plain(cfg, win, scale, dual_end_cmd, wait=2.0)
+    blob0 = _collect_burst_replies(cfg, win, pre0, want=1, settle=1.0, timeout=6.0)
+    record(cfg, "daguai_pre", step="dual_end", command=dual_end_cmd,
+           ok=bool(sent0.get("ok")), raw=(blob0 or "")[:120])
+    layer = None
+    if "{layer}" in enter_tpl:
+        level, layer = _dd_dungeon_layer(cfg, win, scale)
+        if level > 1:
+            state.data["daguai_layer"] = {"layer": layer, "level": level, "at": now}
+            state.save()
+            note = "角色等级 %d → 第 %d 层" % (level, layer)
+        else:
+            prev = state.data.get("daguai_layer") or {}
+            layer = int(prev.get("layer") or 1)
+            note = "角色等级读不出，沿用上次第 %d 层" % layer
+        enter_cmd = enter_tpl.replace("{layer}", str(layer))
+    else:
+        enter_cmd = enter_tpl
+        note = ""
+    pre1 = _pre_sky_block(cfg, win)
+    sent1 = _send_plain(cfg, win, scale, enter_cmd, wait=2.0)
+    blob1 = _collect_burst_replies(cfg, win, pre1, want=1, settle=1.0, timeout=6.0)
+    # 进副本被拦的自愈（2026-11-29 21:24 实测）：「结束双修」的回复可能错位/未生效，
+    # 游戏在「进入副本」时才回「双修中无法进入副本，请先【结束双修】」——若不补救，
+    # 整轮打怪废掉（当天只打出 2/8）。按拦截原因补一轮，只补一次防死循环：
+    #   提到双修 → 补「结束双修」再重进；提到旧副本挂着 → 补「结束副本」再重进。
+    retried = ""
+    if blob1 and ("双修" in blob1 or "正在副本中" in blob1):
+        fix_cmd = dual_end_cmd if "双修" in blob1 else "结束副本"
+        pre1b = _pre_sky_block(cfg, win)
+        sent_fix = _send_plain(cfg, win, scale, fix_cmd, wait=2.0)
+        _collect_burst_replies(cfg, win, pre1b, want=1, settle=1.0, timeout=6.0)
+        pre1c = _pre_sky_block(cfg, win)
+        sent1 = _send_plain(cfg, win, scale, enter_cmd, wait=2.0)
+        blob_retry = _collect_burst_replies(cfg, win, pre1c, want=1, settle=1.0,
+                                            timeout=6.0)
+        retried = "%s → %s 回复: %s" % (fix_cmd, enter_cmd, (blob_retry or "")[:80])
+        blob1 = (blob1 or "") + " || retry: " + (blob_retry or "")
+        record(cfg, "daguai_pre", step="enter_retry", command=fix_cmd,
+               ok=bool(sent1.get("ok")), raw=(blob_retry or "")[:120])
+    record(cfg, "daguai_pre", step="enter", command=enter_cmd, layer=layer,
+           ok=bool(sent1.get("ok")), note=note, retried=retried,
+           raw=(blob1 or "")[:120])
+
+    # 1) 发「打怪」并读回复，确认怪已召唤出来
+    pre = _pre_sky_block(cfg, win)
+    summon = _send_plain(cfg, win, scale, "打怪", wait=1.5)
+    blob = _collect_burst_replies(cfg, win, pre, want=1, settle=1.0, timeout=6.0)
+    summoned = _is_daguai_summon_reply(blob)
+    record(cfg, "daguai_summon", ok=bool(summon.get("ok")), summoned=summoned,
+           raw=(blob or "")[:200])
+    if not summoned:
+        # 没召唤出来（如「你已有怪物，请先完成当前战斗」/被播报顶掉）→ 本轮不连发技能，
+        # 仍算这次 daguai 已发（避免半小时内反复重发召唤刷屏），下轮再试。
+        # 例外（用户 2026-11-29）：「请先发送【开始副本】/【进入副本#层数】」= 角色根本
+        # 不在打怪副本，这条打怪必然无效——返回 skipped 不计入 daily_max（2026-11-29
+        # 早上的 8 次全被拦回却把配额烧满，游戏侧额度明明没用）。下轮重试进场。
+        if "请先发送" in (blob or "") and "副本" in (blob or ""):
+            return {"status": "skipped", "command": "打怪", "summoned": False,
+                    "skills": [],
+                    "why": "不在打怪副本（%s），本轮不计次数，下轮重试" % (blob or "")[:30]}
+        return {"status": "sent", "command": "打怪", "summoned": False,
+                "skills": [], "why": "打怪召唤回复读不到怪物档案，本轮不接技能"}
+
+    # 2) 按共用冷却池挑可用技能（e/w/q 到点的 + a 无 CD 必发），与世界boss一致
+    ready_keys, cooling = _worldboss_skills_ready(state, cfg, ("e", "w", "q"), now=now)
+    order = [k for k in ("e", "w", "q") if k in ready_keys] + ["a"]
+    cmds = ["boss#" + k for k in order]
+    pre2 = _pre_sky_block(cfg, win)
+    sends = _burst_send(cfg, win, scale, cmds)
+    hit_blob = _collect_burst_replies(cfg, win, pre2, want=len(cmds))
+    _mark_worldboss_skill_cd(state, cfg, order, now=now)
+    cd_board = _apply_worldboss_skill_board(state, cfg, hit_blob, now=now)
+    sent_cmds = [s["command"] for s in sends if s["ok"]]
+    state.save()
+    rec = {"task": name, "commands": sent_cmds, "cooling": [k for k, _ in cooling],
+           "raw": (hit_blob or "")[:200]}
+    if cd_board:
+        rec["cd_left"] = {k: (round(v[1] - now, 1) if v[1] else "ready")
+                          for k, (_, v) in cd_board.items()}
+    record(cfg, "daguai_attack", **rec)
+    return {"status": "sent", "command": "打怪+" + ",".join(sent_cmds),
+            "summoned": True, "skills": sent_cmds, "cooling": [k for k, _ in cooling]}
+
+
+def _run_worldboss(cfg, win, scale, state):
+    """世界boss 24 小时循环（用户 2026-11-20 规则）。
+
+    - 打死后半小时才能再召唤：boss 已死/读不到就发「世界boss」查询/召唤，
+      死亡后等 summon_min_sec 再试，查询间隔至少 attempt_min_sec。
+    - 活着就每轮把四个技能各发一次（用户 2026-11-21）：用户 2026-11-22 改为
+      技能连发——不再发「技能」看面板（只有争霸查面板），按秘境+世界boss 共用
+      冷却池（2026-11-25 用户：同一组技能冷却共用）把 e>w>q 里到点的连发，a 无
+      CD 每轮必放；连发后统一读一次回复（判击杀/血量）。回复里的技能
+      面板 cd:HH:MM:SS 是墙钟到点时刻，据此修正共用池，读不到面板才回退 120 秒。
+      争霸用自己的面板独立判冷却、乱斗仍用 skill_cd，都不进这个池。
+    - 血量低于 heal_below_ratio 先发「回血」再打（用户 2026-11-20：「状态」查血量），
+      回血后记 heal_cd 冷却，冷却内不再重复查。
+    - 用户 2026-11-21：技能不限次数——只要召唤出来、冷却好了就可以打，不按
+      自记次数封顶；「状态」里的 今日已进攻X/24场 是每天召唤上限（召唤满 24
+      次后只拉长探测间隔等别人召唤，攻击照打）。轮回boss 是独立任务，群里的
+      轮回boss 文字不影响世界boss，读到也照常查询重探、不停打。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    # 用户 2026-11-26：做摘星楼时世界boss 暂停发送，等摘星收工（阵亡回血打完
+    # 本层）或 flag 过期再恢复——两者抢同一组技能冷却，同时发只会互相等 CD。
+    zx = zhaixing_active(cfg)
+    if zx:
+        record(cfg, "worldboss_paused", why="摘星楼进行中", floor=zx.get("floor"))
+        return {"status": "skipped",
+                "why": "摘星楼进行中（第 %s 层），世界boss 暂停" % (zx.get("floor") or "?")}
+    sec = cfg.worldboss or {}
+    summon_min = int(sec.get("summon_min_sec", 1800) or 1800)
+    attempt_min = int(sec.get("attempt_min_sec", 600) or 600)
+    summon_max = int(sec.get("summon_max", 24) or 24)
+    summon_max_wait = int(sec.get("summon_max_wait_sec", 1800) or 1800)
+    day = time.strftime("%Y-%m-%d")
+    data = state.data.setdefault("worldboss", {})
+    if data.get("day") != day:
+        data.update(day=day, alive=None, ticks=0, dead_at=None, unclear_streak=0,
+                    quota_full_seen=False)
+    att = data.setdefault("attacks", {})
+    if att.get("day") != day:
+        att = data["attacks"] = {"day": day, "count": 0}
+    now = time.time()
+
+    alive = data.get("alive")
+    dead_at = data.get("dead_at")
+
+    if alive:
+        ticks = int(data.get("ticks") or 0) + 1
+        data["ticks"] = ticks
+        heal_below = float(sec.get("heal_below_ratio", 0.5) or 0.5)
+        heal_cd = int(sec.get("heal_cd_sec", 600) or 600)
+        # 2026-11-23：一轮世界boss 要「查状态→可能回血→连发 4 技能→收回复」，
+        # 点了停止后不再往下打，避免按钮按了还在发 boss#a/q/w/e。
+        if _stopped():
+            return {"status": "stopped", "why": "已点停止"}
+        # 每轮先查「状态」：血量低先回血（用户 2026-11-20），顺带记游戏召唤
+        # 额度（用户 2026-11-21：24 只限每天召唤次数，攻击不限次、冷却好了就发）
+        status = _query_reply(cfg, win, scale, "状态",
+                              accept=lambda b: "血" in b or "生命" in b or "进攻" in b or "召唤" in b,
+                              timeout=20, changed=False)
+        hp = parse_hp(status or "")
+        if hp and hp[0] < hp[1] * heal_below and now >= float(data.get("heal_cast") or 0):
+            _query_reply(cfg, win, scale, "回血", accept=lambda b: True, timeout=20)
+            data["heal_cast"] = now + heal_cd
+            state.save()
+            record(cfg, "worldboss_heal", hp=list(hp), raw=(status or "")[:200])
+        quota = parse_boss_quota(status or "")
+        if quota:
+            data["quota_used"], data["quota_total"] = quota
+            if quota[0] >= quota[1] and not data.get("quota_full_seen"):
+                data["quota_full_seen"] = True
+                record(cfg, "worldboss_quota", used=quota[0], total=quota[1],
+                       reason="召唤已达上限，攻击不受影响")
+        # 技能连发（用户 2026-11-25 改）：秘境+世界boss 共用冷却池（同一组
+        # 技能），到点的 e>w>q 连发，a（神威斩）无 CD 每轮必发；争霸/乱斗
+        # 各用自己的池，不进这里。连发后统一读一次回复判击杀/轮回boss 红线，
+        # 再用面板真实 CD 覆盖本地兜底——CD 一过下一轮就能四个技能全发。
+        data["ticks"] = ticks
+        if _stopped():
+            return {"status": "stopped", "why": "已点停止"}
+        ready_keys, cooling = _worldboss_skills_ready(state, cfg, ("e", "w", "q"), now=now)
+        order = [k for k in ("e", "w", "q") if k in ready_keys] + ["a"]
+        cmds = ["boss#" + k for k in order]
+        pre = _pre_sky_block(cfg, win)
+        sends = _burst_send(cfg, win, scale, cmds)
+        blob = _collect_burst_replies(cfg, win, pre, want=len(cmds))
+        _mark_worldboss_skill_cd(state, cfg, order, now=now)
+        # 技能冷却时间过了就可以打四个技能。游戏面板里的 cd:HH:MM:SS 是墙钟
+        # 到点时刻（实测只差 20~90 秒），用真实到点时间覆盖本地兜底，「可用」
+        # 的技能直接清共用池，下一轮即可 a/q/w/e 连发。争霸/乱斗不读写此池。
+        cd_board = _apply_worldboss_skill_board(state, cfg, blob, now=now)
+        sent_cmds = [s["command"] for s in sends if s["ok"]]
+        att["count"] += len(sent_cmds)
+        state.save()
+        hit = parse_boss_hit(blob) if blob else None
+        # 面板解析出的游戏真实 CD（秒）写进台账，便于核对「CD 过了就四个技能」
+        cd_left = {k: (round(v[1] - now, 1) if v[1] else "ready")
+                   for k, v in (cd_board or {}).items()}
+        record(cfg, "worldboss_attack", commands=sent_cmds, count=att["count"],
+               parsed=hit, cooling=[k for k, _ in cooling], cd_left=cd_left,
+               raw=blob[:300])
+        # 2026-11-23 用户截图：本群没召唤 boss 时，boss#a/q 会被机器人回
+        # 「世界 BOSS 需在召唤它的群内战斗，请回到该群使用 boss#a」。
+        # 这不是战斗也不是击杀 → 标成「本群无 boss」，下一 tick 跳过所有冷却
+        # 直接自己发「世界boss」召唤，不再空发攻击指令被拒。
+        if parse_boss_not_in_group(blob or ""):
+            data["alive"] = False
+            data["dead_at"] = None            # 不是打死的，不走 summon_min 半小时等待
+            data["last_summon_try"] = 0        # 清节流，下一 tick 立刻召唤
+            data["need_summon"] = 1            # 强制跳过 attempt_min 的标记
+            state.save()
+            record(cfg, "worldboss_not_in_group", why="本群无 boss，下次立刻自己召唤",
+                   raw=(blob or "")[:200])
+            return {"status": "sent", "command": ",".join(sent_cmds),
+                    "count": att["count"], "why": "本群无 boss（boss 在别的群召唤），下次自动发世界boss"}
+        if hit and hit.get("status") == "dead":
+            data["alive"] = False
+            data["dead_at"] = now
+            state.save()
+            return {"status": "sent", "command": ",".join(sent_cmds), "count": att["count"],
+                    "why": "击杀回复，%.0f 分钟后可再召唤" % (summon_min / 60)}
+        if hit and hit.get("status") == "alive":
+            state.save()
+            return {"status": "sent", "command": ",".join(sent_cmds),
+                    "hp": hit.get("hp"), "count": att["count"]}
+        # 无回复/读不到 boss 战内容（可能已死或刷屏被顶掉）→ 转查询模式重探
+        data["alive"] = None
+        state.save()
+        return {"status": "sent", "command": ",".join(sent_cmds), "count": att["count"],
+                "why": "技能连发后无回复，转查询重探" if not blob else "回复读不到boss战内容，转查询重探"}
+
+    # 非存活：alive=False（已死等冷却）/ None（未知）→ 发「世界boss」查询/召唤
+    if alive is False and dead_at and now - dead_at < summon_min:
+        left_min = (summon_min - (now - dead_at)) / 60
+        return {"status": "skipped", "why": "boss 已死，约 %.0f 分钟后可再召唤" % left_min}
+    # 用户 2026-11-21：每天最多召唤 summon_max 次（「状态」可查）。召唤已达上限
+    # 就把探测间隔拉长——自己不召唤，但别人召唤出来的 boss 技能照打（攻击不限次）
+    throttle = attempt_min
+    total = data.get("quota_total") or summon_max
+    if data.get("quota_used") is not None and data["quota_used"] >= total:
+        throttle = max(attempt_min, summon_max_wait)
+    # 上一轮攻击收到「需在召唤它的群内战斗」→ 本群确实没 boss，跳过节流立刻召唤
+    need_summon = bool(int(data.pop("need_summon", 0) or 0))
+    last_try = data.get("last_summon_try")
+    if last_try and not need_summon and now - last_try < throttle:
+        return {"status": "skipped", "why": "召唤查询 %.0f 秒前刚发过" % (now - last_try)}
+    data["last_summon_try"] = now
+    state.save()
+    blob = _query_reply(cfg, win, scale, "世界boss",
+                        accept=lambda b: any(k in b for k in ("boss", "魔王", "击杀", "冷却", "召唤", "进行中")),
+                        timeout=20, changed=False)
+    status = classify_boss_status(blob or "")
+    record(cfg, "worldboss_probe", status=status, raw=(blob or "")[:300])
+    if status == "alive":
+        data["alive"] = True
+        data["dead_at"] = None
+        data["ticks"] = 0
+        data["unclear_streak"] = 0
+        state.save()
+        return {"status": "sent", "probe": "alive", "why": "boss 存活，下轮开始攻击"}
+    if status == "dead":
+        data["alive"] = False
+        data["dead_at"] = now
+        state.save()
+        return {"status": "sent", "probe": "dead", "why": "boss 已死/冷却中，%.0f 分钟后召唤" % (summon_min / 60)}
+    streak = int(data.get("unclear_streak") or 0) + 1
+    data["unclear_streak"] = streak
+    data["alive"] = None
+    state.save()
+    return {"status": "sent", "probe": "unclear", "streak": streak, "why": "召唤回复读不到状态"}
+
+
+def _run_paiwei(cfg, win, scale, state):
+    """排位挑战（用户 2026-11-19 规则：只挑战战力低于我的）。
+
+    查「角色」拿我方战力 → 查「排位」拿榜单 → 只打战力更低的目标（战力
+    最低的最先打，最稳）；每场最多 max_blows 刀，未分胜负就换下一个；
+    每天最多 daily_people 人。20:00 定榜后跳过。榜单读不出战力时不动，
+    绝不盲打。所有战斗回复原文记台账 .wxmacro/paiwei.jsonl。
+    """
+    sec = cfg.paiwei or {}
+    skill = str(sec.get("skill") or "a")
+    max_blows = int(sec.get("max_blows") or 5)
+    daily_people = int(sec.get("daily_people") or 5)
+
+    role = parse_role(_query_reply(cfg, win, scale, "角色", accept=lambda b: "等级" in b, timeout=20, changed=False))
+    my_power = int(role.get("power") or 0)
+    if not my_power:
+        return {"status": "failed", "why": "角色回复读不出战力"}
+
+    blob = _query_reply(cfg, win, scale, "排位",
+                        accept=lambda b: ("排位" in b) or ("#" in b and "名" in b),
+                        timeout=20, changed=False)
+    board = parse_paiwei(blob) if blob else {"rank": None, "settled": False, "targets": []}
+    if state is not None:
+        record_ledger(cfg, "paiwei", event="board", my_power=my_power,
+                      rank=board.get("rank"), settled=board.get("settled"),
+                      targets=board.get("targets"), raw=blob[:400])
+    if not blob:
+        return {"status": "failed", "why": "排位查询无回复"}
+    if board.get("settled"):
+        return {"status": "skipped", "why": "今日已定榜（20:00 后），明日 0 点继续", "rank": board.get("rank"), "my_power": my_power}
+    if board.get("rank") is None:
+        return {"status": "skipped", "why": "榜单读不出我的名次", "my_power": my_power}
+
+    candidates = [t for t in board["targets"] if t.get("power") and t["power"] < my_power]
+    if not candidates:
+        return {"status": "skipped", "why": "榜单读不出战力低于我的目标，本轮不挑战",
+                "my_power": my_power, "targets": len(board["targets"])}
+
+    today_key = time.strftime("%Y-%m-%d")
+    done = 0
+    if state is not None:
+        cur = state.data.get("paiwei_today") or {}
+        if cur.get("date") == today_key:
+            done = int(cur.get("people") or 0)
+    if done >= daily_people:
+        return {"status": "skipped", "why": "今日已挑战 %d 人（上限 %d）" % (done, daily_people)}
+
+    candidates.sort(key=lambda t: t["power"])
+    results = []
+    for t in candidates:
+        if done >= daily_people:
+            break
+        blows = 0
+        verdict = "undecided"
+        for i in range(max_blows):
+            cmd = "排位#%d#%s" % (t["rank"], skill)
+            reply = _query_reply(cfg, win, scale, cmd, accept=lambda b: True, timeout=15)
+            blows += 1
+            verdict = classify_paiwei_reply(reply)
+            if state is not None:
+                record_ledger(cfg, "paiwei", event="blow", target_rank=t["rank"],
+                              target_name=t.get("name"), blow=i + 1, verdict=verdict,
+                              raw=reply[:200])
+            if verdict in ("win", "lose"):
+                break
+        done += 1
+        results.append({"rank": t["rank"], "name": t.get("name"), "blows": blows, "verdict": verdict})
+        if state is not None:
+            state.data["paiwei_today"] = {"date": today_key, "people": done}
+            state.save()
+        if verdict == "lose":
+            # 战力更低的对手都打输了，判断失灵，本轮停手
+            break
+    return {"status": "sent", "my_power": my_power, "rank": board["rank"], "results": results}
+
+
+def execute_spend(cfg, state, task, execute, reason=""):
+    """花钻任务：属性查询 → 钻石门槛 → 寻宝召唤+自动打 / 摘星斩杀线扫荡。"""
+    name = task["name"]
+    sec = cfg.raw.get("spend") or {}
+    min_diamonds = int(sec.get("min_diamonds", 150000) or 150000)
+    kind = task["spend"]
+
+    quiet = safety.in_quiet_hours(cfg)
+    if quiet:
+        record(cfg, "skipped_quiet", task=name, span=quiet)
+        return {"task": name, "status": "skipped", "why": "静默时段 %s" % quiet}
+    try:
+        safety.check_daily_limit(cfg, state)
+    except safety.GuardError as exc:
+        record(cfg, "halted_limit", task=name, reason=str(exc))
+        return {"task": name, "status": "halted", "why": str(exc)}
+
+    win, img, scale = prepare(cfg, state)
+    try:
+        info, img = _ensure_chat(cfg, win, name, img)
+    except safety.GuardError as exc:
+        path = snapshot(cfg, win, "wrong-chat")
+        record(cfg, "guard_wrong_chat", task=name, reason=str(exc), shot=path)
+        return {"task": name, "status": "refused", "why": str(exc), "shot": path,
+                "hint": "标题区识别为空时：确认微信窗口在前台且未被其他窗口遮挡；用 doctor 自检校准 regions.title"}
+
+    if not execute:
+        record(cfg, "dry_run", task=name, spend=kind, title=info["title_text"])
+        return {"task": name, "status": "dry-run", "spend": kind, "reason": reason}
+
+    blob = _query_reply(cfg, win, scale, "属性", accept=lambda b: "钻石" in b and "闪避" in b)
+    stats = parse_stats(blob)
+    diamonds = stats.get("钻石", 0)
+    state.data["stats"] = {"diamonds": diamonds, "at": time.time()}
+    state.save()
+    if not blob:
+        return {"task": name, "status": "failed", "why": "属性查询无回复"}
+    record(cfg, "spend_check", task=name, diamonds=diamonds, min=min_diamonds)
+    if diamonds < min_diamonds:
+        record(cfg, "spend_skip", task=name, diamonds=diamonds, min=min_diamonds)
+        return {"task": name, "status": "skipped", "why": "钻石 %d < 门槛 %d" % (diamonds, min_diamonds)}
+
+    if kind == "treasure":
+        out = _spend_treasure(cfg, win, scale, int(sec.get("treasure_count", 50) or 50))
+    elif kind == "zhaixing":
+        out = _spend_zhaixing(cfg, win, scale, stats, yao=("妖族" in blob))
+    else:
+        return {"task": name, "status": "failed", "why": "未知 spend 类型 %r" % kind}
+
+    if out.get("status", "").startswith("sent"):
+        state.mark_fired(name)
+        state.consume_slot(task)
+    record(cfg, "spend_result", task=name, diamonds=diamonds, **out)
+    return {"task": name, "diamonds": diamonds, **out}
+
+
+def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=None,
+                         command=None, source="board"):
+    """把一张六界榜单原文归档成一场争霸：写 liujie_last / 判输赢 / 记台账。
+
+    「发指令读回复」和「被动收集别人发的榜单」两条来源共用这一段，保证不管
+    榜单是自己查回来的还是从群里收集的，判输赢/档位/台账口径完全一致。
+    source 写进 round 台账，便于控制台/诊断区分榜单来源。
+    """
+    ranked = parse_liujie_board(blob)
+    first = board_first(ranked)
+    now_dt = now or datetime.now()
+    name = task["name"]
+    if ranked:
+        state.data["liujie_last"] = {
+            "date": now_dt.strftime("%Y-%m-%d"),
+            "ranked": ranked,
+            "first": first,
+            "at": time.time(),
+        }
+        state.data["liujie_last_winner"] = {
+            "faction": first["faction"],
+            "name": first["name"],
+            "score": first["score"],
+            "ts": now_dt.isoformat(timespec="seconds"),
+            "date": now_dt.strftime("%Y-%m-%d"),
+            "at": time.time(),
+            "source": "board",
+        }
+    bet = state.data.get("liujie_bet") or {}
+    bet_info = {
+        "faction": bet.get("faction"),
+        "name": FACTION_FULL.get(bet.get("faction"), ""),
+        "amount": bet.get("amount"),
+        "strategy": bet.get("strategy"),
+    }
+    # 2026-11-25 用户改「每场榜单都判输赢、输了直接降 100 万」：
+    # 09:50/11:50…21:50 每张榜与当天押的阵营比一次，赢升档/输清零，下一场立即生效。
+    # 同一张榜单可能被「被动收集」和「自己发指令」两条路各归档一次，用签名 +
+    # 已结算榜单记录去重（同一天同一张榜只结算一次），避免重复升降档。
+    # 2026-11-26：去重记录同时落 game.liujie_board（主键 day+sig），主机和两台 VM
+    # 同时看到同一张榜时只有一台真正改档位，另一台只同步结果，不会三连升/三连降。
+    sig = board_signature(ranked)
+    settled = state.data.get("liujie_scored_boards") or {}
+    day_str = now_dt.strftime("%Y-%m-%d")
+    if settled.get("date") != day_str:
+        settled = {"date": day_str, "sigs": []}
+    sig_list = [list(x) for x in sig]
+    sig_text = json.dumps(sig_list, ensure_ascii=False)
+    settled_sigs = [list(x) for x in (settled.get("sigs") or [])]
+    scored = None
+    if ranked and bet.get("faction") and sig_list and sig_list not in settled_sigs:
+        scored = "win" if bet["faction"] == ranked[0]["faction"] else "lose"
+        state.data["liujie_last_result"] = scored
+        settle = ledgerdb.liujie_settle(
+            cfg, day_str, sig_text, scored,
+            next_tier=lambda cur: _next_tier_from(
+                liujie_stake_tier(state) if cur is None else cur, scored),
+            faction=bet.get("faction"), winner=(first or {}).get("faction"),
+        )
+        if settle is None:
+            # 共享库没启用/连不上：退回本机判档，行为与改造前完全一致
+            _set_stake_tier(state, liujie_next_stake_tier(state, scored))
+        else:
+            if settle.get("tier") is not None:
+                _set_stake_tier(state, settle["tier"])
+            if not settle.get("claimed"):
+                record(cfg, "liujie_board_shared", task=name, scored=scored,
+                       tier=settle.get("tier"), sig=sig_text[:200],
+                       why="这张榜已由其他实例结算，本机只同步档位")
+        settled_sigs.append(sig_list)
+        state.data["liujie_scored_boards"] = {"date": day_str, "sigs": settled_sigs}
+    state.save()
+    record_liujie(cfg, event="round", task=name,
+                  command=command if command is not None else task_command(cfg, task, state),
+                  source=source,
+                  winner_hint=winner_hint if winner_hint is not None else parse_winner_hint(blob),
+                  ranked=ranked, first=first, scored=scored, bet=bet_info,
+                  stake_low=bool(state.data.get("liujie_stake_low")),
+                  stake_tier=liujie_stake_tier(state), blob=blob, shot=shot)
+    if scored:
+        mult = float((cfg.liujie or {}).get("reward_multiplier") or LIUJIE_REFUND_X)
+        bet_amt = int(bet_info.get("amount") or 0)
+        record_liujie(cfg, event="result", task=name,
+                      winner=(first or {}).get("faction"),
+                      winner_name=(first or {}).get("name"),
+                      bet=bet_info, result=scored,
+                      amount=bet_info.get("amount"),
+                      refund=int(bet_amt * mult) if scored == "win" else 0,
+                      multiplier=mult,
+                      stake_low=bool(state.data.get("liujie_stake_low")),
+                      stake_tier=liujie_stake_tier(state))
+    if first:
+        record(cfg, "liujie_first", task=name, faction=first["faction"],
+               name=first["name"], score=first["score"],
+               next_support_exclude=first["name"])
+    return {"ranked": ranked, "first": first, "scored": scored}
+
+
+def execute_task(cfg, state, task, execute, reason="", now=None):
+    # 发送锁不下在这里：世界boss 等长 routine 一整轮要几分钟，整轮持锁会把
+    # 其他任务全堵住。锁下放到每个「发指令+读回复」事务（_query_reply/_send_plain/
+    # 普通任务的发送段），各任务线程在事务之间可以交错，谁都不独占
+    token = _task_group_ctx.set(task)
+    result = None
+    try:
+        result = _execute_task(cfg, state, task, execute, reason, now)
+        return result
+    finally:
+        _task_group_ctx.reset(token)
+        # 每轮结束（含 skipped/failed）都把当日次数刷进共享库：既保证计数最新，
+        # 也当心跳用——控制台看到 updated_at 还在动就说明这台实例活着。
+        _sync_counter(cfg, state, task)
+        # 再把本轮结论（sent/skipped/refused + why）写一条到共享库，远端才能
+        # 分辨「任务没被调度」还是「调度了但被拦」，别再靠猜。
+        _note_task_result(cfg, task, result)
+
+
+def _execute_task(cfg, state, task, execute, reason="", now=None):
+    # 调度循环 / 网页「立即执行」都不传 now；在这里统一补成 datetime。
+    # 六界应援分支要 now.strftime 记当日押注，None 会抛 AttributeError，
+    # 2026-11-21 18:00 就因此把整个调度线程带停过（sched_crash）。
+    now = now or datetime.now()
+    name = task["name"]
+    if _stopped():
+        record(cfg, "stopped", task=name)
+        return {"task": name, "status": "stopped", "why": "已点停止"}
+    # 乱斗时段让路（用户 2026-11-28）：19:00 起先打乱斗，别的任务不跟它抢窗口
+    # 和技能冷却；乱斗散场（routine 写 halt）后自动恢复，不影响 19:30 之后的安排。
+    block = _luandou_priority_block(cfg, state, name)
+    if block:
+        state.consume_slot(task)
+        record(cfg, "luandou_priority", task=name)
+        return {"task": name, "status": "skipped", "why": block}
+    # 花钻任务走独立门禁流程（属性→钻石门槛），指令在流程内构造，不走禁发名单
+    if task.get("spend"):
+        return execute_spend(cfg, state, task, execute, reason)
+    text = task_command(cfg, task, state)
+
+    # 摘星楼爬塔（用户 2026-11-26 明确要自动化）：指令在 routine 内构造，
+    # forbidden 里的「进入#摘星楼」是给散任务用的兜底，这里按任务名放行。
+    # 扫荡摘星/确认扫荡仍在禁发名单里，不会被这条带出去（扫荡走 spend 门禁）。
+    # 凌晨轮回流水线（用户 2026-11-26）：「轮回boss#N」「兑换#1」也在禁发名单，
+    # 但用户明确授权自动发，同理按 routine 放行（只放行这三个固定 routine）。
+    allow_forbidden = task.get("routine") in ("zhaixing_tower", "lunhui_boss")
+    forbidden_hit = None if allow_forbidden else next(
+        (p for p in cfg.forbidden if ocr.normalize(text).startswith(ocr.normalize(p))), None)
+    if forbidden_hit:
+        state.consume_slot(task)
+        record(cfg, "guard_forbidden", task=name, command=text, prefix=forbidden_hit)
+        return {"task": name, "status": "refused", "why": "指令命中禁发名单 %r（消耗钻石/轮回石），必须本人手动触发" % forbidden_hit}
+
+    # 世界boss 等 24 小时任务带 ignore_quiet，静默时段也不停
+    quiet = None if task.get("ignore_quiet") else safety.in_quiet_hours(cfg, now)
+    if quiet:
+        record(cfg, "skipped_quiet", task=name, span=quiet)
+        return {"task": name, "status": "skipped", "why": "静默时段 %s" % quiet}
+    try:
+        safety.check_daily_limit(cfg, state)
+    except safety.GuardError as exc:
+        record(cfg, "halted_limit", task=name, reason=str(exc))
+        return {"task": name, "status": "halted", "why": str(exc)}
+
+    # 周常活动日门禁：网页「立即执行」/命令行手动触发也要拦，防发错日子。
+    # 常规调度里 State.due 已经静默过滤，这里只做兜底。
+    weekdays = task.get("weekdays")
+    if weekdays is not None:
+        wd = (now or datetime.now()).weekday()
+        if wd not in [int(x) for x in weekdays]:
+            record(cfg, "weekday_skip", task=name, weekday=wd, weekdays=weekdays)
+            return {"task": name, "status": "skipped",
+                    "why": "今天不是活动日（weekday=%d，仅 %s）" % (wd, weekdays)}
+
+    # 活动时段门禁：六界争霸等只在指定时段内发（争霸#a 单数点窗口见配置）
+    if task.get("window") and not in_time_spans(task["window"], now):
+        state.consume_slot(task)
+        record(cfg, "window_skip", task=name, window=task["window"])
+        return {"task": name, "status": "skipped", "why": "不在活动时段 %s" % task["window"]}
+
+    win, img, scale = prepare(cfg, state)
+    try:
+        info, img = _ensure_chat(cfg, win, name, img)
+    except safety.GuardError as exc:
+        path = snapshot(cfg, win, "wrong-chat")
+        record(cfg, "guard_wrong_chat", task=name, reason=str(exc), shot=path)
+        return {"task": name, "status": "refused", "why": str(exc), "shot": path,
+                "hint": "标题区识别为空时：确认微信窗口在前台且未被其他窗口遮挡；用 doctor 自检校准 regions.title"}
+
+    if not execute:
+        record(cfg, "dry_run", task=name, command=text, title=info["title_text"])
+        return {
+            "task": name,
+            "status": "dry-run",
+            "command": text,
+            "title": info["title_text"],
+            "reason": reason,
+        }
+
+    # 六界应援前先发「我的阵营」核实本轮是否已应援（用户 2026-11-20：可追加
+    # 不可换阵，防双押）；回复读不出就不押——不占时点，本分钟内后续 tick 重查。
+    # 2026-11-21 用户改「双数点自动应援」：已应援就追加同阵营 append_amount，
+    # 每天累计押注超 daily_budget 就停（防金币烧干）。
+    if task.get("liujie_action") == "support":
+        lj = cfg.liujie or {}
+        # 2026-11-23 用户新规则：应援前先发「六界应援」读实时应援榜；
+        # 首场从榜单第 2~5 名随机挑，后续场剔除上一场六界榜单第一名再随机。
+        # 读不出榜就回退到旧的确定性预测/兜底阵营，绝不让这一条查询卡住应援。
+        support_ranked = []
+        if lj.get("use_support_board", True) is not False:
+            try:
+                sblob = _query_reply(cfg, win, scale, "六界应援",
+                                     accept=lambda b: "应援" in b and ("亿" in b or "万" in b),
+                                     timeout=20, changed=False)
+                support_ranked = parse_support_board(sblob)
+                record_liujie(cfg, event="support_board", task=name,
+                              ranked=support_ranked, blob=sblob)
+            except act.ActError as exc:
+                record(cfg, "act_failed", task=name, reason="查六界应援榜失败：%s" % exc)
+        board_picked = False
+        is_first_today = state.task_sent_today(name, now.timestamp()) == 0
+        try:
+            blob = _query_reply(cfg, win, scale, "我的阵营",
+                                accept=lambda b: "应援" in b or "阵营" in b,
+                                timeout=20, changed=False)
+        except act.ActError as exc:
+            record(cfg, "act_failed", task=name, reason=str(exc))
+            return {"task": name, "status": "failed", "why": "查我的阵营失败：%s" % exc}
+        st = parse_support_reply(blob)
+        record_liujie(cfg, event="support_check", task=name, status=st, blob=blob,
+                      cumulative=parse_support_cumulative(blob))
+        lj = cfg.liujie or {}
+        day = now.strftime("%Y-%m-%d")
+        day_bet = state.data.get("liujie_day_bet") or {}
+        if day_bet.get("date") != day:
+            day_bet = {"date": day, "total": 0}
+        budget = int(lj.get("daily_budget") or 20000000)
+        # 2026-11-25 用户：每一场应援都要参加、不能遗漏（手动停止除外）。
+        # daily_budget 只留作台账里的「超额提示」，不再拦截发送——之前 12:00
+        # 起预算到顶就跳过后面几场，正是「押了 7 场只中 1 场还漏场」的元凶之一。
+        enforce_budget = bool(lj.get("enforce_daily_budget", False))
+
+        def over_budget(amount):
+            return enforce_budget and int(day_bet.get("total") or 0) + amount > budget
+
+        strategy = liujie_strategy(cfg, state)
+        effective = strategy
+        regime = None
+        if strategy == "adaptive":
+            regime = liujie_regime(cfg, state=state)
+            effective = regime["effective"]
+        # 只有 avoid 才需要榜首做「硬门禁」；follow 时 winner 留空（否则会拦下正确押注）
+        winner = liujie_last_winner(state) if effective == "avoid" else None
+        allow_append = st == "supported" and lj.get("skip_winner_on_append", True) is False
+
+        if st == "supported":
+            faction = parse_support_faction(blob)
+            if faction is None:
+                # 2026-11-25 用户：阵营读不出也要押兜底，不能漏场。原规则「可追加
+                # 不可换阵」在 OCR 读不出时会把整场丢掉；这里退到确定性预测阵营。
+                pred = predict_next_support(cfg, state, peer=peer_excluded(cfg, now))
+                faction = pred.get("faction") or str(lj.get("faction") or "妖族")[:1]
+                record_liujie(cfg, event="append_fallback", task=name,
+                              faction=faction, why="已应援但阵营读不出，按兜底阵营追加",
+                              blob=blob, command="应援%s#%d" % (
+                                  FACTION_FULL.get(faction, faction),
+                                  int(lj.get("append_amount") or 1000000)))
+            append_amount = int(lj.get("append_amount") or 1000000)
+            if over_budget(append_amount):
+                state.consume_slot(task)
+                record_liujie(cfg, event="append_skip", task=name, why="预算到顶",
+                              total=day_bet.get("total"))
+                return {"task": name, "status": "skipped", "why": "今日应援预算 %s 已到顶，跳过" % budget}
+            text = "应援%s#%d" % (FACTION_FULL[faction], append_amount)
+            record_liujie(cfg, event="append_planned", task=name, command=text)
+        elif st is None:
+            # 2026-11-25 用户：读不出也照押兜底阵营，绝不漏场。先用预测定阵营；
+            # 金额取当前档位（首押金额），后面按「未应援→首押」走正常发送。
+            pred = predict_next_support(cfg, state, peer=peer_excluded(cfg, now))
+            picked = pred.get("faction") or str(lj.get("faction") or "妖族")[:1]
+            amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
+            text = "应援%s#%d" % (FACTION_FULL.get(picked, picked), amount)
+            board_picked = True   # 预测已排除榜首，跳过下面的榜首硬门禁
+            record_liujie(cfg, event="support_fallback", task=name, faction=picked,
+                          why="我的阵营回复读不出，按兜底阵营首押", blob=blob, command=text)
+        else:
+            # 本轮未应援 → 首押。2026-11-23 新规则：从「六界应援」实时榜第 2~5 名
+            # 随机挑（后续场剔除上一场六界榜单第一名）；读不出榜则沿用 task_command
+            # 里算好的确定性预测/兜底阵营。选出来的阵营已经带过剔除逻辑，下面的
+            # 榜首硬门禁不再重复拦它；追加分支（st==supported）照旧不可换阵。
+            # 2026-11-23 用户：读得到对家（VM）当天的押注时，一律避开它押过的组，
+            # 改用预测打分里剔除对家后的第一名，不再从实时榜随机——两台分开押。
+            peer_factions = peer_excluded(cfg, now)
+            follow_name = liujie_last_winner(state, cfg) if effective == "follow" else None
+            if peer_factions:
+                pred = predict_next_support(cfg, state, peer=peer_factions)
+                if pred.get("faction"):
+                    text = pred["command"]
+                    board_picked = True     # 预测已剔除对家+上场榜首，跳过下面的榜首硬门禁
+                record_liujie(cfg, event="peer_avoid", task=name, peer=peer_factions,
+                              faction=pred.get("faction"), command=text,
+                              picked_by=pred.get("reason"), path=peer_bet_path(cfg))
+            elif effective == "follow" and follow_name:
+                # A（用户 2026-11-23）：直接押上一场榜首。冠军在高频攻击下会延续
+                # 2~3 场，「排除榜首」等于主动放弃最可能的答案。对家已押走时由
+                # predict 自动退次优（peer 为空时不会触发剔除）。
+                pred = predict_next_support(cfg, state, peer=[])
+                if pred.get("faction"):
+                    text = pred["command"]
+                    board_picked = True
+                record_liujie(cfg, event="follow_winner", task=name,
+                              winner=follow_name, faction=pred.get("faction"),
+                              command=text, picked_by=pred.get("reason"),
+                              stake_tier=pred.get("stake_tier"))
+            elif support_ranked:
+                picked = pick_board_faction(support_ranked, winner=winner,
+                                            is_first=is_first_today)
+                if picked:
+                    amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
+                    text = "应援%s#%d" % (FACTION_FULL[picked], amount)
+                    board_picked = True
+                    record_liujie(cfg, event="support_board_pick", task=name,
+                                  faction=picked, command=text, first=is_first_today,
+                                  winner=winner, ranked=support_ranked)
+            m = re.match(r"应援(?:神|佛|道|巫|妖|龙)(?:族|教|界|阵营)?#(\d+)", text)
+            if m and over_budget(int(m.group(1))):
+                state.consume_slot(task)
+                record_liujie(cfg, event="append_skip", task=name, why="预算到顶",
+                              total=day_bet.get("total"))
+                return {"task": name, "status": "skipped", "why": "今日应援预算 %s 已到顶，跳过" % budget}
+
+        # 硬门禁（用户 2026-11-22）：最终要发的阵营不能是上一场榜单第 1 名。
+        # 放在这里是因为 text 可能刚被上面的「追加同阵营」或实时榜挑选重写过；
+        # skip_winner_on_append=false 时只放行追加；board_picked 已按新规则剔除过。
+        # strategy=follow 时 winner 为 None（上面已按策略置空），这道门禁自然不生效。
+        if not board_picked and winner and support_faction_of(text) == winner and not allow_append:
+            state.consume_slot(task)
+            record_liujie(cfg, event="support_skip_winner", task=name,
+                          faction=winner, command=text, status=st)
+            return {"task": name, "status": "skipped",
+                    "why": "上一场榜单第 1 名是 %s，本次应援（含追加）按规则跳过" % FACTION_FULL[winner]}
+
+    # 免费日常流水线（灵植园/副本/合欢魔主/装备升级）：多指令编排，纯金币
+    if task.get("routine"):
+        try:
+            out = _run_routine(cfg, win, scale, task["routine"], state, task=task)
+        except act.ActError as exc:
+            act.release_all()
+            path = snapshot(cfg, win, "act-fail")
+            record(cfg, "act_failed", task=name, reason=str(exc), shot=path)
+            return {"task": name, "status": "failed", "why": str(exc), "shot": path}
+        # routine 返回 skipped（如打怪不在副本被拦）只记冷却不烧 daily_max 配额
+        state.mark_fired(name, count=(str(out.get("status")) != "skipped"))
+        state.consume_slot(task)  # at 任务发送成功后占掉这个时点，同一分钟不再重发
+        path = snapshot(cfg, win, "after-" + name)
+        record(cfg, "routine", task=name, routine=task["routine"], shot=path, **out)
+        return {"task": name, "status": "sent", "routine": task["routine"], "shot": path, **out}
+
+    # 六界榜单：每个群短时间重复发同一指令会被限流不回复（用户 2026-11-24）。
+    # 先被动收集群里别人刚发的榜单——屏幕上有就直接用，不再自己发指令；
+    # 收集不到（没有别人的榜单，或与上一张完全相同）才回退到下面「发送+读回复」。
+    if task.get("collect_recent_board") and not _stopped():
+        collected = None
+        try:
+            vis_lines = ocr.recognize(
+                capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+            collected = collect_recent_board(vis_lines, state=state)
+        except Exception as exc:
+            record(cfg, "board_collect_failed", task=name, reason=str(exc))
+        if collected:
+            cshot = snapshot(cfg, win, "collected-" + name)
+            arch = archive_liujie_board(cfg, state, task, collected["blob"], cshot, now,
+                                        winner_hint=parse_winner_hint(collected["blob"]),
+                                        command=text, source="collected")
+            state.mark_fired(name)
+            state.consume_slot(task)
+            record(cfg, "board_collected", task=name, command=text,
+                   first=collected["first"], ranked=collected["ranked"],
+                   shot=cshot, arch=arch)
+            reply = {"blob": collected["blob"],
+                     "winner_hint": parse_winner_hint(collected["blob"]),
+                     "shot": cshot, "source": "collected", "archived": arch}
+            return {
+                "task": name,
+                "status": "collected",
+                "command": text,
+                "reply": reply,
+                "shot": cshot,
+                "first": collected["first"],
+            }
+
+    # 「发指令+读回复」原子事务，与 _query_reply 同粒度：世界boss 线程的事务之间，
+    # 其他任务可以插进来发自己的指令
+    with act.SEND_LOCK:
+        try:
+            typed = act.type_into_composer(cfg, win, scale, text)
+        except act.ActError as exc:
+            act.release_all()
+            path = snapshot(cfg, win, "act-fail")
+            record(cfg, "act_failed", task=name, reason=str(exc), shot=path)
+            return {"task": name, "status": "failed", "why": str(exc)}
+
+        result = act.confirm_sent(cfg, win, scale, text)
+        state.mark_fired(name)
+        state.consume_slot(task)  # at 任务发送成功后占掉这个时点，同一分钟不再重发
+        path = snapshot(cfg, win, "after-" + name)
+        record(cfg, "sent", task=name, command=text, verified=typed["verified"], confirm=result, shot=path)
+
+        if task.get("log_to") == "liujie":
+            record_liujie(cfg, event="sent", task=name, command=text, confirm=result.get("ok"))
+
+        # 应援发成功后记下本次押注（阵营/金额，同日同阵营累加），当晚最后一张榜单据此判输赢
+        if task.get("liujie_action") == "support" and result.get("ok"):
+            # 2026-11-23 用户：应援确认成功就解除当日争霸熔断。原先 zhengba_halt
+            # 只在跨天时自动失效——中午缺一轮应援被熔断后，下午补应援成功也
+            # 恢复不了，整天争霸 skipped。万一本轮其实没应援（OCR 假阳性），
+            # 下一轮争霸会再收到「未应援」并重新熔断，一轮一次不会刷屏。
+            if state.data.pop("zhengba_halt", None) is not None:
+                state.save()
+                record(cfg, "zhengba_halt_clear", task=name, why="应援成功，当日争霸恢复")
+            m = re.match(r"应援(神|佛|道|巫|妖|龙)(?:族|教|界|阵营)?#(\d+)", text)
+            if m:
+                faction, amount = m.group(1), int(m.group(2))
+                day = now.strftime("%Y-%m-%d")
+                prev = state.data.get("liujie_bet") or {}
+                if prev.get("date") == day and prev.get("faction") == faction:
+                    amount += int(prev.get("amount") or 0)
+                state.data["liujie_bet"] = {
+                    "faction": faction,
+                    "amount": amount,
+                    "date": day,
+                    "at": time.time(),
+                    # 2026-11-25：记录本场实际执行的策略，随 result 事件落台账，
+                    # 供 auto 按近期胜率择优统计（非应援任务时为 None）。
+                    "strategy": locals().get("strategy"),
+                    # 2026-11-27：adaptive 会解析成 follow/predict 再执行，只记
+                    # strategy 会让「adaptive」名下混两种实际打法，胜率统计失真。
+                    # 这里补记真正执行的策略，_liujie_event_strategy 优先用它。
+                    "effective": locals().get("effective"),
+                }
+                day_bet = state.data.get("liujie_day_bet") or {}
+                if day_bet.get("date") != day:
+                    day_bet = {"date": day, "total": 0}
+                day_bet["total"] = int(day_bet.get("total") or 0) + int(m.group(2))
+                state.data["liujie_day_bet"] = day_bet
+                state.save()
+                record(cfg, "liujie_bet", faction=m.group(1), amount=int(m.group(2)))
+                # 2026-11-23：VM 端把这一笔写进共享目录，Mac 端据此避开（user 规则：
+                # 虚拟机押妖族，Mac 就押预测推荐的另一组）。写不进只记台账，不影响发送。
+                publish_peer_bet(cfg, faction, int(m.group(2)), now,
+                                 slot=now.strftime("%H:%M"))
+
+        reply = None
+        if task.get("record_reply"):
+            wait = float(task.get("reply_wait_sec", 8))
+            time.sleep(wait)
+            blob = " ".join(
+                ocr.normalize(l.text)
+                for l in ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+            )
+            shot = snapshot(cfg, win, "reply-" + name)
+            reply = {"blob": blob, "winner_hint": parse_winner_hint(blob), "shot": shot}
+            parser = REPLY_PARSERS.get(task.get("parse_reply") or "")
+            if parser:
+                reply["parsed"] = parser(blob)
+            record(cfg, "reply", task=name, **reply)
+            # 邪族这类世界 boss：回复说「已结束」就今天停机，别继续发到窗口末尾
+            halted = apply_reply_halt(cfg, state, task, blob, now)
+            if halted:
+                reply["halted"] = halted
+            if task.get("log_to") == "liujie":
+                # 每场榜单都存档：写 liujie_last、判输赢、三档阶梯、记台账。
+                # 和「被动收集别人发的榜单」共用 archive_liujie_board，口径一致。
+                arch = archive_liujie_board(cfg, state, task, blob, shot, now,
+                                            winner_hint=reply["winner_hint"], command=text,
+                                            source="reply")
+                reply["archived"] = arch
+            elif task.get("log_to"):
+                record_ledger(cfg, task["log_to"], event="reply", task=name, command=text,
+                              blob=blob, parsed=reply.get("parsed"), shot=shot)
+
+    return {
+        "task": name,
+        "status": "sent" if result.get("ok") else "sent-unconfirmed",
+        "command": text,
+        "verified": typed["verified"],
+        "confirm": result,
+        "reply": reply,
+        "shot": path,
+    }
+
+
+def _worldboss_bg(cfg, state, task, execute, reason, stop_event):
+    """世界boss 后台线程：run_loop 派发后不等待，跑完自己摘掉 in-flight 标记。"""
+    # 把 stop_event / cfg 传进新线程的上下文，让世界boss 查询等待里既能响应
+    # 本进程 Event，也能响应其它实例写入的磁盘停止广播
+    token = _stop_ctx.set(stop_event) if stop_event is not None else None
+    cfg_token = _stop_cfg_ctx.set(cfg)
+    try:
+        # 2026-11-23：点停止前已经派发出去的那一轮，旧版照样把技能打完
+        # （台账 22:48:26 就是在 22:48:21 停止之后发的指令），停止按钮看起来没用。
+        if _stopped():
+            record(cfg, "stopped", task=task["name"])
+            return
+        out = execute_task(cfg, state, task, execute, reason)
+        print(json.dumps(out, ensure_ascii=False))
+        record(cfg, "task_fire", task=task["name"],
+               status=out.get("status"), why=out.get("why"))
+        state.fingerprint = None
+    except Exception:
+        traceback.print_exc()
+    finally:
+        with _bg_lock:
+            _bg_inflight.discard(task["name"])
+        if token is not None:
+            _stop_ctx.reset(token)
+        _stop_cfg_ctx.reset(cfg_token)
+
+
+def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop_epoch=None):
+    token = _stop_ctx.set(stop_event) if stop_event is not None else None
+    cfg_token = _stop_cfg_ctx.set(cfg)
+    # 本轮启动时记下 epoch：停止广播比它新才拦，保证「停止→启动」能立刻恢复
+    cfg._stop_epoch = int(stop_epoch if stop_epoch is not None else current_stop_epoch(cfg))
+    try:
+        while not (stop_event is not None and stop_event.is_set()):
+            try:
+                # 网页控制台的开关写在磁盘上（另一个 State 实例），每轮先合并，
+                # 让页面上的启用/停用、时间改动在下一个 tick 就生效
+                state.refresh_task_cfg()
+                win = capture.find_window(cfg)
+                img = capture.capture(win)
+                fp = safety.fingerprint(ocr.recognize(capture.crop_ratio(img, cfg.region("messages"))))
+                if safety.layout_changed(state.fingerprint, fp):
+                    record(cfg, "layout_changed", prev=state.fingerprint, cur=fp, shot=snapshot(cfg, win, "layout"))
+                    state.fingerprint = fp
+                # 秘境赶路请求：每个 tick 只消费一次，让这一轮的世界boss
+                # 绕过 interval 门禁；仍照常走下面的 _bg_inflight 去重与
+                # enabled / 静默 / 每日上限检查，不会并发两轮也不会绕过安全。
+                boss_from_travel = _take_worldboss_request()
+                if boss_from_travel:
+                    record(cfg, "worldboss_travel_kick", why="秘境赶路请求插一轮")
+                for task in effective_tasks(cfg, state):
+                    if _stopped():
+                        break
+                    if task.get("enabled") is False:
+                        continue
+                    due, reason = state.due(task, cfg)
+                    force_boss = (boss_from_travel and task.get("routine") == "worldboss")
+                    if not due and not force_boss:
+                        continue
+                    if not due and force_boss:
+                        reason = "秘境赶路请求插一轮（绕过 interval 门禁）"
+                    # 世界boss 一轮（查询+回血+技能面板+4 个技能）要几分钟，
+                    # 在独立线程里跑，主循环不被它堵住，其他任务照常按时执行。
+                    # 发送层面由 act.SEND_LOCK 按「发指令+读回复」事务串行
+                    # 摘星楼爬塔一轮（进场+多层技能连发）同样要几分钟，跟世界boss
+                    # 一样放到独立线程，主循环照常派发其他任务（用户 2026-11-26）。
+                    bg_job = task.get("routine") in ("worldboss", "zhaixing_tower", "lunhui_boss")
+                    if bg_job and not once:
+                        key = task["name"]
+                        with _bg_lock:
+                            if key in _bg_inflight:
+                                continue
+                            _bg_inflight.add(key)
+                        threading.Thread(
+                            target=_worldboss_bg,
+                            args=(cfg, state, task, execute, reason, stop_event),
+                            daemon=True,
+                            name="%s-bg" % task.get("routine"),
+                        ).start()
+                        continue
+                    # 单个任务自己抛异常不能带走整晚调度（2026-11-21 18:00 六界应援
+                    # 曾让 run_loop 直接退出）。记台账跳过，下一 tick 再试；
+                    # 截图/窗口级的致命错误仍由外层 except 终止并亮到状态区。
+                    try:
+                        out = execute_task(cfg, state, task, execute, reason)
+                    except Exception as exc:
+                        traceback.print_exc()
+                        # 异常可能发生在 click 的 down/up 之间或 cmd 按住期间，
+                        # 不复位会把系统鼠标/Command 键留在按下态（用户会感觉鼠标卡死）
+                        act.release_all()
+                        record(cfg, "task_error", task=task["name"],
+                               why="%s: %s" % (type(exc).__name__, exc))
+                        state.fingerprint = None
+                        continue
+                    print(json.dumps(out, ensure_ascii=False))
+                    record(cfg, "task_fire", task=task["name"],
+                           status=out.get("status"), why=out.get("why"))
+                    if out.get("status") == "halted":
+                        return
+                    state.fingerprint = None
+            except capture.WindowNotFound as exc:
+                print(json.dumps({"status": "waiting-window", "why": str(exc)}, ensure_ascii=False))
+                record(cfg, "waiting-window", why=str(exc))
+            except Exception as exc:
+                # 截图权限缺失等致命错误：写进 state 让网页状态区直接显示原因，
+                # 不再让「启动按钮点了没反应」——线程退出前把报错亮出来
+                traceback.print_exc()
+                act.release_all()
+                record(cfg, "sched_crash", why="%s: %s" % (type(exc).__name__, exc))
+                state.data["sched_error"] = {
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                    "why": str(exc),
+                }
+                state.save()
+                return
+            if once:
+                return
+            if stop_event is not None:
+                # 可中断的等待：本进程 Event 或任意实例的磁盘广播，1 秒内退出
+                deadline = time.time() + tick_sec
+                while time.time() < deadline:
+                    if stop_event.wait(1.0) or _stopped():
+                        return
+            else:
+                time.sleep(tick_sec)
+    finally:
+        if token is not None:
+            _stop_ctx.reset(token)
+        _stop_cfg_ctx.reset(cfg_token)
