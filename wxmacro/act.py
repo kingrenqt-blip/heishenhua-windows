@@ -752,14 +752,23 @@ def composer_region(cfg, win):
     return base
 
 
-def composer_blob(cfg, win, zoom=3, region=None):
-    """输入框首行的 OCR 文本。区域必须只盖住首行，否则会读到聊天消息。"""
+def _blob_from_img(img, region, zoom=1):
+    """从已截好的整窗口图里裁一个区域识别，避免每次读取都重新截屏。
+
+    默认原生分辨率（zoom=1）：VM 上 3 倍放大就是 9 倍像素量，是发送慢的
+    主因；调用方读不到时再显式 zoom=3 放大重试。
+    """
     from . import ocr
     from .capture import crop_ratio, upscale
 
-    crop = crop_ratio(_capture(win), region or composer_region(cfg, win))
+    crop = crop_ratio(img, region)
     lines = ocr.recognize(upscale(crop, zoom) if zoom > 1 else crop)
     return "".join(ocr.normalize(l.text) for l in lines)
+
+
+def composer_blob(cfg, win, zoom=1, region=None):
+    """输入框首行的 OCR 文本。区域必须只盖住首行，否则会读到聊天消息。"""
+    return _blob_from_img(_capture(win), region or composer_region(cfg, win), zoom)
 
 
 def _widen_region(region):
@@ -897,6 +906,40 @@ def _composer_click_candidates(cfg, win):
     return out
 
 
+# 输入框锚点自校准（2026-11-30）：窗口尺寸/DPI 一变就作废重测；稳态只把上次
+# 成功的那个候选放最前，避免每条指令都把 pixel/ratio/ratio-lower 各试一遍。
+_CAND_CACHE = {"key": None, "label": None}
+
+
+def _cand_key(win):
+    """窗口几何 + DPI：任一变化都意味着旧锚点可能失效。"""
+    try:
+        from . import capture
+
+        dpi = capture.window_dpi(win)
+    except Exception:
+        dpi = 96
+    return (int(round(float(win.width))), int(round(float(win.height))), int(dpi))
+
+
+def _order_composer_candidates(cfg, win):
+    cands = _composer_click_candidates(cfg, win)
+    key = _cand_key(win)
+    if _CAND_CACHE.get("key") != key:
+        _CAND_CACHE["key"] = key
+        _CAND_CACHE["label"] = None
+    last = _CAND_CACHE.get("label")
+    if last and len(cands) > 1:
+        # sort 稳定：上次成功的候选提到最前，其余保持原顺序
+        cands.sort(key=lambda c: 0 if c[0] == last else 1)
+    return cands
+
+
+def _remember_composer_candidate(win, label):
+    _CAND_CACHE["key"] = _cand_key(win)
+    _CAND_CACHE["label"] = label
+
+
 def verify_typed(cfg, win, want, pre, tries=3, region=None):
     """返回 (ok, 实际文本, 判定方式)。
 
@@ -904,6 +947,9 @@ def verify_typed(cfg, win, want, pre, tries=3, region=None):
     所以短指令改用间接证据：粘贴前输入框是空的/只有占位文案，粘贴后读不到
     占位文案也读不到任何字 —— 只可能是那段无法识别的短文本。
     形近字（币/市、入/人…）误读走 canonical 折叠，不因 OCR 噪声误拒正确文本。
+
+    2026-11-30 提速：同一轮只截一次图，严格区/加宽区/候选窄带都从这一张图
+    裁；原生分辨率读不到才放大 3 倍重试。VM 上每条指令可少截 3~4 次屏。
     """
     import difflib
 
@@ -915,7 +961,11 @@ def verify_typed(cfg, win, want, pre, tries=3, region=None):
     probes = _probe_regions_of(base_region)
     last = ""
     for i in range(tries):
-        got = composer_blob(cfg, win, region=base_region)
+        img = _capture(win)
+        got = _blob_from_img(img, base_region)
+        if got == "":
+            # 短指令/小字号在原生分辨率下可能整段漏读，放大一次再判
+            got = _blob_from_img(img, base_region, zoom=3)
         last = got
         cwant, cgot = _canon_loose(want), _canon_loose(got)
         if cgot == cwant:
@@ -935,7 +985,7 @@ def verify_typed(cfg, win, want, pre, tries=3, region=None):
         if want:
             wide = ""
             try:
-                wide = composer_blob(cfg, win, region=wide_region)
+                wide = _blob_from_img(img, wide_region)
                 if cwant in _canon_loose(wide):
                     return True, wide, "wide"
             except Exception:
@@ -947,7 +997,7 @@ def verify_typed(cfg, win, want, pre, tries=3, region=None):
             if _looks_like_message(got) or _looks_like_message(wide):
                 for _label, probe_region in probes:
                     try:
-                        alt = composer_blob(cfg, win, region=probe_region)
+                        alt = _blob_from_img(img, probe_region)
                         if cwant in _canon_loose(alt):
                             return True, alt, "probe"
                     except Exception:
@@ -981,7 +1031,7 @@ def focus_and_type(cfg, win, scale, text, raise_app=True):
             modes.append(fallback)
 
     attempt = 0
-    candidate_count = len(_composer_click_candidates(cfg, win))
+    candidate_count = len(_order_composer_candidates(cfg, win))
     for ci in range(candidate_count):
         # 窗口位置/尺寸可能被用户动过，点击坐标必须基于最新状态
         if raise_app or attempt > 0:
@@ -989,7 +1039,7 @@ def focus_and_type(cfg, win, scale, text, raise_app=True):
                 raise ActError("微信窗口不在前台（你可能正在用电脑），已放弃操作")
             time.sleep(0.2)
         win, img, scale = snap(cfg, win)
-        candidates = _composer_click_candidates(cfg, win)
+        candidates = _order_composer_candidates(cfg, win)
         if ci >= len(candidates):
             break
         label, comp, ax, ay = candidates[ci]
@@ -1013,8 +1063,9 @@ def focus_and_type(cfg, win, scale, text, raise_app=True):
             time.sleep(0.3)
 
             # 注入/粘贴没落进输入框、或残留草稿被拼接，都会在这里挡住：宁可不发
-            ok, got, how = verify_typed(cfg, win, want, pre, tries=6, region=comp)
+            ok, got, how = verify_typed(cfg, win, want, pre, tries=3, region=comp)
             if ok:
+                _remember_composer_candidate(win, label)
                 return {"composer": got, "verified": how, "win": win,
                         "attempts": attempt, "anchor": label, "input_mode": mode}
             fp = frontmost_pid()

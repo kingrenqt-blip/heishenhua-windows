@@ -636,7 +636,7 @@ class TestWindowsPackage(unittest.TestCase):
         self.assertIn('add("ratio-lower"', src)
         self.assertIn('modes = [configured if configured in ("inject", "paste") else "inject"]', src)
         self.assertIn('for mode in modes:', src)
-        self.assertIn("verify_typed(cfg, win, want, pre, tries=6, region=comp)", src)
+        self.assertIn("verify_typed(cfg, win, want, pre, tries=3, region=comp)", src)
         self.assertIn("锚点=%s，输入方式=%s", src)
 
     def test_windows_focus_and_type_actually_uses_fallbacks(self):

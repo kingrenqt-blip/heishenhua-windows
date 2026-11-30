@@ -382,6 +382,24 @@ def pixel_scale(win, img):
     return w / float(win.width) if win.width else 1.0
 
 
+def window_dpi(win):
+    """窗口所在显示器的 DPI（96 = 100%）；取不到就按 96。
+
+    输入框锚点自校准用它当缓存 key：窗口在两个缩放比不同的显示器间拖动时，
+    固定像素锚点会失效，必须重测。
+    """
+    try:
+        u = _user32()
+        fn = getattr(u, "GetDpiForWindow", None)
+        if fn is not None:
+            dpi = int(fn(wintypes.HWND(int(win.id))))
+            if dpi > 0:
+                return dpi
+    except Exception:
+        pass
+    return 96
+
+
 def restore_via_dock(aliases):
     """Windows 版：还原最小化的微信窗口（保留 Mac 版同名接口）。"""
     info = _matches(_query(include_minimized=True), aliases)

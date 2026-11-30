@@ -132,9 +132,11 @@ send:
   #   inject = unicode 注入，不写剪贴板、不按 Ctrl+V（默认）
   #   paste  = 旧的剪贴板 + Ctrl+V，回退用（稳，但会占用用户剪贴板）
   input_mode: inject # inject | paste
-  via: button # enter | button
+  # enter 比 button 少一次全屏截图 + OCR（button 要重新定位「发送」按钮）；
+  # VM 上这两步明显拖慢发送。若某台机器回车不发消息，再单独改回 button。
+  via: enter # enter | button
   button_text: 发送
-  confirm_timeout_sec: 6
+  confirm_timeout_sec: 3
   # 每个发送事务结束把光标移回用户原来的位置，避免脚本反复把鼠标「拽」到输入框
   restore_pointer: true
   # Windows 微信输入框的占位文案（Mac 版是「长按鼠标语音输入」）。
