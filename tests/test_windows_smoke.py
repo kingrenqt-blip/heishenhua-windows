@@ -215,7 +215,8 @@ class TestWindowsPackage(unittest.TestCase):
     def test_start_scripts_exist(self):
         for name in ("start.bat", "start.ps1", "doctor.bat", "_ensure_local.bat",
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
-                     "虚拟机诊断回传.bat", "requirements.txt"):
+                     "虚拟机诊断回传.bat", "拉取代码并重启.bat", "git_url.txt",
+                     "requirements.txt"):
             self.assertTrue(os.path.exists(os.path.join(WIN_ROOT, name)), name)
 
     def test_auto_installs_312_from_main_script(self):
@@ -245,17 +246,34 @@ class TestWindowsPackage(unittest.TestCase):
         # LF-only batch files are also unreliable with goto labels.
         for name in ("start.bat", "doctor.bat", "verify.bat", "_ensure_local.bat",
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
-                     "虚拟机诊断回传.bat", "start.ps1"):
+                     "虚拟机诊断回传.bat", "拉取代码并重启.bat", "start.ps1"):
             with open(os.path.join(WIN_ROOT, name), "rb") as fh:
                 raw = fh.read()
             self.assertTrue(all(b < 128 for b in raw), name + " 含非 ASCII 字符")
             self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), name + " 需为 CRLF")
             self.assertNotEqual(raw[:3], b"\xef\xbb\xbf", name + " 不应有 BOM")
 
+    def test_pull_script_contract(self):
+        # 用户 2026-11-30：GitHub 拉取脚本。git 优先、zip 兜底、拉完自动重启；
+        # 运行数据（.venv/.wxmacro）绝不被覆盖。
+        with open(os.path.join(WIN_ROOT, "拉取代码并重启.bat"), encoding="ascii") as fh:
+            src = fh.read()
+        self.assertIn("git_url.txt", src)          # URL 来源
+        self.assertIn("WXMACRO_GIT_URL", src)      # 环境变量兜底
+        self.assertIn("git fetch --all --prune", src)
+        self.assertIn("git reset --hard FETCH_HEAD", src)  # repo 为唯一真源
+        self.assertIn("--depth 1", src)            # 全新克隆走浅克隆
+        self.assertIn("codeload.github.com", src)  # zip 兜底下载
+        self.assertIn("zip/refs/heads/", src)      # main/master 双分支尝试
+        self.assertIn("for %%B in (main master)", src)
+        self.assertIn("/XD .git .venv .wxmacro __pycache__", src)
+        self.assertIn("wxmacro_backup_", src)      # 覆盖前先备份
+        self.assertIn("start.ps1", src)            # 拉完自动重启
+
     def test_batch_goto_targets_resolve(self):
         for name in ("start.bat", "doctor.bat", "verify.bat", "_ensure_local.bat",
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
-                     "虚拟机诊断回传.bat"):
+                     "虚拟机诊断回传.bat", "拉取代码并重启.bat"):
             with open(os.path.join(WIN_ROOT, name), encoding="ascii") as fh:
                 lines = fh.read().splitlines()
             labels = set()

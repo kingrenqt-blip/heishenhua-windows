@@ -22,7 +22,18 @@ Windows 端使用说明（2026-11-23 改版：可复制到任意本地目录运�
     若 .venv 是从别处拷来的且报错，删掉 .venv 再双击「启动.bat」重建。
 
 三、更新代码
-    双击「同步并重启.bat」：
+    方式 A（GitHub 拉取，2026-11-30 新增）：
+      1. 首次先把仓库地址写进本文件夹的「git_url.txt」（一行），例如
+         https://github.com/你的用户名/wechat-macro
+      2. 以后双击「拉取代码并重启.bat」即可：
+         - 装了 git → git fetch + reset（仓库为准；本地改动会被覆盖，
+           覆盖前自动备份 config.yaml + .wxmacro 到 %TEMP%）；
+         - 没装 git → 直接从 GitHub 下载 main/master 的 zip 解压覆盖，
+           不依赖任何额外软件；
+         - 拉完自动停旧进程、启动新控制台；.venv / .wxmacro（状态、
+           台账、截图）永远不覆盖。
+    方式 B（VMware 共享目录）：
+      双击「同步并重启.bat」：
       - 能找到 VMware 共享目录时，自动从 Mac 的 windows 目录拉最新代码
         （不会覆盖 .venv / .wxmacro / 截图）；
       - 找不到共享目录时，直接用当前文件夹里的文件启动，

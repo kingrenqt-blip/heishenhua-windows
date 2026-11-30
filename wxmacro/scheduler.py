@@ -2306,6 +2306,30 @@ def _clear_mijing_battle(cfg, win, scale, hits=5):
         _MIJING_CLEARING.reset(token)
 
 
+def _fallback_query_blocks(lines, tail):
+    """只读查询的无 @ 锚点兜底切块（2026-11-30）。
+
+    长面板回复（如「我的灵植园」6 块地+页脚）把自己的 @ 锚点顶出可视区时，
+    _sky_blocks 切出 0 块，明明回执就在屏幕上却判「读不出」。这里把本次指令
+    之后的左侧面板文本（跳过右侧自己发的气泡）按连续段拼成块，交给 accept
+    判定。accept 关键词本身足够专有（灵植园等级/已成熟/我的阵营…），别人
+    群聊不会误命中。
+    """
+    blocks = []
+    w = max(((l.x + l.w) for l in lines), default=1) or 1
+    buf = []
+    for ln in tail:
+        if ln.x > 0.55 * w:          # 右侧自己发的指令气泡，隔断
+            if buf:
+                blocks.append("".join(buf))
+                buf = []
+            continue
+        buf.append(ocr.normalize(ln.text))
+    if buf:
+        blocks.append("".join(buf))
+    return blocks
+
+
 def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attempts=2):
     """发一条查询指令，等 @sky 回复块出现且被 accept 命中；超时返回空串。
 
@@ -2372,6 +2396,10 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
                     cut = _own_cmd_index(lines, text)
                     tail = lines[cut + 1:] if cut is not None else lines
                     candidates = _sky_blocks(tail) if cut is not None else [_last_sky_block(lines)]
+                    # 2026-11-30：长面板把 @ 锚点顶出可视区时 _sky_blocks 切出 0 块，
+                    # 兜底见 _fallback_query_blocks；仅 changed=False 只读查询启用。
+                    if not [b for b in candidates if b]:
+                        candidates = _fallback_query_blocks(lines, tail)
                 for block in candidates:
                     if block and accept(block):
                         _note_group_reply(cfg)
@@ -3352,9 +3380,10 @@ def _dd_observe(cfg, win, scale):
 
 # 副本占用回执（用户 2026-11-26 实测）：
 #   ❌【龙霸天徒弟king】正在副本中，请先【结束副本】
-# 双修 / 进入副本 撞上它，说明旧副本还挂着（「状态」可能读成「未在副本中」）。
-# 处理：先发「结束副本」把旧副本踢掉，再按原意重来——要进副本就重新进，
-# 要双修就重新双修。否则之后每条指令都会被这条提示拦住，白转一整轮。
+# 2026-11-30 用户定：双修撞上它 → 不再 结束副本+重新双修 地空转（05:23-07:07
+# 实测 15 轮死循环，结束副本解不开占用——占用多半指双修对象在他自己的副本里），
+# 改为转入副本挂机（结束副本→开始副本→进入副本#层），状态机记 busy_enter=True，
+# 这段副本挂满 12h 才收尾，收尾时双修再被拒就继续挂。
 RE_DD_BUSY = re.compile(r"正在副本中|请先.{0,6}结束副本")
 
 
@@ -3391,15 +3420,35 @@ def _peek_reply(cfg, win, mark=None, wait=1.2):
     return "".join(new or blocks[-2:])
 
 
-def _dd_dungeon_layer(cfg, win, scale):
-    """按等级算副本层数（等级÷10，1~20 层）；等级读不出按 1 层。"""
+def _dd_dungeon_layer(cfg, win, scale, state=None):
+    """按等级算副本层数（等级÷10，1~20 层）。
+
+    2026-11-30 用户截图（100+ 级却发「进入副本#1」被拒「该副本对你来说太简单了」）：
+    角色正在秘境战斗时「角色」回执会被播报顶掉读不出，旧逻辑直接回第 1 层，
+    高等级号必被拦。改为：读不出时回退上次成功读到的等级缓存
+    （state.data["daguai_layer"]，打怪任务一直在写），读到了就顺手刷新缓存；
+    传 state=None 保持旧行为（打怪路径自带缓存逻辑，不重复写）。
+    """
+    level = 0
     try:
         role = parse_role(_query_reply(cfg, win, scale, "角色",
                                        accept=lambda b: "等级" in b, timeout=20))
-        level = int(role.get("level", 1) or 1)
+        level = int(role.get("level", 0) or 0)
     except (TypeError, ValueError):
-        level = 1
-    return level, max(1, min(20, level // 10))
+        level = 0
+    if level <= 1 and state is not None:
+        try:
+            level = int((state.data.get("daguai_layer") or {}).get("level") or 0)
+        except (TypeError, ValueError):
+            level = 0
+    if level <= 0:
+        return 1, 1
+    layer = max(1, min(20, level // 10))
+    if state is not None:
+        state.data["daguai_layer"] = {"layer": layer, "level": level,
+                                      "at": time.time()}
+        state.save()
+    return level, layer
 
 
 def _dd_sync_observation(state, obs, now_ts):
@@ -3674,8 +3723,14 @@ def _dd_state(state, now_ts=None):
     return dd
 
 
-def _dd_transition(state, phase, started_at):
-    state.data["dual_dungeon"] = {"phase": phase, "started_at": float(started_at)}
+def _dd_transition(state, phase, started_at, busy_enter=None):
+    """写状态机状态。busy_enter=None = 沿用原值（同 phase 漂移纠正时保留）；
+    phase 换了且没显式给 → 占用标记作废（进双修/正常进副本都算新一段）。"""
+    dd = state.data.get("dual_dungeon") or {}
+    if busy_enter is None:
+        busy_enter = bool(dd.get("busy_enter")) if phase == dd.get("phase") else False
+    state.data["dual_dungeon"] = {"phase": phase, "started_at": float(started_at),
+                                  "busy_enter": bool(busy_enter)}
     state.save()
 
 
@@ -3703,22 +3758,21 @@ def _run_dual_dungeon(cfg, win, scale, state):
             return {"status": "sent", "phase": "dual", "steps": steps,
                     "why": "状态显示当前未在副本挂机，开始双修"}
         # 状态读成「未在副本中」，游戏却回「正在副本中，请先结束副本」：
-        # 先结束旧副本，再按原意重来（用户 2026-11-26）。
+        # 2026-11-30 用户定：不再死磕双修。旧逻辑 结束副本→重新双修 实测每 7 分钟
+        # 空转一轮（结束副本解不开占用，占用多半指双修对象徒弟king 在他自己的
+        # 副本里），白刷一下午。改为：结束副本清场（无效也无害）→ 开副本进入
+        # 挂机，收益照拿；打怪任务在副本里照常自愈执行。busy_enter=True →
+        # 这段副本收尾只看 12h 满，不因打怪/合欢做完就立刻又去撞双修。
         steps.append(_send_plain(cfg, win, scale, "结束副本"))
-        if not _dd_daguai_done(cfg, state, now_ts):
-            level, layer = _dd_dungeon_layer(cfg, win, scale)
-            steps += [
-                _send_plain(cfg, win, scale, "开始副本"),
-                _send_plain(cfg, win, scale, "进入副本#%d" % layer),
-            ]
-            _dd_transition(state, "dungeon", now_ts)
-            return {"status": "sent", "phase": "dungeon", "level": level,
-                    "layer": layer, "steps": steps,
-                    "why": "旧副本还挂着（双修被拒），结束副本后进副本打怪"}
-        steps.append(_send_plain(cfg, win, scale, "双修"))
-        _dd_transition(state, "dual", now_ts)
-        return {"status": "sent", "phase": "dual", "steps": steps,
-                "why": "旧副本还挂着（双修被拒），结束副本后重新双修"}
+        level, layer = _dd_dungeon_layer(cfg, win, scale, state)
+        steps += [
+            _send_plain(cfg, win, scale, "开始副本"),
+            _send_plain(cfg, win, scale, "进入副本#%d" % layer),
+        ]
+        _dd_transition(state, "dungeon", now_ts, busy_enter=True)
+        return {"status": "sent", "phase": "dungeon", "level": level,
+                "layer": layer, "steps": steps,
+                "why": "双修被拒（正在副本中），转入副本挂机，满 12h 再回双修"}
 
     started, drifted = _dd_sync_observation(state, obs, now_ts)
     elapsed = obs["minutes"] * 60 if obs["minutes"] is not None else now_ts - started
@@ -3730,6 +3784,12 @@ def _run_dual_dungeon(cfg, win, scale, state):
 
     if mode == "dungeon":
         # 原来只有打怪+合欢都做完才收尾；现在满 12h 也必须结束副本（用户 2026-11-25）。
+        # 2026-11-30 追加：这段副本是「双修被拒」转进来的挂机档（busy_enter），
+        # 必须挂满 12h 才收尾——打怪/合欢做完就回双修只会再被拒、7 分钟一循环。
+        if (state.data.get("dual_dungeon") or {}).get("busy_enter") and not full:
+            return {"status": "skipped",
+                    "why": "双修被拒转入的副本挂机中 %.1f/12h，满 12h 再试双修%s" % (
+                        hours, drift_note)}
         if not (full or (d_done and h_done)):
             return {"status": "skipped",
                     "why": "副本中 %.1f/12h，打怪%s/合欢%s 未都做完%s" % (
@@ -3739,7 +3799,7 @@ def _run_dual_dungeon(cfg, win, scale, state):
         if full and not d_done:
             # 2026-11-26 用户定：副本满 12h 且当天打怪没做完 → 结束副本后立刻重开重进，
             # 不回双修（不然刚开出来的 12h 双修档期里今天的打怪次数就废了）。
-            level, layer = _dd_dungeon_layer(cfg, win, scale)
+            level, layer = _dd_dungeon_layer(cfg, win, scale, state)
             steps = [
                 _send_plain(cfg, win, scale, "结束副本"),
                 _send_plain(cfg, win, scale, "开始副本"),
@@ -3761,11 +3821,17 @@ def _run_dual_dungeon(cfg, win, scale, state):
             _send_plain(cfg, win, scale, "双修"),
         ]
         if parse_dd_busy(_peek_reply(cfg, win, mark)):
-            # 结束副本没生效（回执还是「正在副本中」）→ 补发一次再双修，只补一轮防死循环。
+            # 双修还是被拒（占用没解开，多半是对方还在副本里）→ 不再空等，
+            # 按用户 2026-11-30 定：转入副本挂机，满 12h 再试双修。
+            level, layer = _dd_dungeon_layer(cfg, win, scale, state)
             steps += [
-                _send_plain(cfg, win, scale, "结束副本"),
-                _send_plain(cfg, win, scale, "双修"),
+                _send_plain(cfg, win, scale, "开始副本"),
+                _send_plain(cfg, win, scale, "进入副本#%d" % layer),
             ]
+            _dd_transition(state, "dungeon", now_ts, busy_enter=True)
+            return {"status": "sent", "phase": "dungeon", "level": level,
+                    "layer": layer, "steps": steps,
+                    "why": "收尾双修被拒（正在副本中），转入副本挂机" + drift_note}
         _dd_transition(state, "dual", now_ts)
         reason = "副本满 12h 且打怪已做完，结束副本回双修" if full else "打怪+合欢做完，结束副本回双修"
         return {"status": "sent", "phase": "dual", "steps": steps,
@@ -3779,7 +3845,7 @@ def _run_dual_dungeon(cfg, win, scale, state):
     steps = [_send_plain(cfg, win, scale, "结束双修")]
     if not d_done:
         # 还有打怪任务可做 → 开副本去打
-        level, layer = _dd_dungeon_layer(cfg, win, scale)
+        level, layer = _dd_dungeon_layer(cfg, win, scale, state)
         steps += [
             _send_plain(cfg, win, scale, "开始副本"),
             _send_plain(cfg, win, scale, "进入副本#%d" % layer),
@@ -3797,10 +3863,18 @@ def _run_dual_dungeon(cfg, win, scale, state):
     # 打怪已做完 → 再双修（重新计时 12h）
     steps.append(_send_plain(cfg, win, scale, "双修"))
     if parse_dd_busy(_peek_reply(cfg, win, mark)):
+        # 双修被拒（正在副本中，占用多半是对方的）→ 不空等，转入副本挂机
+        # （用户 2026-11-30），满 12h 再回双修。
+        level, layer = _dd_dungeon_layer(cfg, win, scale, state)
         steps += [
             _send_plain(cfg, win, scale, "结束副本"),
-            _send_plain(cfg, win, scale, "双修"),
+            _send_plain(cfg, win, scale, "开始副本"),
+            _send_plain(cfg, win, scale, "进入副本#%d" % layer),
         ]
+        _dd_transition(state, "dungeon", now_ts, busy_enter=True)
+        return {"status": "sent", "phase": "dungeon", "level": level,
+                "layer": layer, "steps": steps,
+                "why": "重开双修被拒（正在副本中），转入副本挂机" + drift_note}
     _dd_transition(state, "dual", now_ts)
     return {"status": "sent", "phase": "dual", "steps": steps,
             "why": "双修满 12h 且打怪已做完，再双修" + drift_note}
@@ -5870,6 +5944,25 @@ def _run_daguai(cfg, win, scale, state, task=None):
         blob1 = (blob1 or "") + " || retry: " + (blob_retry or "")
         record(cfg, "daguai_pre", step="enter_retry", command=fix_cmd,
                ok=bool(sent1.get("ok")), raw=(blob_retry or "")[:120])
+    # 层数被拒的自愈（用户 2026-11-30 截图实测）：「❌该副本对你来说太简单了，
+    # 请挑战更高层数」= 等级读不出时发了过低的层（100+ 级发 #1 必被拦）。
+    # 往上抬 5 层重试，最多 3 次（1→6→11→16），100+ 级两次内必中；回执不再是
+    # 「太简单」就停。状态机进层走 daguai_layer 等级缓存，正常不会再发第 1 层。
+    esc = 0
+    while ("{layer}" in enter_tpl and blob1
+           and ("太简单" in blob1 or "更高层数" in blob1) and esc < 3):
+        esc += 1
+        layer = min(20, (layer or 1) + 5)
+        enter_cmd = enter_tpl.replace("{layer}", str(layer))
+        pre1d = _pre_sky_block(cfg, win)
+        sent1 = _send_plain(cfg, win, scale, enter_cmd, wait=2.0)
+        blob_esc = _collect_burst_replies(cfg, win, pre1d, want=1, settle=1.0,
+                                          timeout=6.0)
+        retried = (retried + " || " if retried else "") + "%s 回复: %s" % (
+            enter_cmd, (blob_esc or "")[:60])
+        blob1 = blob_esc or ""
+        record(cfg, "daguai_pre", step="enter_escalate", command=enter_cmd,
+               layer=layer, ok=bool(sent1.get("ok")), raw=(blob1 or "")[:120])
     record(cfg, "daguai_pre", step="enter", command=enter_cmd, layer=layer,
            ok=bool(sent1.get("ok")), note=note, retried=retried,
            raw=(blob1 or "")[:120])
