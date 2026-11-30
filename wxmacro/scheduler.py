@@ -1135,7 +1135,11 @@ def apply_reply_halt(cfg, state, task, blob, now=None):
     if not keys or not blob:
         return None
     text = ocr.normalize(blob)
-    hit = next((k for k in keys if k in text), None)
+    # 2026-12-01：只匹配最后一条 @ 回复。messages 区域是整屏历史，里面别的活动/
+    # 上一个任务的「已结束/不存在」很常见；按整屏匹配会把邪族这种当天任务误杀
+    # （20:00 一条技能都没发，就是被 19:xx 的旧回复判了停机）。
+    last = text.rsplit("@", 1)[-1] if "@" in text else text
+    hit = next((k for k in keys if k in last), None)
     if not hit:
         return None
     day = (now or datetime.now()).strftime("%Y-%m-%d")
@@ -3290,12 +3294,16 @@ def _is_zhengba_reply(block):
     return any(k in block for k in ZHENGBA_REPLY_HINTS)
 
 
-def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0, accept=None):
+def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0, accept=None,
+                           tail=0):
     """连发技能后统一读一次消息区，返回本轮新增回复拼成的文本。
 
     收到 want 条新回复就立刻返回（不等满 timeout）；读不到（截图失败/OCR 空）
     返回空串——这里只用来判散场/击杀，读不到不该打断技能连发。
     accept: 可选内容过滤（如争霸只收含争霸关键词的块），None 表示全收。
+    tail: 超时后额外把最后 tail 个块也拼进来。机器人对「活动已结束」的回复每轮
+    都一模一样，按文本找 pre_block 会把新一轮同文回复误当成旧块（new 为空），
+    导致永远判不到 halt；拼上最后几块兜底（2026-12-01 乱斗空刷的原因）。
     """
     if settle:
         time.sleep(settle)
@@ -3320,7 +3328,8 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
         if len(new) >= want:
             return "".join(new)
         if time.time() >= deadline:
-            return "".join(new)
+            extra = "".join(blocks[-int(tail):]) if tail else ""
+            return "".join(new) + extra
         time.sleep(0.7)
 
 
@@ -3331,6 +3340,10 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
 #   3) 副本中：打怪 + 合欢魔主当天都做完 → 立刻结束副本回双修（不再挂满 12h）。
 # 状态存 state.data["dual_dungeon"] = {"phase": "dual"|"dungeon", "started_at": ts}。
 DUAL_CYCLE_SEC = 12 * 3600
+# 2026-12-01：双修/副本状态机两个入口（dungeon_loop 600s / dungeon_close 900s）
+# 每 30 分钟会同时命中。切换后 5 分钟内不允许再次切换，避免对同一次状态切换
+# 发两遍「结束副本/双修」。
+DUNGEON_SWITCH_COOLDOWN_SEC = 300
 
 # 游戏「状态」回复实测（2026-11-25）：
 #   副本探索中 / 双修中(与【玩家255x】) / 当前未在副本中
@@ -3727,10 +3740,17 @@ def _dd_transition(state, phase, started_at, busy_enter=None):
     """写状态机状态。busy_enter=None = 沿用原值（同 phase 漂移纠正时保留）；
     phase 换了且没显式给 → 占用标记作废（进双修/正常进副本都算新一段）。"""
     dd = state.data.get("dual_dungeon") or {}
+    prev_phase = dd.get("phase")
     if busy_enter is None:
         busy_enter = bool(dd.get("busy_enter")) if phase == dd.get("phase") else False
+    changed_at = dd.get("changed_at") or 0
+    if phase != prev_phase:
+        # 只在实际换阶段时打时间戳；同 phase 的漂移纠正不重置冷却，
+        # 否则两个入口交替「纠正」会一直互相续命、永远绕不开冷却。
+        changed_at = time.time()
     state.data["dual_dungeon"] = {"phase": phase, "started_at": float(started_at),
-                                  "busy_enter": bool(busy_enter)}
+                                  "busy_enter": bool(busy_enter),
+                                  "changed_at": float(changed_at)}
     state.save()
 
 
@@ -3744,6 +3764,12 @@ def _run_dual_dungeon(cfg, win, scale, state):
     if state is None:
         return {"status": "failed", "why": "缺状态"}
     now_ts = time.time()
+    # 2026-12-01：两个入口同时命中时，只允许第一个真正切换；后一个在冷却期内
+    # 直接跳过（连「状态」都不发），避免同一分钟重复「结束副本/双修」。
+    dd = state.data.get("dual_dungeon") or {}
+    if now_ts - float(dd.get("changed_at") or 0) < DUNGEON_SWITCH_COOLDOWN_SEC:
+        return {"status": "skipped",
+                "why": "刚切换过双修/副本，%d 秒内不重复执行" % DUNGEON_SWITCH_COOLDOWN_SEC}
     obs, err = _dd_observe(cfg, win, scale)
     if obs is None:
         return {"status": "skipped", "why": err}
@@ -4383,12 +4409,22 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         # task_sent_today 计，4 次空转就把 5 次额度烧完，boss 反而没人打）。
         # 2026-12-01 用户：打到一半收到「当前没有你召唤的合欢魔主 / BOSS已超时消散」
         # → 立刻停技能、当场重新召唤接着打（旧实现记成 kill 后返回，空等下一轮
-        # 30 分钟）。重召仍占每日 cap 次额度，次数用尽走 hehuan_halt 不再召；
-        # 外层 cap+2 轮兜底，防回执异常时空转。
+        # 30 分钟）。重召仍占每日 cap 次额度，次数用尽走 hehuan_halt 不再召。
+        # 2026-12-01 二次修复：游戏一直回「当前没有你召唤的…发送【合欢魔主】召唤」
+        # 说明召唤根本没生效（多为游戏侧当天次数已用完）。gone 不计真实召唤数，
+        # cap 闸门拦不住 → 每半小时刷一轮（一轮最多 7 条）。改为：
+        #   1) 每轮任务内最多重召 1 次（不再 cap+2 连发）；
+        #   2) gone 按天计数，累计 >= GONE_BUDGET 当天直接静默，不再每半小时试；
+        #      一旦 alive（真召唤出 boss/面板在）立即清零，不影响正常日。
         if state is None:
             return {"status": "failed", "why": "缺状态"}
         today = time.strftime("%Y-%m-%d")
         cap = _hehuan_cap(cfg)
+        GONE_BUDGET = 3  # 当天允许的空回执（没有你召唤/已消散）次数
+
+        def gone_streak():
+            g = state.data.get("hehuan_gone") or {}
+            return int(g.get("n") or 0) if g.get("date") == today else 0
 
         def settle(killed, why=None, **extra):
             """收尾记账：打死清标记，还活着挂标记让下一轮继续补打。"""
@@ -4402,14 +4438,21 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                           cap=cap, why=why, **extra)
 
         def gone(reply):
-            """boss 超时消散/已不在：清标记、记 gone（不是 kill，没被击杀）。"""
+            """boss 超时消散/已不在：清标记、记 gone（不是 kill，没被击杀），并累计当天空回执数。"""
             state.data.pop("hehuan_boss_alive", None)
+            state.data["hehuan_gone"] = {"date": today, "n": gone_streak() + 1}
             state.save()
             record_ledger(cfg, "hehuan", event="gone", date=today,
                           summons=_hehuan_summons(state, today), cap=cap,
+                          gone_n=gone_streak(), gone_budget=GONE_BUDGET,
                           why="boss 已不在：%s" % (reply or "")[:40])
 
-        for _round in range(cap + 2):
+        for _round in range(2):  # 首轮 + 当场重召 1 次；不要一轮连发一串
+            if gone_streak() >= GONE_BUDGET:
+                return {"status": "skipped",
+                        "why": "今天已连续 %d 次回「没有你召唤/已消散」，召唤未生效，"
+                               "当天停发防刷屏；请检查游戏侧召唤次数，或等明日重置"
+                               % gone_streak()}
             flagged = (state.data.get("hehuan_boss_alive") or "") == today
             if not flagged:
                 if (state.data.get("hehuan_halt") or "") == today:
@@ -4427,12 +4470,15 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             alive = _hehuan_boss_alive(blob)
             if not alive and any(k in blob for k in _HEHUAN_GONE_KEYS):
                 gone(blob)
-                continue  # 2026-12-01：不等下一轮，立刻重发「合欢魔主」召唤
+                continue  # 当场重召一次；下一轮开头会检查空回执预算
             if not alive and _hehuan_refused(blob):
                 if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
                     state.data["hehuan_halt"] = today
                     state.save()
                 return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
+            # alive / 召唤成功：召唤链路是好的，清空当天的空回执计数
+            state.data["hehuan_gone"] = {"date": today, "n": 0}
+            state.save()
             if alive:
                 record_ledger(cfg, "hehuan", event="resume", date=today,
                               summons=_hehuan_summons(state, today), cap=cap, blob=(blob or "")[:200])
@@ -4484,7 +4530,9 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                 settle(False, why="10 轮未结算，挂待打标记下轮继续", skipped_cd=skipped_cd)
             return {"status": "sent", "summon_replied": True, "killed_in": killed_in,
                     "skipped_cd": skipped_cd}
-        return {"status": "skipped", "why": "连续重召超过 %d 轮仍未稳定，等下一轮" % (cap + 2)}
+        return {"status": "skipped",
+                "why": "当场重召后 boss 仍不存在（今天第 %d 次空回执），等下一轮；"
+                       "累计 %d 次后当天停发" % (gone_streak(), GONE_BUDGET)}
     if kind == "equip":
         # 装备升级：角色每升一级才发一次「批量免费一键升级#1~#10」（只花免费次数，
         # 覆盖全部 10 个槽位）。装备等级上限=角色等级；角色没升级时上限不动，跳过不发。
@@ -4575,7 +4623,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                             accept=lambda b: "当前血量" in b or "血量" in b,
                             timeout=20, changed=False)
         if not blob:
-            return {"status": "skipped", "why": "状态读不出，不买（防误花金币）"}
+            # 2026-12-01：瞬时读失败返回 failed（不占 at 时点），08:25 宽限期内重试
+            return {"status": "failed", "why": "状态读不出，不买（防误花金币）"}
         left = parse_xp_left(blob) if "双倍" in blob else None
         explicit_expired = any(k in blob for k in ("过期", "到期", "失效"))
         no_card = ("双倍" not in blob) or explicit_expired or left == 0
@@ -4584,7 +4633,7 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         if unreadable:
             why = "双倍经验卡剩余时间读不出，保守跳过"
             record(cfg, "xp_card", action="skip", why=why, blob=blob[:160])
-            return {"status": "skipped", "why": why}
+            return {"status": "failed", "why": why}
         if not no_card and left is not None and left >= threshold_min:
             h, m = divmod(left, 60)
             why = "双倍经验卡剩余%dh%dm（≥%dh阈值），无需补货" % (h, m, threshold_min // 60)
@@ -4636,6 +4685,18 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             return {"status": "skipped",
                     "why": "本轮已发（每 %d 分钟一轮），%d 秒后再发"
                            % (max(1, interval // 60), int(nxt - now))}
+        # 2026-12-01：单数点 :50 交战结束。最后一轮离 :50 不足 20 秒时，
+        # 连发 4 条 + 收回复会跨过 :50，直接不发（用户：50 分后不要再发技能）。
+        span = in_time_spans((task or {}).get("window") or [], datetime.now())
+        if span:
+            end_hhmm = span.split("-")[1]
+            end_sec = safety.parse_hhmm(end_hhmm) * 60
+            dt = datetime.now()
+            left = end_sec - (dt.hour * 3600 + dt.minute * 60 + dt.second)
+            if left <= 20:
+                return {"status": "skipped",
+                        "why": "临近 %s 收场（剩 %d 秒），本轮不发技能"
+                               % (end_hhmm, max(0, left))}
         blob = _query_reply(cfg, win, scale, "争霸技能",
                             accept=lambda b: "争霸" in b or "冷却" in b or "cd" in b.lower() or "可用" in b,
                             timeout=20, changed=False)
@@ -5003,7 +5064,10 @@ JIUZHOU_CMD = {
 # 乱斗（用户 2026-11-22）：技能跟世界boss/争霸同一套 a/q/w/e，每轮轮流各打一次。
 LUANDOU_SKILLS = ("a", "q", "w", "e")
 RE_LUANDOU_STOP = re.compile(
-    r"(没有进行中的乱斗|乱斗(?:已|尚未)结束|乱斗已结束|未报名|尚未报名|已被淘汰|你已阵亡|不在乱斗)"
+    # 只在「确实没得打」时停：不能匹配「乱斗已开始/尚未开始/尚未结束」，
+    # 否则开场那一秒的回执会把当天乱斗直接判死。
+    r"(没有进行中的\s*乱斗|乱斗(?:已)?结束|乱斗不存在|"
+    r"未报名|尚未报名|已被淘汰|你已阵亡|不在乱斗)"
 )
 
 
@@ -5073,7 +5137,7 @@ def _run_luandou(cfg, win, scale, state):
     cmds = ["乱斗#%s" % s for s in ready]
     pre = _pre_sky_block(cfg, win)
     sends = _burst_send(cfg, win, scale, cmds)
-    blob = _collect_burst_replies(cfg, win, pre, want=len(cmds))
+    blob = _collect_burst_replies(cfg, win, pre, want=len(cmds), tail=3)
     _mark_skill_cd(state, cfg, ready, kind="luandou")
     fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(ready, sends)]
 
@@ -5812,6 +5876,10 @@ def _run_lunhui_boss(cfg, win, scale, state, task=None):
     w = parse_wealth(wealth_blob or "")
     stones = int(w.get("轮回石") or 0)
     record_ledger(cfg, ledger, event="wealth", parsed=w, day=day)
+    if not wealth_blob:
+        # 2026-12-01：财富读不出时不能按「0 轮回石」收尾——finish 会写 done_day，
+        # 一次 OCR 失败就把当天整条流水线作废。返回 failed，宽限期内重试。
+        return {"status": "failed", "why": "财富读不出，本轮不召唤（宽限期内重试）"}
     if _stopped():
         return {"status": "stopped", "why": "已点停止"}
 
@@ -6679,8 +6747,13 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             record(cfg, "act_failed", task=name, reason=str(exc), shot=path)
             return {"task": name, "status": "failed", "why": str(exc), "shot": path}
         # routine 返回 skipped（如打怪不在副本被拦）只记冷却不烧 daily_max 配额
-        state.mark_fired(name, count=(str(out.get("status")) != "skipped"))
-        state.consume_slot(task)  # at 任务发送成功后占掉这个时点，同一分钟不再重发
+        status = str(out.get("status") or "")
+        state.mark_fired(name, count=(status not in ("skipped", "failed")))
+        # 2026-12-01：只有真正执行/确定了结果才占掉 at 时点。failed = 瞬时失败
+        # （OCR 读不出、会话校验失败），不消耗时点，让宽限期内的下一 tick 重试；
+        # 否则 08:25 一次「状态」读不出，当天的经验卡补货就永久丢了。
+        if status != "failed":
+            state.consume_slot(task)  # at 任务发送成功后占掉这个时点，同一分钟不再重发
         path = snapshot(cfg, win, "after-" + name)
         record(cfg, "routine", task=name, routine=task["routine"], shot=path, **out)
         return {"task": name, "status": "sent", "routine": task["routine"], "shot": path, **out}
