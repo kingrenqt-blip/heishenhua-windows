@@ -4381,50 +4381,17 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         # → 不重新召唤，直接开打；只有真·召唤失败才跳过。
         # 另外「今日召唤次数」只数真实召唤成功，查面板/补打不占额度（旧实现拿
         # task_sent_today 计，4 次空转就把 5 次额度烧完，boss 反而没人打）。
+        # 2026-12-01 用户：打到一半收到「当前没有你召唤的合欢魔主 / BOSS已超时消散」
+        # → 立刻停技能、当场重新召唤接着打（旧实现记成 kill 后返回，空等下一轮
+        # 30 分钟）。重召仍占每日 cap 次额度，次数用尽走 hehuan_halt 不再召；
+        # 外层 cap+2 轮兜底，防回执异常时空转。
         if state is None:
             return {"status": "failed", "why": "缺状态"}
         today = time.strftime("%Y-%m-%d")
         cap = _hehuan_cap(cfg)
-        flagged = (state.data.get("hehuan_boss_alive") or "") == today
-        if not flagged:
-            if (state.data.get("hehuan_halt") or "") == today:
-                return {"status": "skipped", "why": "今日召唤次数已用尽，等明日 0 点重置"}
-            have = _hehuan_summons(state, today)
-            if have >= cap:
-                return {"status": "skipped", "why": "今日已召唤 %d/%d 次，无待打 boss" % (have, cap)}
-        blob = _query_reply(
-            cfg, win, scale, "合欢魔主",
-            accept=lambda b: any(k in b for k in ("合欢", "召唤", "魔主", "已召唤", "已存在", "BOSS", "boss")),
-        )
-        if not blob:
-            # 召唤回复读不出：不知道有没有 boss，宁可不打（空打=刷屏报错）
-            return {"status": "skipped", "why": "召唤回复读不出，跳过本轮攻击"}
-        alive = _hehuan_boss_alive(blob)
-        if not alive and any(k in blob for k in _HEHUAN_GONE_KEYS):
-            state.data.pop("hehuan_boss_alive", None)
-            state.save()
-            return {"status": "skipped", "why": "我的 boss 已不在（%s）" % blob[:30]}
-        if not alive and _hehuan_refused(blob):
-            if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
-                state.data["hehuan_halt"] = today
-                state.save()
-            return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
-        if alive:
-            record_ledger(cfg, "hehuan", event="resume", date=today,
-                          summons=_hehuan_summons(state, today), cap=cap, blob=(blob or "")[:200])
-            # 补打轮次也刷一次共享库：次数不变，但 updated_at 会动，控制台能看出
-            # 这台在打收尾（不是卡住）
-            _sync_counter(cfg, state, name="hehuan_mozhu")
-        else:
-            n = _hehuan_bump(state, today)
-            state.save()
-            record_ledger(cfg, "hehuan", event="summon", date=today,
-                          summons=n, cap=cap, blob=(blob or "")[:200])
-            # 召唤成功立刻入库（技能循环可能要打十几轮，别等整轮结束才计数）
-            _sync_counter(cfg, state, name="hehuan_mozhu")
 
         def settle(killed, why=None, **extra):
-            """收尾记账：打死/消失了清标记，还活着挂标记让下一轮继续补打。"""
+            """收尾记账：打死清标记，还活着挂标记让下一轮继续补打。"""
             if killed:
                 state.data.pop("hehuan_boss_alive", None)
             else:
@@ -4434,39 +4401,90 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                           date=today, summons=_hehuan_summons(state, today),
                           cap=cap, why=why, **extra)
 
-        killed_in = None
-        silent = 0
-        skipped_cd = []
-        for i in range(10):
-            skill_key = "a" if i % 2 == 0 else "q"
-            skill = "合欢#%s" % skill_key
-            reply = _query_reply(cfg, win, scale, skill, accept=lambda b: True, timeout=15)
-            if not reply:
-                silent += 1
-                if silent >= 2:
-                    settle(False, why="连续两次读不到攻击回复，停止")
-                    return {"status": "sent", "summon_replied": True, "killed_in": None,
-                            "why": "连续两次读不到攻击回复，停止"}
-                continue
+        def gone(reply):
+            """boss 超时消散/已不在：清标记、记 gone（不是 kill，没被击杀）。"""
+            state.data.pop("hehuan_boss_alive", None)
+            state.save()
+            record_ledger(cfg, "hehuan", event="gone", date=today,
+                          summons=_hehuan_summons(state, today), cap=cap,
+                          why="boss 已不在：%s" % (reply or "")[:40])
+
+        for _round in range(cap + 2):
+            flagged = (state.data.get("hehuan_boss_alive") or "") == today
+            if not flagged:
+                if (state.data.get("hehuan_halt") or "") == today:
+                    return {"status": "skipped", "why": "今日召唤次数已用尽，等明日 0 点重置"}
+                have = _hehuan_summons(state, today)
+                if have >= cap:
+                    return {"status": "skipped", "why": "今日已召唤 %d/%d 次，无待打 boss" % (have, cap)}
+            blob = _query_reply(
+                cfg, win, scale, "合欢魔主",
+                accept=lambda b: any(k in b for k in ("合欢", "召唤", "魔主", "已召唤", "已存在", "BOSS", "boss")),
+            )
+            if not blob:
+                # 召唤回复读不出：不知道有没有 boss，宁可不打（空打=刷屏报错）
+                return {"status": "skipped", "why": "召唤回复读不出，跳过本轮攻击"}
+            alive = _hehuan_boss_alive(blob)
+            if not alive and any(k in blob for k in _HEHUAN_GONE_KEYS):
+                gone(blob)
+                continue  # 2026-12-01：不等下一轮，立刻重发「合欢魔主」召唤
+            if not alive and _hehuan_refused(blob):
+                if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
+                    state.data["hehuan_halt"] = today
+                    state.save()
+                return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
+            if alive:
+                record_ledger(cfg, "hehuan", event="resume", date=today,
+                              summons=_hehuan_summons(state, today), cap=cap, blob=(blob or "")[:200])
+                # 补打轮次也刷一次共享库：次数不变，但 updated_at 会动，控制台能看出
+                # 这台在打收尾（不是卡住）
+                _sync_counter(cfg, state, name="hehuan_mozhu")
+            else:
+                n = _hehuan_bump(state, today)
+                state.save()
+                record_ledger(cfg, "hehuan", event="summon", date=today,
+                              summons=n, cap=cap, blob=(blob or "")[:200])
+                # 召唤成功立刻入库（技能循环可能要打十几轮，别等整轮结束才计数）
+                _sync_counter(cfg, state, name="hehuan_mozhu")
+
+            killed_in = None
             silent = 0
-            if any(k in reply for k in ("结算", "击杀", "奖励", "掉落", "结束")):
-                killed_in = i + 1
-                settle(True, killed_in=killed_in, skipped_cd=skipped_cd)
-                break
-            if "没有你召唤" in reply or "消散" in reply:
-                settle(True, why="boss 已不在", killed_in=None)
-                return {"status": "sent", "summon_replied": True, "killed_in": None,
-                        "why": "boss 已不在（%s），停止攻击" % reply[:30]}
-            # 2026-11-23 用户：技能回复带 cd: 字样=该技能冷却中不可用，轮流发另一个，
-            # 不把「技能还没冷却好」当成沉默/失败。用 BOSS_SKILLS 的技能名做匹配，
-            # 兼容面板格式（【神威斩】cd:00:26:44）和裸 cd 字样。
-            if _reply_skill_cooling(reply, skill_key):
-                skipped_cd.append(skill_key)
-                continue
-        if killed_in is None:
-            settle(False, why="10 轮未结算，挂待打标记下轮继续", skipped_cd=skipped_cd)
-        return {"status": "sent", "summon_replied": True, "killed_in": killed_in,
-                "skipped_cd": skipped_cd}
+            skipped_cd = []
+            resummon = False
+            for i in range(10):
+                skill_key = "a" if i % 2 == 0 else "q"
+                skill = "合欢#%s" % skill_key
+                reply = _query_reply(cfg, win, scale, skill, accept=lambda b: True, timeout=15)
+                if not reply:
+                    silent += 1
+                    if silent >= 2:
+                        settle(False, why="连续两次读不到攻击回复，停止")
+                        return {"status": "sent", "summon_replied": True, "killed_in": None,
+                                "why": "连续两次读不到攻击回复，停止"}
+                    continue
+                silent = 0
+                if any(k in reply for k in ("结算", "击杀", "奖励", "掉落", "结束")):
+                    killed_in = i + 1
+                    settle(True, killed_in=killed_in, skipped_cd=skipped_cd)
+                    break
+                if "没有你召唤" in reply or "消散" in reply:
+                    # 2026-12-01：停技能，清标记记 gone，跳出攻击循环由外层立刻重召
+                    gone(reply)
+                    resummon = True
+                    break
+                # 2026-11-23 用户：技能回复带 cd: 字样=该技能冷却中不可用，轮流发另一个，
+                # 不把「技能还没冷却好」当成沉默/失败。用 BOSS_SKILLS 的技能名做匹配，
+                # 兼容面板格式（【神威斩】cd:00:26:44）和裸 cd 字样。
+                if _reply_skill_cooling(reply, skill_key):
+                    skipped_cd.append(skill_key)
+                    continue
+            if resummon:
+                continue  # boss 消散 → 当场重召接着打；当天 cap 次用尽后上面会拦截
+            if killed_in is None:
+                settle(False, why="10 轮未结算，挂待打标记下轮继续", skipped_cd=skipped_cd)
+            return {"status": "sent", "summon_replied": True, "killed_in": killed_in,
+                    "skipped_cd": skipped_cd}
+        return {"status": "skipped", "why": "连续重召超过 %d 轮仍未稳定，等下一轮" % (cap + 2)}
     if kind == "equip":
         # 装备升级：角色每升一级才发一次「批量免费一键升级#1~#10」（只花免费次数，
         # 覆盖全部 10 个槽位）。装备等级上限=角色等级；角色没升级时上限不动，跳过不发。
