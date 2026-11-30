@@ -178,6 +178,11 @@ def _accept_resource(b):
 
 
 def _accept_battle(b):
+    # 2026-12-01 用户：「❌ 秘境战斗未结束。发送【秘境#a/q/w/e】出手，或【秘境逃跑】」
+    # 也是战斗回执（战斗还在继续、游戏催你出手），必须接受并交给 fight 继续放技能；
+    # 旧逻辑不认它 → send_wait 超时 → 连算 3 次 miss → 静默 2 分钟，秘境技能停发。
+    if "秘境战斗未结束" in b or "请先完成秘境" in b:
+        return True
     return any(k in b for k in ("造成", "敌方剩余", "战斗胜利", "你击败了", "倒下了", "镇魂之战", "气血", "反击"))
 
 
@@ -1715,6 +1720,12 @@ class Mission:
                 new = self.reply_blob()
                 if not new or not accept(new):
                     continue
+                # 2026-12-01：「秘境战斗未结束…出手」每次都一字不差，new != pre 会把它
+                # 当没回复一直等到超时。它本身就是「战斗还在、请出手」的指令性回执，
+                # 对秘境技能指令直接返回（同文也认），交给 fight 继续放技能。
+                if text.startswith("秘境#") and (
+                        "秘境战斗未结束" in new or "请先完成秘境" in new):
+                    return new
                 if new != pre:
                     return new
                 # 与上次逐字相同：先记着，给机器人留够回复时间再用它
@@ -2346,6 +2357,11 @@ class Mission:
                     return None
                 continue
             misses = 0
+            # 2026-12-01 用户：「秘境战斗未结束。发送【秘境#a/q/w/e】出手」= 战斗还在
+            # 继续，要接着放技能：不计 miss、不静默、不退出，直接进入下一击。
+            # 仍在 for range(max_hits) 内，不会无限刷。
+            if "秘境战斗未结束" in b or "请先完成秘境" in b:
+                continue
             if _battle_dead(b):
                 self.data["dead"] = True
                 self.data["dead_at"] = time.time()

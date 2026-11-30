@@ -3736,13 +3736,17 @@ def _dd_state(state, now_ts=None):
     return dd
 
 
-def _dd_transition(state, phase, started_at, busy_enter=None):
+def _dd_transition(state, phase, started_at, busy_enter=None, busy_dual_tried=None):
     """写状态机状态。busy_enter=None = 沿用原值（同 phase 漂移纠正时保留）；
-    phase 换了且没显式给 → 占用标记作废（进双修/正常进副本都算新一段）。"""
+    phase 换了且没显式给 → 占用标记作废（进双修/正常进副本都算新一段）。
+    busy_dual_tried：这段挂机档里「任务做完后已试过双修但被拒」——只试一次，
+    防「做完→结束副本→双修被拒→再进副本」死循环；沿用规则同 busy_enter。"""
     dd = state.data.get("dual_dungeon") or {}
     prev_phase = dd.get("phase")
     if busy_enter is None:
         busy_enter = bool(dd.get("busy_enter")) if phase == dd.get("phase") else False
+    if busy_dual_tried is None:
+        busy_dual_tried = bool(dd.get("busy_dual_tried")) if phase == prev_phase else False
     changed_at = dd.get("changed_at") or 0
     if phase != prev_phase:
         # 只在实际换阶段时打时间戳；同 phase 的漂移纠正不重置冷却，
@@ -3750,6 +3754,7 @@ def _dd_transition(state, phase, started_at, busy_enter=None):
         changed_at = time.time()
     state.data["dual_dungeon"] = {"phase": phase, "started_at": float(started_at),
                                   "busy_enter": bool(busy_enter),
+                                  "busy_dual_tried": bool(busy_dual_tried),
                                   "changed_at": float(changed_at)}
     state.save()
 
@@ -3795,10 +3800,10 @@ def _run_dual_dungeon(cfg, win, scale, state):
             _send_plain(cfg, win, scale, "开始副本"),
             _send_plain(cfg, win, scale, "进入副本#%d" % layer),
         ]
-        _dd_transition(state, "dungeon", now_ts, busy_enter=True)
+        _dd_transition(state, "dungeon", now_ts, busy_enter=True, busy_dual_tried=False)
         return {"status": "sent", "phase": "dungeon", "level": level,
                 "layer": layer, "steps": steps,
-                "why": "双修被拒（正在副本中），转入副本挂机，满 12h 再回双修"}
+                "why": "双修被拒（正在副本中），转入副本挂机；打怪+合欢做完就结束副本回双修"}
 
     started, drifted = _dd_sync_observation(state, obs, now_ts)
     elapsed = obs["minutes"] * 60 if obs["minutes"] is not None else now_ts - started
@@ -3810,12 +3815,22 @@ def _run_dual_dungeon(cfg, win, scale, state):
 
     if mode == "dungeon":
         # 原来只有打怪+合欢都做完才收尾；现在满 12h 也必须结束副本（用户 2026-11-25）。
-        # 2026-11-30 追加：这段副本是「双修被拒」转进来的挂机档（busy_enter），
-        # 必须挂满 12h 才收尾——打怪/合欢做完就回双修只会再被拒、7 分钟一循环。
-        if (state.data.get("dual_dungeon") or {}).get("busy_enter") and not full:
-            return {"status": "skipped",
-                    "why": "双修被拒转入的副本挂机中 %.1f/12h，满 12h 再试双修%s" % (
-                        hours, drift_note)}
+        # 2026-12-01 用户改规则：双修被拒转入的副本挂机，照常检查打怪+合欢，
+        # 当天都做完就结束副本回双修（不再一律挂满 12h）。
+        # 防死循环：收尾时双修再被拒会记 busy_dual_tried=True，这段挂机之后只在
+        # 满 12h 才再试双修，不会「做完→双修被拒→再进副本→又做完」地空转。
+        dd_now = state.data.get("dual_dungeon") or {}
+        if dd_now.get("busy_enter") and not full:
+            if not (d_done and h_done):
+                return {"status": "skipped",
+                        "why": "双修被拒转入的副本挂机中 %.1f/12h，打怪%s/合欢%s 未都做完，继续挂%s" % (
+                            hours, "已完" if d_done else "未完",
+                            "已完" if h_done else "未完", drift_note)}
+            if dd_now.get("busy_dual_tried"):
+                return {"status": "skipped",
+                        "why": "任务做完后已试过双修仍被占用，这段副本挂满 12h 再试（%.1f/12h）%s"
+                               % (hours, drift_note)}
+            # 打怪+合欢都做完且还没试过双修 → 放行到下面收尾：结束副本→双修
         if not (full or (d_done and h_done)):
             return {"status": "skipped",
                     "why": "副本中 %.1f/12h，打怪%s/合欢%s 未都做完%s" % (
@@ -3854,10 +3869,10 @@ def _run_dual_dungeon(cfg, win, scale, state):
                 _send_plain(cfg, win, scale, "开始副本"),
                 _send_plain(cfg, win, scale, "进入副本#%d" % layer),
             ]
-            _dd_transition(state, "dungeon", now_ts, busy_enter=True)
+            _dd_transition(state, "dungeon", now_ts, busy_enter=True, busy_dual_tried=True)
             return {"status": "sent", "phase": "dungeon", "level": level,
                     "layer": layer, "steps": steps,
-                    "why": "收尾双修被拒（正在副本中），转入副本挂机" + drift_note}
+                    "why": "收尾双修被拒（正在副本中），转入副本挂机，这段挂满 12h 再试" + drift_note}
         _dd_transition(state, "dual", now_ts)
         reason = "副本满 12h 且打怪已做完，结束副本回双修" if full else "打怪+合欢做完，结束副本回双修"
         return {"status": "sent", "phase": "dual", "steps": steps,
@@ -3897,10 +3912,10 @@ def _run_dual_dungeon(cfg, win, scale, state):
             _send_plain(cfg, win, scale, "开始副本"),
             _send_plain(cfg, win, scale, "进入副本#%d" % layer),
         ]
-        _dd_transition(state, "dungeon", now_ts, busy_enter=True)
+        _dd_transition(state, "dungeon", now_ts, busy_enter=True, busy_dual_tried=True)
         return {"status": "sent", "phase": "dungeon", "level": level,
                 "layer": layer, "steps": steps,
-                "why": "重开双修被拒（正在副本中），转入副本挂机" + drift_note}
+                "why": "重开双修被拒（正在副本中），转入副本挂机，这段挂满 12h 再试" + drift_note}
     _dd_transition(state, "dual", now_ts)
     return {"status": "sent", "phase": "dual", "steps": steps,
             "why": "双修满 12h 且打怪已做完，再双修" + drift_note}
