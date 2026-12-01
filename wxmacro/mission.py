@@ -919,7 +919,20 @@ def _looks_like_reply(block):
 
 
 def _reply_block_info(lines, mentions=None, from_names=None):
-    """(回复正文, 被跳过的别人的称呼)。第二个值只用于日志诊断。"""
+    """(回复正文, 被跳过的别人的称呼)。第二个值只用于日志诊断。
+
+    2026-12-01 重写 fallback 顺序：reply_from（机器人昵称子串匹配）比 reply_mentions
+    （我的群昵称）更可靠 —— 因为机器人昵称是硬锚点（配置的 from_names 必须是独有的），
+    而 reply_mentions 很容易配错或漏配（见之前的 @sky vs @龙霸天徒弟 king 问题）。
+
+    识别优先级（从严格到宽松）：
+      1) owner=mine/unknown —— reply_mentions 配得准，@ 到我了
+      2) named=True 且无 mention —— 机器人没 @ 任何人的气泡回复
+      3) named=True 不管 owner —— reply_from 命中过就是机器人发的，
+         即使 mention 被判 other（reply_mentions 配错的典型场景）
+      4) orphan 块 —— 左侧孤立文字（事件卡、无昵称无 @ 的游戏卡）
+      5) 全空
+    """
     if not lines:
         return "", ""
     blocks = _reply_blocks(lines, mentions, from_names)
@@ -936,10 +949,15 @@ def _reply_block_info(lines, mentions=None, from_names=None):
         ok = [b for b in blocks
               if b["named"] and not b["mention"] and _looks_like_reply(b)]
     if not ok:
-        # 2026-12-01 fallback：所有 from_names 块都被判成 other 或根本没有时，
-        # 说明① reply_mentions 配错（机器人 @ 的昵称不在列表里），或②机器人
-        # 压根没 @ 任何人（事件卡）。此时 orphan 块里有游戏状态卡文字，读它来
-        # 让秘境至少能从卡片解析界域/地点/探索次数等核心状态，不至于完全瞎转。
+        # 2026-12-01 named 兜底：reply_from 命中（机器人昵称子串匹配）是比
+        # reply_mentions 更硬的锚点。只要 from_names 命中过就是机器人发的，
+        # 即使 mention 被判 other（reply_mentions 配错、OCR 读错、或机器人
+        # @ 了我的完整昵称但我们只配了缩写）。
+        named = [b for b in blocks if b["named"] and _looks_like_reply(b)]
+        if named:
+            return "".join(ocr.normalize(t) for t in named[-1]["parts"]), "named-fallback"
+    if not ok:
+        # 事件卡兜底：左侧孤立文字（无机器人昵称、无 @、纯游戏画的卡）
         orphans = [b for b in blocks if b["owner"] == "orphan" and _looks_like_reply(b)]
         if orphans:
             return "".join(ocr.normalize(t) for t in orphans[-1]["parts"]), "orphan-fallback"
