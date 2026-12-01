@@ -855,6 +855,12 @@ def _reply_blocks(lines, mentions=None, from_names=None):
 
     右侧（x > 0.55*宽）是自己发的指令气泡：既是块尾也是扫描终点，永不算回复。
     没配 reply_mentions 时用 DEFAULT_MENTIONS 判「谁是我」（只为挑块，不做剔除）。
+
+    2026-12-01：左侧区域还有游戏发的事件卡（不是微信消息气泡、没有机器人昵称行、
+    没有 @ 锚点），里面有界域/地点/探索次数/任务等核心状态（截图里的「九尾狐外秘境」
+    「妖王城(10)」「本地探索:3/3」就是这种卡）。旧逻辑 cur=None 时直接跳过，导致
+    卡片整块丢失 → reply_blob 为空 → 秘境流程瞎转。
+    现在把 cur=None 的左侧孤立文字也收集成 owner="orphan" 的块，供上层 fallback。
     """
     w = max((l.x + l.w) for l in lines) or 1
     left = 0.55 * w
@@ -862,14 +868,25 @@ def _reply_blocks(lines, mentions=None, from_names=None):
     names = tuple(mentions or DEFAULT_MENTIONS)
     blocks = []
     cur = None
+    orphan_parts = []
     for l in lines:
         if l.x > left:
             cur = None                      # 右侧气泡截断当前块
+            # orphan 遇到右侧气泡也该断 —— 卡片和自己发的气泡在视觉上也不是同一块
+            if orphan_parts:
+                blocks.append({"parts": orphan_parts, "owner": "orphan",
+                               "named": False, "mention": ""})
+                orphan_parts = []
             continue
         txt = l.text.strip()
         if from_names and any(n in l.text for n in from_names):
             cur = {"parts": [], "owner": None, "named": True, "mention": ""}
             blocks.append(cur)
+            # orphan 遇到新气泡块也断（先 orphan 块，再气泡块）
+            if orphan_parts:
+                blocks.append({"parts": orphan_parts, "owner": "orphan",
+                               "named": False, "mention": ""})
+                orphan_parts = []
             continue
         if txt.startswith("@"):
             verdict, name = _mention_verdict(txt, names)
@@ -879,9 +896,19 @@ def _reply_blocks(lines, mentions=None, from_names=None):
                 continue
             cur = {"parts": [txt], "owner": verdict, "named": False, "mention": txt}
             blocks.append(cur)
+            if orphan_parts:
+                blocks.append({"parts": orphan_parts, "owner": "orphan",
+                               "named": False, "mention": ""})
+                orphan_parts = []
             continue
         if cur is not None:
             cur["parts"].append(l.text)
+        else:
+            # 左侧孤立文字行 —— 很可能是游戏事件卡
+            orphan_parts.append(l.text)
+    if orphan_parts:
+        blocks.append({"parts": orphan_parts, "owner": "orphan",
+                       "named": False, "mention": ""})
     return blocks
 
 
@@ -908,6 +935,14 @@ def _reply_block_info(lines, mentions=None, from_names=None):
         # 机器人不 @ 人的块（没 mention 行）仍可认，别因为没 @ 就全读空
         ok = [b for b in blocks
               if b["named"] and not b["mention"] and _looks_like_reply(b)]
+    if not ok:
+        # 2026-12-01 fallback：所有 from_names 块都被判成 other 或根本没有时，
+        # 说明① reply_mentions 配错（机器人 @ 的昵称不在列表里），或②机器人
+        # 压根没 @ 任何人（事件卡）。此时 orphan 块里有游戏状态卡文字，读它来
+        # 让秘境至少能从卡片解析界域/地点/探索次数等核心状态，不至于完全瞎转。
+        orphans = [b for b in blocks if b["owner"] == "orphan" and _looks_like_reply(b)]
+        if orphans:
+            return "".join(ocr.normalize(t) for t in orphans[-1]["parts"]), "orphan-fallback"
     if not ok:
         other = [b for b in blocks if b["owner"] == "other"]
         return "", (other[-1]["mention"] if other else "")

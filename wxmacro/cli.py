@@ -287,17 +287,38 @@ def build_parser():
     return p
 
 
+def _open_out(out):
+    """打开落盘文件；指定位置写不了（共享目录只读等）就退回当前目录。
+
+    写文件失败绝不能影响自检本身：doctor 的价值是拿到数据，退化成只打印也比
+    直接抛异常好。返回 (fh, 实际路径)，都失败返回 (None, "")。
+    """
+    cands = [out]
+    fallback = os.path.join(os.getcwd(), os.path.basename(out))
+    if os.path.abspath(fallback) != os.path.abspath(out):
+        cands.append(fallback)
+    last = None
+    for cand in cands:
+        try:
+            path = os.path.abspath(cand)
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            return open(path, "w", encoding="utf-8"), path
+        except OSError as exc:
+            last = exc
+    print("[warn] 输出文件写不了（%s），本次只打印到控制台" % last)
+    return None, ""
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     out = getattr(args, "out", None)
-    path = os.path.abspath(out) if out else ""
-    old, fh = sys.stdout, None
-    if path:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fh = open(path, "w", encoding="utf-8")
-        sys.stdout = _Tee(old, fh)
+    old, fh, path = sys.stdout, None, ""
+    if out:
+        fh, path = _open_out(out)
+        if fh is not None:
+            sys.stdout = _Tee(old, fh)
     rc = 0
     try:
         args.func(args)
