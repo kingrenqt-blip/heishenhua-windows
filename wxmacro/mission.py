@@ -939,9 +939,14 @@ def _reply_block_info(lines, mentions=None, from_names=None):
     if not blocks:
         return "", ""
     if not mentions:
-        # 没配「我的称呼」：分不出谁是谁，退回旧行为 —— 先认 @sky，没有就收最后一块
+        # 没配「我的称呼」：分不出谁是谁，退回旧行为 —— 先认 @sky，没有就收最后一块。
+        # orphan 是 2026-12-01 新增的兜底块，没有「我的称呼」时无法确认归属，
+        # 不参与这里的「随便收最后一块」，保持旧语义（读不到就不当回复）。
         mine = [b for b in blocks if b["owner"] == "mine"]
-        pick = mine[-1] if mine else blocks[-1]
+        rest = [b for b in blocks if b["owner"] != "orphan"]
+        if not mine and not rest:
+            return "", ""
+        pick = mine[-1] if mine else rest[-1]
         return "".join(ocr.normalize(t) for t in pick["parts"]), ""
     ok = [b for b in blocks if b["owner"] in ("mine", "unknown")]
     if not ok:
@@ -950,15 +955,20 @@ def _reply_block_info(lines, mentions=None, from_names=None):
               if b["named"] and not b["mention"] and _looks_like_reply(b)]
     if not ok:
         # 2026-12-01 named 兜底：reply_from 命中（机器人昵称子串匹配）是比
-        # reply_mentions 更硬的锚点。只要 from_names 命中过就是机器人发的，
-        # 即使 mention 被判 other（reply_mentions 配错、OCR 读错、或机器人
-        # @ 了我的完整昵称但我们只配了缩写）。
-        named = [b for b in blocks if b["named"] and _looks_like_reply(b)]
+        # reply_mentions 更硬的锚点。只救「没判出是谁」（owner=None/unknown）的块；
+        # 明确 @ 了别人（owner=other）的块不能收 —— 机器人给每个玩家都回面板，
+        # 把我们自己那条没到时，会把好运气的神界面板读成自己的（界域跑错）。
+        named = [b for b in blocks
+                 if b["named"] and b["owner"] != "other" and _looks_like_reply(b)]
         if named:
             return "".join(ocr.normalize(t) for t in named[-1]["parts"]), "named-fallback"
     if not ok:
-        # 事件卡兜底：左侧孤立文字（无机器人昵称、无 @、纯游戏画的卡）
-        orphans = [b for b in blocks if b["owner"] == "orphan" and _looks_like_reply(b)]
+        # 事件卡兜底：左侧孤立文字（无机器人昵称、无 @、纯游戏画的卡）。
+        # 只认带数字的卡（探索 0/3、妖王城(10)…）：纯文字片段多是标题栏/UI，
+        # 误收会把聊天区其它文字当状态。
+        orphans = [b for b in blocks
+                   if b["owner"] == "orphan" and _looks_like_reply(b)
+                   and any(ch.isdigit() for ch in "".join(b["parts"]))]
         if orphans:
             return "".join(ocr.normalize(t) for t in orphans[-1]["parts"]), "orphan-fallback"
     if not ok:
