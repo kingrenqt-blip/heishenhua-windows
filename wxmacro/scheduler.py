@@ -5563,6 +5563,60 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                       steps=data.get("steps"), day=day)
         return {"status": status, "why": reason, "floor": data.get("floor")}
 
+    ex_max = int(sec.get("exchange_daily_max", 1) or 0)
+    ex_done = int(data.get("exchange_day_count") or 0) if data.get("exchange_day") == day else 0
+
+    def _refill_token():
+        """2026-12-02 用户：摘星令不足时补令再继续——
+        背包查令 → 0 就发「财富」看轮回石 → 有石发「兑换#1」+「确认兑换」
+        （到账 15 个）→ 复核背包。补到返回 True，没石/兑换失败返回 False。
+        """
+        nonlocal ex_done
+        bag = _query_reply(cfg, win, scale, status_cmd,
+                           accept=lambda b: any(k in b for k in
+                                                ("摘星", "背包", "物品", "未找到", "没有")),
+                           timeout=20, changed=False)
+        prog = parse_zhaixing_progress(bag or "")
+        if (prog.get("token") or 0) > 0:
+            return True
+        if not sec.get("exchange_cmd") or ex_done >= ex_max:
+            return False
+        wealth = _query_reply(cfg, win, scale, sec.get("wealth_cmd") or "财富",
+                              accept=lambda b: "轮回石" in b or "财富" in b,
+                              timeout=20, changed=False)
+        stones = parse_wealth(wealth or "").get("轮回石")
+        if stones is None or stones <= 0:
+            return False
+        tokens = (exchange_zhaixing_token(cfg, win, scale, sec, ledger, day,
+                                          bag_cmd=status_cmd, source="tower-refill")
+                  or {}).get("tokens")
+        if (tokens or 0) <= 0:
+            return False
+        ex_done += 1
+        data["exchange_day"] = day
+        data["exchange_day_count"] = ex_done
+        state.save()
+        return True
+
+    def _enter_with_refill(cmd, event):
+        """发进入指令；回执「摘星令不足」时先补令再重试一次，仍不足才交调用方停手。"""
+        blob = _query_reply(cfg, win, scale, cmd,
+                            accept=lambda b: any(k in b for k in
+                                                 ("摘星", "第", "层", "轮回石", "摘星令")),
+                            timeout=25)
+        info = parse_zhaixing_tower(blob or "")
+        if use_token and info["token_short"] and _refill_token():
+            record_ledger(cfg, ledger, event="tower_token_refill", command=cmd,
+                          blob=(blob or "")[:160], day=day)
+            blob = _query_reply(cfg, win, scale, cmd,
+                                accept=lambda b: any(k in b for k in
+                                                     ("摘星", "第", "层", "轮回石", "摘星令")),
+                                timeout=25)
+            info = parse_zhaixing_tower(blob or "")
+        record_ledger(cfg, ledger, event=event, command=cmd, parsed=info,
+                      blob=(blob or "")[:300], day=day)
+        return blob, info
+
     if data.get("done_day") == day:
         return {"status": "skipped",
                 "why": "今日摘星楼已收工：%s" % (data.get("done_reason") or "")}
@@ -5694,17 +5748,12 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     if data.get("entered_day") != day:
         # 用令进（use_token）时绝不退回「进入#摘星楼」：没令就是做不了
         cmd = token_cmd if use_token else enter_cmd
-        blob = _query_reply(cfg, win, scale, cmd,
-                            accept=lambda b: any(k in b for k in ("摘星", "第", "层", "轮回石", "摘星令")),
-                            timeout=25)
-        info = parse_zhaixing_tower(blob or "")
-        record_ledger(cfg, ledger, event="tower_enter", command=cmd, parsed=info,
-                      blob=(blob or "")[:300], day=day)
+        blob, info = _enter_with_refill(cmd, "tower_enter")
         if not blob:
             return {"status": "sent-unconfirmed", "command": cmd,
                     "why": "进入回复读不出，下轮再试（已确认发送才记账）"}
         if use_token and info["token_short"]:
-            # 回执说令不够 = 这轮做不了；不花轮回石、也不判死一整天
+            # 已试过补令仍不够：不花轮回石、也不判死一整天（下轮有令再来）
             data["token_short_day"] = day
             data["token_short_why"] = (blob or "").strip()[:60]
             state.save()
@@ -5766,12 +5815,7 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         # 已在上面记成 5，绝不能走 cleared 分支再 +1 成 6）。正确动作：立刻重发
         # 进入指令进这一层；若重发后仍读成 need_enter，说明进不去，停手别刷屏。
         if info["need_enter"]:
-            nxt = _query_reply(cfg, win, scale, next_cmd,
-                               accept=lambda b: any(k in b for k in ("摘星", "第", "层")),
-                               timeout=25)
-            ninfo = parse_zhaixing_tower(nxt or "")
-            record_ledger(cfg, ledger, event="tower_reenter", command=next_cmd,
-                          parsed=ninfo, blob=(nxt or "")[:300], day=day)
+            nxt, ninfo = _enter_with_refill(next_cmd, "tower_reenter")
             if not nxt:
                 return finish("进第 %s 层无回复，停在上一层" % (data.get("floor") or "?"),
                               status="sent-unconfirmed")
@@ -5813,13 +5857,9 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
             if attr_gate_on and safe_floor is not None and data["floor"] > safe_floor:
                 return finish("属性斩杀线：当前属性最高安全到第 %d 层，第 %d 层不进"
                               "（避免阵亡封今日进度）" % (safe_floor, data["floor"]))
-            # 进下一层：原文没给单独的「下一层」指令，按「再次进入」续层
-            nxt = _query_reply(cfg, win, scale, next_cmd,
-                               accept=lambda b: any(k in b for k in ("摘星", "第", "层")),
-                               timeout=25)
-            ninfo = parse_zhaixing_tower(nxt or "")
-            record_ledger(cfg, ledger, event="tower_next", command=next_cmd,
-                          parsed=ninfo, blob=(nxt or "")[:300], day=day)
+            # 进下一层：原文没给单独的「下一层」指令，按「再次进入」续层；
+            # 令不够时先补令（_enter_with_refill）再进，不直接收工。
+            nxt, ninfo = _enter_with_refill(next_cmd, "tower_next")
             if not nxt:
                 return finish("进第 %d 层无回复，停在上一层" % data["floor"],
                               status="sent-unconfirmed")
@@ -6157,13 +6197,13 @@ def _run_worldboss(cfg, win, scale, state):
     """
     if state is None:
         return {"status": "failed", "why": "缺状态"}
-    # 用户 2026-11-26：做摘星楼时世界boss 暂停发送，等摘星收工（阵亡回血打完
-    # 本层）或 flag 过期再恢复——两者抢同一组技能冷却，同时发只会互相等 CD。
+    # 2026-12-02 用户：摘星楼和世界boss 共用同一组技能冷却，不该因为摘星进行中
+    # 就让世界boss 完全停发。改为照常打，q/w/e 由共用冷却池分流（摘星侧每步也读
+    # 同一个池），a 无 CD 两边都照放；SEND_LOCK 保证两边不会同时操作微信。
     zx = zhaixing_active(cfg)
     if zx:
-        record(cfg, "worldboss_paused", why="摘星楼进行中", floor=zx.get("floor"))
-        return {"status": "skipped",
-                "why": "摘星楼进行中（第 %s 层），世界boss 暂停" % (zx.get("floor") or "?")}
+        record(cfg, "worldboss_with_zhaixing",
+               why="摘星楼进行中，世界boss 按共用冷却池继续", floor=zx.get("floor"))
     sec = cfg.worldboss or {}
     summon_min = int(sec.get("summon_min_sec", 1800) or 1800)
     attempt_min = int(sec.get("attempt_min_sec", 600) or 600)

@@ -671,6 +671,27 @@ def parse_task_progress(b):
     return None
 
 
+RE_TASK_PROGRESS = re.compile(r"任务进度[:：]\s*(\d{1,4})\s*/\s*(\d{1,4})")
+
+
+def parse_task_progress_any(b):
+    """任务进度（没完成也返回）：(当前, 总数)；没有进度返回 None。
+
+    2026-12-02 用户：击杀类任务「任务进度：15/20」要一路打到够数，不能赢一场
+    就退回主循环慢慢等。旧 parse_task_progress 只在 当前>=总数 时返回，
+    这里要的是「还没打完」的进度。
+    """
+    s = b or ""
+    m = RE_TASK_PROGRESS.search(s)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    for m in RE_TASK.finditer(s):
+        ctx = s[max(0, m.start() - 40): m.start()]
+        if "任务" in ctx or "×" in ctx or "x" in ctx:
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
 # ---- 采集类任务的「提示：前往【X】（NN），抵达后【搜索资源】」----
 # 2026-12-02 用户面板（卡在【太白星君】采集天金砂 2/20）：
 #   【太白星君】采集天金砂×20（2/20）
@@ -2041,6 +2062,14 @@ class Mission:
                 return
             self.log("实际界域 %s 不在配置 %r，按用户手动游玩处理" % (actual, self.realm_order), "warn")
         if "战斗进行中" in b or ("遭遇" in b and "敌方" in b):
+            # 2026-12-02 用户：状态页明确「战斗进行中，【秘境#a/q/w/e】」时，
+            # 上一轮技能回执没读到触发的 2 分钟静默必须解除，否则主循环只会
+            # 每 10 秒发一次「秘境」、一条技能都不发，战斗原地卡住。
+            # 战斗还在是比「技能没回执」更硬的信号，以它为准继续出手。
+            if float(self.data.get("fight_quiet_until") or 0) > time.time():
+                self.data.pop("fight_quiet_until", None)
+                self._save()
+                self.log("状态显示战斗进行中，解除技能静默，继续出手", "warn")
             self._phase = "战斗"
             self.fight()
             return
@@ -2460,6 +2489,8 @@ class Mission:
         if time.time() < float(self.data.get("fight_quiet_until") or 0):
             return None
         misses = 0
+        skill_uses = 0       # 本轮已发技能数，满 4 个就重查一次「技能」冷却
+        total_hits = 0       # 连战总出手数（击杀任务会连打多只，防无限刷）
         # 血量低先回血（回血有冷却，一场战斗最多试一次）
         self._maybe_heal()
         # 面板是静态数值，开局查一次即可；放空的技能本场不再放
@@ -2469,6 +2500,14 @@ class Mission:
         for _ in range(max_hits):
             if self.stop_flag.is_set():
                 return None
+            if total_hits >= 80:
+                self.log("连战已出手 80 次，先回主循环重新读状态", "warn")
+                return None
+            # 2026-12-02 用户：打完四个技能就发「技能」看冷却，好了继续放；
+            # 不要用过一次 q/w/e 就整场再也不放。
+            if skill_uses >= 4:
+                ready = self._skill_ready()
+                skill_uses = 0
             now = time.time()
             shared_ready, _ = scheduler._shared_skills_ready(
                 self.cfg, [k for k, v in ready.items() if v], now=now)
@@ -2478,6 +2517,8 @@ class Mission:
             if key != "a":
                 ready[key] = False
             b = self.send_wait("秘境#%s" % key, accept=_accept_battle)
+            skill_uses += 1
+            total_hits += 1
             if not b:
                 if key != "a":
                     scheduler._mark_shared_skill_cd(self.cfg, [key], now=now)
@@ -2505,6 +2546,16 @@ class Mission:
                     self._note_drops(b, "战斗")
                 except Exception as exc:      # 记账失败不影响战斗流程
                     self.log("阵灵记账失败：%s" % exc, "warn")
+                # 2026-12-02 用户：击杀类任务（任务进度 15/20）打完一只就立刻
+                # 打下一只，直到够数，不退回主循环等下一轮。同一条回执里已带
+                # 「⚠️ 遭遇【守关凶物】/ 敌方气血」，说明下一只已经接上。
+                prog = parse_task_progress_any(b)
+                if prog and prog[0] < prog[1] and ("遭遇" in b or "敌方气血" in b):
+                    self.log("任务进度 %d/%d 未完成，立刻继续打下一只" % prog)
+                    misses = 0
+                    ready = self._skill_ready()   # 打下一只前先刷新冷却
+                    skill_uses = 0
+                    continue
                 return "won"
             if "敌方剩余" in b:
                 rem = parse_remain(b)
