@@ -14,7 +14,9 @@ for /f "usebackq delims=" %%v in (`""%WXMACRO_RUN_DIR%\.venv\Scripts\python.exe"
 echo === window / screenshot / OCR self-check ===
 echo venv python: %WXMACRO_PYVER%  (supported: 3.9 - 3.12; 3.13+ cannot install rapidocr)
 echo.
-"%WXMACRO_RUN_DIR%\.venv\Scripts\python.exe" -m wxmacro doctor
+rem Print per-step timings and also save them to doctor.txt
+set "WXMACRO_TIMING=1"
+"%WXMACRO_RUN_DIR%\.venv\Scripts\python.exe" -m wxmacro doctor --out "%~dp0doctor.txt"
 set "WXMACRO_RC=%ERRORLEVEL%"
 popd
 echo.

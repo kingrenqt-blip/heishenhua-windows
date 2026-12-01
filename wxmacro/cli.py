@@ -12,6 +12,26 @@ def _emit(obj):
     print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
 
 
+class _Tee:
+    """控制台和 txt 同时写：doctor/send 的输出（含 [timing] 行）直接落盘回传。"""
+
+    def __init__(self, stream, fh):
+        self.stream = stream
+        self.fh = fh
+
+    def write(self, s):
+        self.stream.write(s)
+        self.fh.write(s)
+        return len(s)
+
+    def flush(self):
+        self.stream.flush()
+        self.fh.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
 def _load(args):
     return Config.load(os.path.abspath(args.config))
 
@@ -225,6 +245,8 @@ def build_parser():
 
     doc = sub.add_parser("doctor", help="权限、窗口、截图、识别自检")
     doc.add_argument("--ask", action="store_true", help="触发屏幕录制系统授权弹窗")
+    doc.add_argument("--out", nargs="?", const="doctor.txt", default=None,
+                     help="同时把输出（含 [timing] 计时行）写入 txt，默认 doctor.txt")
     doc.set_defaults(func=cmd_doctor)
 
     snap = sub.add_parser("snap", help="存一张当前窗口截图")
@@ -246,6 +268,8 @@ def build_parser():
     sd.add_argument("--task")
     sd.add_argument("--text")
     sd.add_argument("--execute", action="store_true")
+    sd.add_argument("--out", nargs="?", const="send.txt", default=None,
+                    help="同时把输出（含 [timing] 计时行）写入 txt，默认 send.txt")
     sd.set_defaults(func=cmd_send)
 
     sub.add_parser("plan", help="打印每个任务是否到期").set_defaults(func=cmd_plan)
@@ -265,6 +289,16 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    out = getattr(args, "out", None)
+    path = os.path.abspath(out) if out else ""
+    old, fh = sys.stdout, None
+    if path:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fh = open(path, "w", encoding="utf-8")
+        sys.stdout = _Tee(old, fh)
+    rc = 0
     try:
         args.func(args)
     except (
@@ -275,7 +309,14 @@ def main(argv=None):
         ocr.OcrError,
     ) as exc:
         _emit({"fatal": True, "error": str(exc)})
-        sys.exit(1)
+        rc = 1
+    finally:
+        sys.stdout = old
+        if fh is not None:
+            fh.close()
+            print("输出已写入 %s" % path)
+    if rc:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

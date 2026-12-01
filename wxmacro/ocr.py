@@ -4,7 +4,9 @@ Mac 版用 Vision VNRecognizeTextRequest；Windows 版优先 RapidOCR(ONNX，
 自带中英文模型)，未安装时回退 pytesseract(chi_sim+eng)。第三方库一律函数内
 惰性 import，模块在 macOS 上也能安全导入（便于纯逻辑冒烟测试）。
 """
+import os
 import re
+import time
 import unicodedata
 
 # 与 Mac 版同名常量（Vision 识别级别），Windows 后端不用，保留作接口契约
@@ -52,6 +54,7 @@ def _unpack_rect(bb):
 def recognize(img, langs=("zh-Hans", "en-US"), accurate=True, min_confidence=0.25):
     """PIL.Image → [Line]，坐标单位为像素、原点左上，按 (y, x) 排序。"""
     global _OCR_ENGINE
+    t0 = time.perf_counter()
     try:
         import numpy as np
         from PIL import Image
@@ -92,6 +95,9 @@ def recognize(img, langs=("zh-Hans", "en-US"), accurate=True, min_confidence=0.2
     except Exception as exc:
         raise OcrError("RapidOCR 识别失败：%s" % exc)
     out.sort(key=lambda l: (l.y, l.x))
+    if os.environ.get("WXMACRO_TIMING") == "1":
+        print("[timing] ocr %dx%d x%d lines=%d total=%.0fms"
+              % (w, h, factor, len(out), (time.perf_counter() - t0) * 1000))
     return out
 
 

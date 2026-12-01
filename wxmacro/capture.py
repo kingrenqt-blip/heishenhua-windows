@@ -269,6 +269,11 @@ def find_window(cfg):
     return max(wins, key=lambda w: w.width * w.height)
 
 
+def timing_on():
+    """设 WXMACRO_TIMING=1 时打印每步耗时（排查 VM 发消息慢用，默认关闭）。"""
+    return os.environ.get("WXMACRO_TIMING") == "1"
+
+
 def capture(win):
     """截取窗口矩形。Windows 版用 ImageGrab，返回 PIL.Image。
 
@@ -278,7 +283,11 @@ def capture(win):
     之后所有任务都不再发消息。置前失败时仍照常截图，由上层会话校验
     verify_target 安全拒绝（一条指令都不会发出），下一 tick 再试即可自恢复。
     """
+    timing = timing_on()
+    t0 = time.perf_counter()
     ok, msg = ensure_frontmost(win)
+    if timing:
+        front_ms = (time.perf_counter() - t0) * 1000
     if not ok:
         # 只记录、不中断：让会话校验去判断截图内容对不对，绝不 kill 调度线程。
         print("[capture] 置前未成功：%s；仍尝试截图，由会话校验兜底" % msg)
@@ -287,13 +296,20 @@ def capture(win):
     except ImportError as exc:
         raise CaptureError("缺少 Pillow，请执行 pip install -r requirements.txt：%s" % exc)
     bbox = (int(win.x), int(win.y), int(win.x + win.width), int(win.y + win.height))
+    t1 = time.perf_counter()
     try:
         img = ImageGrab.grab(bbox=bbox, all_screens=True)
     except Exception as exc:
         raise CaptureError("截图失败：%s" % exc)
     if img is None:
         raise CaptureError("截图返回空，通常是桌面会话不可用或窗口被遮挡。")
-    return img.convert("RGB")
+    grab_ms = (time.perf_counter() - t1) * 1000
+    out = img.convert("RGB")
+    if timing:
+        print("[timing] capture %dx%d grab=%.0fms front=%.0fms total=%.0fms"
+              % (out.width, out.height, grab_ms, front_ms,
+                 (time.perf_counter() - t0) * 1000))
+    return out
 
 
 def size_of(img):

@@ -1124,9 +1124,14 @@ def type_into_composer(cfg, win, scale, text, raise_app=True):
     # 脚本每次 click 都会把光标强制移到输入框；事务结束把原位还给用户，
     # 并在 finally 里复位所有按下态（含 focus_and_type 抛 ActError 的路径）。
     saved = pointer_location() if _restore_pointer_enabled(cfg) else None
+    t0 = time.perf_counter()
     try:
         info = focus_and_type(cfg, win, scale, text, raise_app)
         commit(cfg, info["win"], scale)
+        if os.environ.get("WXMACRO_TIMING") == "1":
+            print("[timing] type_into_composer %r attempts=%d %.0fms"
+                  % (text[:12], info.get("attempts", 0),
+                     (time.perf_counter() - t0) * 1000))
         return info
     finally:
         release_all()
@@ -1180,16 +1185,25 @@ def confirm_sent(cfg, win, scale, text, timeout=None):
 
     timeout = float(timeout if timeout is not None else cfg.send.get("confirm_timeout_sec", 6))
     deadline = time.time() + timeout
+    t0 = time.perf_counter()
     before = _outgoing_blob(cfg, win)
     want = ocr.normalize(text)
     attempts = 0
     after = before
+
+    def _done(res):
+        if os.environ.get("WXMACRO_TIMING") == "1":
+            print("[timing] confirm_sent ok=%s attempts=%d %.0fms"
+                  % (res.get("ok"), res.get("attempts", 0),
+                     (time.perf_counter() - t0) * 1000))
+        return res
+
     while time.time() < deadline:
         attempts += 1
         after = _outgoing_blob(cfg, win)
         changed = after != before
         if composer_empty(cfg, win) and changed:
-            return {"ok": True, "matched_text": bool(want) and want in after, "attempts": attempts}
+            return _done({"ok": True, "matched_text": bool(want) and want in after, "attempts": attempts})
         time.sleep(0.4)
     # 2026-11-28（两台 VM 实测）：outgoing 区在某些窗口尺寸/缩放下整段 OCR
     # 读成空串，before/after 都是 ""，`changed` 永远 False → 每条指令都判
@@ -1198,15 +1212,15 @@ def confirm_sent(cfg, win, scale, text, timeout=None):
     # 兜底：outgoing 区完全读不出内容时，只认「输入框已被清空」——只有真的
     # 发出去了输入框才会空，点空/失焦时文字还在框里，不会误判。
     if composer_empty(cfg, win) and not before and not after:
-        return {"ok": True, "matched_text": False, "attempts": attempts,
-                "note": "outgoing 区读不出内容，按输入框已清空确认发送"}
-    return {
+        return _done({"ok": True, "matched_text": False, "attempts": attempts,
+                      "note": "outgoing 区读不出内容，按输入框已清空确认发送"})
+    return _done({
         "ok": False,
         "matched_text": False,
         "attempts": attempts,
         "composer": composer_blob(cfg, win),
         "note": "超时未确认，请人工核对",
-    }
+    })
 
 
 def _outgoing_blob(cfg, win):
