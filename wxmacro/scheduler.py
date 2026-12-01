@@ -3345,6 +3345,30 @@ DUAL_CYCLE_SEC = 12 * 3600
 # 发两遍「结束副本/双修」。
 DUNGEON_SWITCH_COOLDOWN_SEC = 300
 
+# 2026-12-02 用户：双修没满 12h 一律不结束；就算满了，也只在凌晨（打怪/合欢开工
+# 时段）才结束去开副本打怪，其余时间继续挂双修，挂机经验最大化。
+DUAL_TO_DUNGEON_WINDOW = ("00:00", "08:00")
+
+
+def _dual_to_dungeon_open(cfg, now=None):
+    """是否允许「结束双修 → 开副本打怪」：仅凌晨窗口（dual_dungeon 配置可覆盖）。"""
+    sec = cfg.raw.get("dual_dungeon") or {}
+    win = sec.get("dual_to_dungeon_window") or DUAL_TO_DUNGEON_WINDOW
+
+    def _minutes(s):
+        hh, mm = str(s).split(":")[:2]
+        return int(hh) * 60 + int(mm)
+
+    try:
+        start, end = _minutes(win[0]), _minutes(win[1])
+    except Exception:
+        start, end = 0, 8 * 60
+    lt = time.localtime(now if now is not None else time.time())
+    cur = lt.tm_hour * 60 + lt.tm_min
+    if start <= end:
+        return start <= cur < end
+    return cur >= start or cur < end      # 跨零点窗口
+
 # 游戏「状态」回复实测（2026-11-25）：
 #   副本探索中 / 双修中(与【玩家255x】) / 当前未在副本中
 #   「持续时长13小时41分钟」「持续时长7分钟」都出现过，OCR 常吃掉空格。
@@ -3903,6 +3927,12 @@ def _run_dual_dungeon(cfg, win, scale, state):
     if not full:
         return {"status": "skipped",
                 "why": "双修未满 12 小时（%.1f/12h）%s" % (hours, drift_note)}
+    # 2026-12-02 用户：双修满 12h 且打怪没做完，也只有凌晨才结束双修去开副本；
+    # 其余时间继续挂双修（结束指令必须在这条 return 之后，绝不能先发再判断）。
+    if not d_done and not _dual_to_dungeon_open(cfg, now_ts):
+        return {"status": "skipped",
+                "why": "双修已满 12h，但未到凌晨打怪/合欢窗口（%s-%s），继续双修不结束"
+                       % tuple(DUAL_TO_DUNGEON_WINDOW)}
     mark = _reply_mark(cfg, win)
     steps = [_send_plain(cfg, win, scale, "结束双修")]
     if not d_done:
@@ -6262,11 +6292,16 @@ def _run_worldboss(cfg, win, scale, state):
         pre = _pre_sky_block(cfg, win)
         sends = _burst_send(cfg, win, scale, cmds)
         blob = _collect_burst_replies(cfg, win, pre, want=len(cmds))
-        _mark_worldboss_skill_cd(state, cfg, order, now=now)
+        not_in_group = parse_boss_not_in_group(blob or "")
+        # 「需在召唤它的群内战斗」表示技能根本没放出来，不能写入共用冷却池；
+        # 否则当轮召唤成功后，e/w/q 仍会被本地兜底 CD 错误锁住。
+        if not not_in_group:
+            _mark_worldboss_skill_cd(state, cfg, order, now=now)
         # 技能冷却时间过了就可以打四个技能。游戏面板里的 cd:HH:MM:SS 是墙钟
         # 到点时刻（实测只差 20~90 秒），用真实到点时间覆盖本地兜底，「可用」
         # 的技能直接清共用池，下一轮即可 a/q/w/e 连发。争霸/乱斗不读写此池。
-        cd_board = _apply_worldboss_skill_board(state, cfg, blob, now=now)
+        cd_board = ({} if not_in_group else
+                    _apply_worldboss_skill_board(state, cfg, blob, now=now))
         sent_cmds = [s["command"] for s in sends if s["ok"]]
         att["count"] += len(sent_cmds)
         state.save()
@@ -6279,18 +6314,17 @@ def _run_worldboss(cfg, win, scale, state):
                raw=blob[:300])
         # 2026-11-23 用户截图：本群没召唤 boss 时，boss#a/q 会被机器人回
         # 「世界 BOSS 需在召唤它的群内战斗，请回到该群使用 boss#a」。
-        # 这不是战斗也不是击杀 → 标成「本群无 boss」，下一 tick 跳过所有冷却
-        # 直接自己发「世界boss」召唤，不再空发攻击指令被拒。
-        if parse_boss_not_in_group(blob or ""):
+        # 这不是战斗也不是击杀 → 标成「本群无 boss」，当轮立即发「世界boss」
+        # 召唤；不能依赖下一 tick 的本地状态，否则状态被其他流程覆盖后会继续空发。
+        if not_in_group:
             data["alive"] = False
             data["dead_at"] = None            # 不是打死的，不走 summon_min 半小时等待
-            data["last_summon_try"] = 0        # 清节流，下一 tick 立刻召唤
+            data["last_summon_try"] = 0        # 清节流，当轮立刻召唤
             data["need_summon"] = 1            # 强制跳过 attempt_min 的标记
             state.save()
-            record(cfg, "worldboss_not_in_group", why="本群无 boss，下次立刻自己召唤",
+            record(cfg, "worldboss_not_in_group", why="本群无 boss，当轮立即自己召唤",
                    raw=(blob or "")[:200])
-            return {"status": "sent", "command": ",".join(sent_cmds),
-                    "count": att["count"], "why": "本群无 boss（boss 在别的群召唤），下次自动发世界boss"}
+            return _run_worldboss(cfg, win, scale, state)
         if hit and hit.get("status") == "dead":
             data["alive"] = False
             data["dead_at"] = now
