@@ -5523,7 +5523,10 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     use_token = bool(sec.get("use_token"))
     prefix = sec.get("skill_prefix") or "摘星#"
     heal_cmd = sec.get("heal_cmd") or "回血"
-    next_cmd = sec.get("next_cmd") or enter_cmd
+    # 2026-12-02 用户回执「❌ 摘星令不足」：use_token 时续层也必须用令，
+    # 不能退回裸「进入#摘星楼」（那条走轮回石额度，额度 0/0 必被拒，
+    # 于是通关第 1 层后永远进不了第 2 层）。与「用令进绝不退回」的约定一致。
+    next_cmd = sec.get("next_cmd") or (token_cmd if use_token else enter_cmd)
     status_cmd = sec.get("status_cmd") or "背包 摘星"
     max_floor = int(sec.get("max_floor", 50) or 50)
     token_stop = int(sec.get("token_stop_floor", 16) or 0)   # 0 = 不因摘星令收益封顶而停

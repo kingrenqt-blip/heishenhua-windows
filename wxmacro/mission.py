@@ -671,6 +671,23 @@ def parse_task_progress(b):
     return None
 
 
+# ---- 采集类任务的「提示：前往【X】（NN），抵达后【搜索资源】」----
+# 2026-12-02 用户面板（卡在【太白星君】采集天金砂 2/20）：
+#   【太白星君】采集天金砂×20（2/20）
+#   提示：前往【九尾湖】（02），抵达后【搜索资源】必得天金砂×18
+# 旧逻辑只认「发现资源」才搜索，提示里的目的地没人跟，任务永远做不完。
+RE_HINT_TRAVEL = re.compile(r"提示[:：]\s*前往【([^】]+)】[（(]\s*(\d{1,2})\s*[）)]")
+
+
+def parse_task_travel_hint(blob):
+    """采集任务的目的地提示 → {'place','no'}；没有提示返回 None。"""
+    s = ocr.normalize(blob or "")
+    m = RE_HINT_TRAVEL.search(s)
+    if not m:
+        return None
+    return {"place": m.group(1), "no": int(m.group(2))}
+
+
 # ---- 击杀类新任务（用户 2026-11-22：要打 4 只以上怪物的任务一律不接）----
 # 真实回复样本（2026-11-22 07:38，群里机器人回执）：
 #   你在【龙门】遇见了【雷兽猎人】「猎手要二十只雷兽的牙。」
@@ -2085,6 +2102,10 @@ class Mission:
                     self.log("没有可提交的任务（回执：%s），忽略常驻「任务已完成」行"
                              % ((reply or "空")[:30]))
                 return
+        # 采集任务的目的地提示（前往【X】（NN）后【搜索资源】）优先于普通探索换点，
+        # 否则任务材料永远采不到、提示一直挂在状态页上（2026-12-02）。
+        if self._gather_task_step(b):
+            return
         # 状态回复里也会常驻「发现超远距传送阵，【进入传送阵】」，
         # 不只在探索事件里出现，这里直接进（镇魂 BOSS 都在传送阵后面）
         if "传送阵" in b and "进入传送阵" in b:
@@ -2192,6 +2213,53 @@ class Mission:
         self._phase = "提交物品"
         self.send_wait("提交物品", accept=_accept_submit)
         self.log("上交任务 %s：背包 %d ≥ %d，已发送「提交物品」" % (tag, have, need))
+        return True
+
+    def _gather_task_step(self, blob):
+        """按「提示：前往【X】（NN），抵达后【搜索资源】」完成采集任务。
+
+        - 不在目的地：发「前往#NN」，按预计到达时间睡过去；
+        - 已在目的地：发「搜索资源」；
+        - 45 秒内不重复发指令（提示在状态页常驻）；连续 4 次提示仍在就先放一边，
+          10 分钟内回正常探索/换点，避免在提示上死循环。
+        """
+        hint = parse_task_travel_hint(blob)
+        if not hint or "搜索资源" not in blob:
+            return False
+        rs = self.realm_state()
+        loc = parse_location(blob)
+        here = loc[1] if loc else None
+        key = "%s|%s|%02d" % (self.current_realm(), hint["place"], hint["no"])
+        st = rs.get("gather_hint") or {}
+        if st.get("key") != key:
+            st = {"key": key, "tries": 0, "at": 0}
+            rs["gather_hint"] = st
+        now = time.time()
+        last = float(st.get("at") or 0)
+        if now - last < 45:
+            self._phase = "采集任务（等待回执）"
+            self._sleep(30)
+            return True
+        if int(st.get("tries") or 0) >= 4:
+            if now - last < 600:
+                return False
+            st["tries"] = 0
+        st["tries"] = int(st.get("tries") or 0) + 1
+        st["at"] = now
+        self._save()
+        if here != hint["no"]:
+            self._phase = "采集任务：前往#%02d" % hint["no"]
+            self.log("采集任务提示：前往【%s】（%02d）后搜索资源"
+                     % (hint["place"], hint["no"]))
+            self._sleep(3)
+            b2 = self.send_wait("前往#%02d" % hint["no"], accept=_accept_travel)
+            scheduler.request_worldboss_from_mission("采集任务前往#%02d 赶路" % hint["no"])
+            secs = parse_travel_secs(b2) if b2 else None
+            self._sleep(secs + 15 if secs else 300)
+        else:
+            self._phase = "采集任务：搜索资源"
+            self.log("已在【%s】，发送「搜索资源」采集任务材料" % hint["place"])
+            self.send_wait("搜索资源", accept=_accept_resource)
         return True
 
     def _challenge_secret_trial(self, blob):
