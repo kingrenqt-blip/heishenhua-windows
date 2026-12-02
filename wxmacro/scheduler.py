@@ -6093,6 +6093,30 @@ def _run_daguai(cfg, win, scale, state, task=None):
     day = time.strftime("%Y-%m-%d")
     name = (task or {}).get("name") or "daguai"
 
+    # 0a) 2026-12-02 用户：双修没满 12h 绝不能被「打怪」的预处理「结束双修」打断
+    #     （实测 10:07 把只挂了 26 分钟的双修结束掉，白丢挂机经验）。这里的规则与
+    #     dungeon_loop 一致：在双修中 → 满 12h 且处于凌晨窗口才结束双修去做打怪；
+    #     不满 12h、或满了但不在窗口 → 整轮跳过，等状态机在凌晨收尾。
+    #     本来就不在双修（副本中/未挂机）时照旧执行，不影响打怪配额。
+    #     只认状态机显式记下的 dual_dungeon（不用 _dd_state 反推，避免刚启动时
+    #     把「副本中/未知」误当双修而永久跳过打怪）；仍以游戏「状态」回复为准。
+    dd = state.data.get("dual_dungeon") or {}
+    if dd.get("phase") == "dual" and isinstance(dd.get("started_at"), (int, float)):
+        obs, _err = _dd_observe(cfg, win, scale)
+        elapsed = now - float(dd.get("started_at"))
+        mode = "dual"
+        if obs is not None:
+            mode = obs["mode"]
+            if obs["minutes"] is not None:
+                elapsed = obs["minutes"] * 60
+        if mode == "dual" and elapsed < DUAL_CYCLE_SEC:
+            return {"status": "skipped",
+                    "why": "双修未满 12 小时（%.1f/12h），打怪不结束双修" % (elapsed / 3600.0)}
+        if mode == "dual" and not _dual_to_dungeon_open(cfg, now):
+            return {"status": "skipped",
+                    "why": "双修已满 12 小时，但未到凌晨打怪窗口（%s-%s），不结束双修"
+                           % tuple(DUAL_TO_DUNGEON_WINDOW)}
+
     # 0) 用户 2026-11-29：打怪优先于双修——先「结束双修」，再「进入副本#N」，
     #    否则角色在双修里，「打怪」只会被「请先发送【开始副本】或【进入副本#层数】」
     #    拦回，8 次配额全白烧。不在双修时「结束双修」回复无副作用；已在副本时
