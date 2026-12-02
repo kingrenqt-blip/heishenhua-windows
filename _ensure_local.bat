@@ -104,6 +104,10 @@ echo [local-mirror] venv, state, logs and screenshots live in the local copy.
 
 if not exist "%WXMACRO_RUN_DIR%" mkdir "%WXMACRO_RUN_DIR%" 2>nul
 if not exist "%WXMACRO_RUN_DIR%" goto :fail
+rem Mirror everything EXCEPT local runtime state. .git is INCLUDED so that a
+rem repo cloned via 拉取代码并重启.bat survives the mirror and future pulls
+rem can do true git fetch + reset (incremental). If the source has no .git yet
+rem the destination simply won't have one either - no harm.
 robocopy "%WXMACRO_SRC%" "%WXMACRO_RUN_DIR%" /E /XD .venv .wxmacro __pycache__ .pytest_cache /XF *.pyc webui.port /NFL /NDL /NJH /NJS /NP
 if errorlevel 8 goto :fail
 goto :done
