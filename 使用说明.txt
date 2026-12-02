@@ -46,8 +46,7 @@ Windows 端使用说明（2026-11-23 改版：可复制到任意本地目录运�
     不能让 Python 直接在共享盘上跑，必须镜像。
 
 五、每天自动更新（2026-12-02 新增，原为每小时）
-    双击一次「安装每小时更新任务.bat」，注册 Windows 计划任务
-    「wxmacro-daily-update」：
+    计划任务「wxmacro-daily-update」：
       - 每天 04:00 自动执行一次：拉取 GitHub 最新代码 → 停掉旧控制台进程
         → 重新启动（不打开浏览器页，避免多开标签页）；
       - 只在当前用户登录期间运行（控制台要操作微信桌面窗口，
@@ -55,9 +54,12 @@ Windows 端使用说明（2026-11-23 改版：可复制到任意本地目录运�
       - 每次运行写日志：.wxmacro\logs\hourly-update.log；
       - 手动立即跑一次：schtasks /Run /TN "wxmacro-daily-update"；
       - 取消：schtasks /Delete /TN "wxmacro-daily-update" /F。
-    注意：注册时若提示失败，右键该 .bat 选「以管理员身份运行」再试。
-    旧的每小时任务（wxmacro-hourly-update）会被安装脚本自动删除。
-    想改时间：编辑「安装每小时更新任务.bat」里的 AT=04:00，再运行一次。
+    不用再手动安装：每次「拉取代码并重启.bat」拉完代码后，会自动执行
+    install_daily_update.bat 刷新计划任务，时间/周期随代码一起更新。
+    想改时间：编辑 install_daily_update.bat 里的 AT=04:00，提交后等拉取即可，
+    或直接双击「安装每小时更新任务.bat」立即生效（该文件只是转发入口）。
+    旧的每小时任务（wxmacro-hourly-update）会被自动删除。
+    注册失败时右键「安装每小时更新任务.bat」选「以管理员身份运行」再试。
     内核每天会重启一次，正在跑的动作会被中断后自动续上。
 
 六、出问题怎么办

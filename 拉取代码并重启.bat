@@ -79,7 +79,7 @@ if not defined GIT_EXE (
 
 if not defined GIT_EXE goto :install_git_portable
 
-echo [1/2] Pull via git...
+echo [1/3] Pull via git...
 echo   git: %GIT_EXE%
 goto :gitpath
 
@@ -94,7 +94,7 @@ rem Try a few recent MinGit release filenames; the last one that exists
 rem (or the API) wins. Hard-coded versions are pinned because GitHub's
 rem release API has rate limits when called unauthenticated.
 :install_git_portable
-echo [1/2] git.exe not found. Installing portable MinGit (one-time ~30MB)...
+echo [1/3] git.exe not found. Installing portable MinGit (one-time ~30MB)...
 set "MG_DIR=%LOCALAPPDATA%\wxmacro-git"
 set "MG_ZIP=%TEMP%\wxmacro_mingit.zip"
 set "MG_TMP=%TEMP%\wxmacro_mingit_extract"
@@ -164,7 +164,7 @@ goto :gitpath
 rem ---------------------------------------------------------------
 :gitpath
 echo.
-echo [1/2] Pull via git...
+echo [1/3] Pull via git...
 if exist "%WXMACRO_RUN_DIR%\.git" goto :git_existing
 
 set "CLONE_TMP=%TEMP%\wxmacro_clone_%RANDOM%"
@@ -205,7 +205,7 @@ goto :pulled
 
 rem ---------------------------------------------------------------
 :zipfallback
-echo [1/2] Pull via zip download...
+echo [1/3] Pull via zip download...
 set "ZIP_TMP=%TEMP%\wxmacro_repo.zip"
 set "EXTRACT_TMP=%TEMP%\wxmacro_repo_extract"
 if exist "%EXTRACT_TMP%" rmdir /s /q "%EXTRACT_TMP%"
@@ -246,7 +246,15 @@ rem ---------------------------------------------------------------
 :pulled
 if not defined PULLED goto :failed
 echo.
-echo [2/2] Restarting console...
+rem Keep the scheduled task in sync with the code we just pulled, so a schedule
+rem change (e.g. hourly -> daily) takes effect without a manual re-install.
+if exist "%WXMACRO_RUN_DIR%\install_daily_update.bat" (
+  echo [2/3] Refreshing the auto-update task...
+  call "%WXMACRO_RUN_DIR%\install_daily_update.bat" --quiet
+  if errorlevel 1 echo   task refresh failed - the console still starts below.
+)
+echo.
+echo [3/3] Restarting console...
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ps = Get-CimInstance Win32_Process -Filter \"name='python.exe'\" | Where-Object { $_.CommandLine -like '*wxmacro*web*' -or $_.CommandLine -like '*wxmacro*run*' }; if ($ps) { $ps | ForEach-Object { Write-Host ('  kill pid ' + $_.ProcessId); Stop-Process -Id $_.ProcessId -Force } } else { Write-Host '  no running console found' }"
 if exist "%WXMACRO_RUN_DIR%\.wxmacro\webui.port" del /q "%WXMACRO_RUN_DIR%\.wxmacro\webui.port" 2>nul

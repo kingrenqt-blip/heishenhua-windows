@@ -219,6 +219,7 @@ class TestWindowsPackage(unittest.TestCase):
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
                      "虚拟机诊断回传.bat", "拉取代码并重启.bat", "git_url.txt",
                      "安装每小时更新任务.bat", "hourly-update-restart.ps1",
+                     "install_daily_update.bat",
                      "requirements.txt"):
             self.assertTrue(os.path.exists(os.path.join(WIN_ROOT, name)), name)
 
@@ -250,7 +251,8 @@ class TestWindowsPackage(unittest.TestCase):
         for name in ("start.bat", "doctor.bat", "verify.bat", "_ensure_local.bat",
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
                      "虚拟机诊断回传.bat", "拉取代码并重启.bat",
-                     "安装每小时更新任务.bat", "start.ps1"):
+                     "安装每小时更新任务.bat", "start.ps1",
+                     "install_daily_update.bat"):
             with open(os.path.join(WIN_ROOT, name), "rb") as fh:
                 raw = fh.read()
             self.assertTrue(all(b < 128 for b in raw), name + " 含非 ASCII 字符")
@@ -282,7 +284,10 @@ class TestWindowsPackage(unittest.TestCase):
 
     def test_daily_task_scripts(self):
         # 2026-12-02 用户：Windows 端每天拉一次代码、杀旧进程、重启。
-        with open(os.path.join(WIN_ROOT, "安装每小时更新任务.bat"), encoding="ascii") as fh:
+        # 逻辑放在 ASCII 名的 install_daily_update.bat，中文名老入口只做转发，
+        # 这样拉取脚本（强制 ASCII）能自动调用它刷新计划任务。
+        with open(os.path.join(WIN_ROOT, "install_daily_update.bat"),
+                  encoding="ascii") as fh:
             inst = fh.read()
         self.assertIn("/SC DAILY", inst)
         self.assertNotIn("/SC HOURLY", inst)   # 已改为每天一次
@@ -292,6 +297,22 @@ class TestWindowsPackage(unittest.TestCase):
         self.assertIn("schtasks /Delete", inst)
         # 从旧的每小时任务升级：必须顺手删掉旧任务，避免两套并存
         self.assertIn("wxmacro-hourly-update", inst)
+        # 拉取脚本自动调用时不能停住等回车
+        self.assertIn('"%~1"=="--quiet"', inst)
+        self.assertIn("WXMACRO_QUIET", inst)
+
+        # 中文名入口保留，双击仍可用
+        with open(os.path.join(WIN_ROOT, "安装每小时更新任务.bat"),
+                  encoding="ascii") as fh:
+            wrapper = fh.read()
+        self.assertIn("install_daily_update.bat", wrapper)
+
+        # 用户 2026-12-02：拉取脚本要自动执行更新脚本，不必手动重装
+        with open(os.path.join(WIN_ROOT, "拉取代码并重启.bat"), encoding="ascii") as fh:
+            pull = fh.read()
+        self.assertIn("install_daily_update.bat", pull)
+        self.assertIn("Refreshing the auto-update task", pull)
+
         with open(os.path.join(WIN_ROOT, "hourly-update-restart.ps1"),
                   encoding="utf-8-sig") as fh:
             runner = fh.read()
