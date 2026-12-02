@@ -2281,12 +2281,31 @@ class Mission:
         st["at"] = now
         self._save()
         if here != hint["no"]:
-            self._phase = "采集任务：前往#%02d" % hint["no"]
-            self.log("采集任务提示：前往【%s】（%02d）后搜索资源"
-                     % (hint["place"], hint["no"]))
+            # 2026-12-02 用户实测：直接「前往#目标编号」会被游戏拒（❌ 只能沿路线
+            # 前往下一站。当前【七星台】（08））。采集目的地必须沿路线一站一站走：
+            # 先算下一跳（路线顺序 / 已学地图 BFS），算不出才按原样直发目标。
+            hop = self._gather_next_hop(here, hint["no"])
+            dest = hop if hop is not None else hint["no"]
+            self._phase = "采集任务：前往#%02d" % dest
+            self.log("采集任务提示：前往【%s】（%02d）后搜索资源，本跳前往#%02d"
+                     % (hint["place"], hint["no"], dest))
             self._sleep(3)
-            b2 = self.send_wait("前往#%02d" % hint["no"], accept=_accept_travel)
-            scheduler.request_worldboss_from_mission("采集任务前往#%02d 赶路" % hint["no"])
+            b2 = self.send_wait("前往#%02d" % dest, accept=_accept_travel)
+            scheduler.request_worldboss_from_mission("采集任务前往#%02d 赶路" % dest)
+            if b2 and "只能沿路线" in b2:
+                # 被拒说明这一跳不相邻：补一次「秘境地图」把相邻点学进来，
+                # 下一轮就能用 BFS 沿真实路线走，而不是反复撞同一个编号。
+                self.log("前往#%02d 被拒（只能沿路线走），查地图学路线" % dest, "warn")
+                bmap = self.send_wait("秘境地图", timeout=35, accept=_accept_map,
+                                      allow_stale=True)
+                if bmap and here is not None:
+                    edges = rs["edges"].setdefault(here, [])
+                    for num, _, _ in (parse_map(bmap) or []):
+                        if num != here and num not in edges:
+                            edges.append(num)
+                    self._save()
+                self._sleep(20)
+                return True
             secs = parse_travel_secs(b2) if b2 else None
             self._sleep(secs + 15 if secs else 300)
         else:
@@ -2773,6 +2792,43 @@ class Mission:
                 rs.setdefault("targets_done", []).append(target)
             self.log("镇魂#%d 挑战成功" % target, "win")
             self._save()
+
+    def _gather_next_hop(self, cur, target):
+        """去采集目的地的下一跳：游戏只允许沿路线走，不能直接跳到任意编号。
+
+        优先按攻略路线顺序朝目标走一格；路线不含目标时用已学到的地图边 BFS
+        找最短路径的第一步；都算不出返回 None（调用方退回直发目标编号）。
+        """
+        if cur is None or cur == target:
+            return None
+        if self.route and cur in self.route and target in self.route:
+            i, j = self.route.index(cur), self.route.index(target)
+            return self.route[i + (1 if j > i else -1)]
+        path = self._bfs_to(self.realm_state(), cur, target)
+        return path[0] if path else None
+
+    @staticmethod
+    def _bfs_to(rs, start, goal):
+        """在已学到的地图边里找 start→goal 的最短路径（不含起点），找不到返回 None。"""
+        edges = rs.get("edges") or {}
+        q = deque([start])
+        parent = {start: None}
+        while q:
+            node = q.popleft()
+            if node == goal:
+                break
+            for nb in edges.get(node, []):
+                if nb not in parent:
+                    parent[nb] = node
+                    q.append(nb)
+        if goal not in parent:
+            return None
+        path = []
+        node = goal
+        while node != start:
+            path.append(node)
+            node = parent[node]
+        return path[::-1]
 
     def _route_next(self):
         """攻略路线：当前点在路线里就按顺序去下一个点（探索满与否都前进）。"""
