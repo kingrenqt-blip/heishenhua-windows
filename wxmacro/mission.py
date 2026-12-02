@@ -1209,6 +1209,11 @@ class Mission:
         self._finished_reason = None
         self._loc = None
         self._explores = None
+        # 2026-12-03：当前地点突变复核。12-02 22:46 人在 7 号点，状态块却读出
+        # 「地点18」（早上 09:06 去过 18 的旧回复被当成当前），于是按路线表发了
+        # 18 的下一站 16，路线被带偏。现在位置突然变了、又不是刚发往的目的地时，
+        # 先不探索也不换点，下一轮再读到同一个新点才接受（_loc_suspect）。
+        self._loc_suspect = None
         self._lock = threading.Lock()
         # 控制台改「挑战镇魂」时在 webui 线程写 mission.json，与秘境线程的
         # _save() 错开（tmp 文件名带线程号，os.replace 原子，最后写赢）
@@ -2160,6 +2165,20 @@ class Mission:
         loc = parse_location(b)
         n = parse_explores(b)
         if loc and n is not None:
+            # 位置突变复核：上一次在 A，这次突然读成 B，而 B 又不是刚发往的
+            # 目的地（赶路到达），大概率是读到了旧状态块 / 别人的回复。
+            # 直接相信会按路线表取 B 的下一站发出去（12-02 22:46 在 7 却发
+            # 前往#16）。第一轮只记候选并退出，下一轮读到同一个 B 才接受。
+            prev = self._loc[1] if self._loc else None
+            if prev is not None and loc[1] != prev and loc[1] != self._travel_target:
+                if self._loc_suspect != loc[1]:
+                    self._loc_suspect = loc[1]
+                    self.log("地点 %02d→%02d 突变（上次前往目标 %s），先复核状态再按路线走"
+                             % (prev, loc[1],
+                                self._travel_target if self._travel_target else "无"), "warn")
+                    return
+                self.log("地点 %02d 连续两轮读到，确认换点" % loc[1])
+            self._loc_suspect = None
             # 从状态回复分母学习游戏每点实际上限（如「本地探索:3/3」→ 3）。
             # 学到后与配置取小值作为有效上限，配置 4 也能按游戏真实的 3 次换地点。
             self._remember_explore_cap(parse_explores_cap(b))
