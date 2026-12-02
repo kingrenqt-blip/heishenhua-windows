@@ -4757,15 +4757,27 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                            % (max(1, interval // 60), int(nxt - now))}
         # 2026-12-01：单数点 :50 交战结束。最后一轮离 :50 不足 20 秒时，
         # 连发 4 条 + 收回复会跨过 :50，直接不发（用户：50 分后不要再发技能）。
-        span = in_time_spans((task or {}).get("window") or [], datetime.now())
+        # 2026-12-02 用户又问「50 分不是让停吗，为什么还在发」：上一版只查了
+        # 入场那一下，面板查询本身最长 20s、四条连发 3s+，入场剩 20~30 秒时
+        # 仍会把出手拖到 :50 之后（游戏回「当前不在进攻阶段」）。现在入场留
+        # 30 秒；面板查完再复核一次，剩不到 10 秒就不发。
+        spans = (task or {}).get("window") or []
+        span = in_time_spans(spans, datetime.now())
+
+        def _secs_left():
+            dt = datetime.now()
+            return end_sec - (dt.hour * 3600 + dt.minute * 60 + dt.second)
+
+        if spans and not span:
+            return {"status": "skipped",
+                    "why": "不在争霸进攻窗口（单数点 :00-:50），本轮不发技能"}
         if span:
             end_hhmm = span.split("-")[1]
             end_sec = safety.parse_hhmm(end_hhmm) * 60
-            dt = datetime.now()
-            left = end_sec - (dt.hour * 3600 + dt.minute * 60 + dt.second)
-            if left <= 20:
+            left = _secs_left()
+            if left <= 30:
                 return {"status": "skipped",
-                        "why": "临近 %s 收场（剩 %d 秒），本轮不发技能"
+                        "why": "临近 %s 收场（剩 %d 秒），留够查面板+连发时间，本轮不发技能"
                                % (end_hhmm, max(0, left))}
         blob = _query_reply(cfg, win, scale, "争霸技能",
                             accept=lambda b: "争霸" in b or "冷却" in b or "cd" in b.lower() or "可用" in b,
@@ -4801,6 +4813,16 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                           reply=blob[:160])
             return {"status": "halted",
                     "why": "面板显示未应援，今日争霸停止（等明日应援）"}
+        # 面板查询可能耗掉十几秒：出手前再复核一次，剩不到 10 秒就不发，
+        # 免得四条技能拖过 :50 被游戏拒（2026-12-02 用户）。
+        if span:
+            left = _secs_left()
+            if left <= 10:
+                state.data["zhengba_next"] = now + interval
+                state.save()
+                return {"status": "skipped",
+                        "why": "查完面板仅剩 %d 秒到 %s，本轮不发技能"
+                               % (max(0, left), end_hhmm)}
         # 四个技能一次性连发：不再逐条等回复（每轮只查一次面板、只等一次回执）
         cmds = ["争霸#%s" % s for s in skills]
         pre = _pre_sky_block(cfg, win)
@@ -4808,6 +4830,12 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         hit_blob = _collect_burst_replies(cfg, win, pre, want=len(cmds),
                                           accept=_is_zhengba_reply)
         fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(skills, sends)]
+        if "不在进攻阶段" in hit_blob or "静待开战" in hit_blob:
+            # 2026-12-02：游戏已收场（:50 之后）。记录清楚，下一轮按间隔再来。
+            record_ledger(cfg, "zhengba", event="past_window",
+                          task=(task or {}).get("name"), reply=hit_blob[:160])
+            return {"status": "skipped", "fired": fired,
+                    "why": "回复显示已过进攻时段（静待开战），本轮停止"}
         if "未应援" in hit_blob or "尚未应援" in hit_blob:
             state.data["zhengba_halt"] = day
             state.save()
