@@ -218,6 +218,7 @@ class TestWindowsPackage(unittest.TestCase):
         for name in ("start.bat", "start.ps1", "doctor.bat", "_ensure_local.bat",
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
                      "虚拟机诊断回传.bat", "拉取代码并重启.bat", "git_url.txt",
+                     "安装每小时更新任务.bat", "hourly-update-restart.ps1",
                      "requirements.txt"):
             self.assertTrue(os.path.exists(os.path.join(WIN_ROOT, name)), name)
 
@@ -248,7 +249,8 @@ class TestWindowsPackage(unittest.TestCase):
         # LF-only batch files are also unreliable with goto labels.
         for name in ("start.bat", "doctor.bat", "verify.bat", "_ensure_local.bat",
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
-                     "虚拟机诊断回传.bat", "拉取代码并重启.bat", "start.ps1"):
+                     "虚拟机诊断回传.bat", "拉取代码并重启.bat",
+                     "安装每小时更新任务.bat", "start.ps1"):
             with open(os.path.join(WIN_ROOT, name), "rb") as fh:
                 raw = fh.read()
             self.assertTrue(all(b < 128 for b in raw), name + " 含非 ASCII 字符")
@@ -271,6 +273,30 @@ class TestWindowsPackage(unittest.TestCase):
         self.assertIn("/XD .git .venv .wxmacro __pycache__", src)
         self.assertIn("wxmacro_backup_", src)      # 覆盖前先备份
         self.assertIn("start.ps1", src)            # 拉完自动重启
+        # 2026-12-02：每小时定时任务复用同一个脚本，--quiet 不暂停、不开浏览器
+        self.assertIn('"%~1"=="--quiet"', src)
+        self.assertIn("WXMACRO_QUIET", src)
+        self.assertIn("-NoBrowser", src)
+
+    def test_hourly_task_scripts(self):
+        # 2026-12-02 用户：Windows 端每小时拉代码、杀旧进程、重启。
+        with open(os.path.join(WIN_ROOT, "安装每小时更新任务.bat"), encoding="ascii") as fh:
+            inst = fh.read()
+        self.assertIn("/SC HOURLY", inst)
+        self.assertIn("/MO 1", inst)
+        self.assertIn("hourly-update-restart.ps1", inst)
+        self.assertIn("schtasks /Delete", inst)
+        with open(os.path.join(WIN_ROOT, "hourly-update-restart.ps1"),
+                  encoding="utf-8-sig") as fh:
+            runner = fh.read()
+        self.assertIn("拉取代码并重启.bat", runner)
+        self.assertIn("--quiet", runner)
+        self.assertIn("hourly-update.log", runner)
+        self.assertIn("wxmacro_hourly_update.lock", runner)   # 防重入
+        with open(os.path.join(WIN_ROOT, "start.ps1"), encoding="ascii") as fh:
+            start = fh.read()
+        self.assertIn("param([switch]$NoBrowser)", start)
+        self.assertIn("if (-not $NoBrowser)", start)
 
     def test_batch_goto_targets_resolve(self):
         for name in ("start.bat", "doctor.bat", "verify.bat", "_ensure_local.bat",

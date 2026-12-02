@@ -45,7 +45,20 @@ Windows 端使用说明（2026-11-23 改版：可复制到任意本地目录运�
     再启动。共享盘（\\vmware-host\... 或映射的 Z:\）IO 慢且文件锁不安全，
     不能让 Python 直接在共享盘上跑，必须镜像。
 
-五、出问题怎么办
+五、每小时自动更新（2026-12-02 新增）
+    双击一次「安装每小时更新任务.bat」，注册 Windows 计划任务
+    「wxmacro-hourly-update」：
+      - 每隔 1 小时自动执行一次：拉取 GitHub 最新代码 → 停掉旧控制台进程
+        → 重新启动（不打开浏览器页，避免每小时多开一个标签页）；
+      - 只在当前用户登录期间运行（控制台要操作微信桌面窗口，
+        后台服务会话没有桌面，跑不了）；
+      - 每次运行写日志：.wxmacro\logs\hourly-update.log；
+      - 手动立即跑一次：schtasks /Run /TN "wxmacro-hourly-update"；
+      - 取消：schtasks /Delete /TN "wxmacro-hourly-update" /F。
+    注意：注册时若提示失败，右键该 .bat 选「以管理员身份运行」再试。
+    内核每小时会重启一次，正在跑的动作会被中断后自动续上。
+
+六、出问题怎么办
     1. 双击「虚拟机诊断回传.bat」：把 state.json、当天日志末尾 400 行、
        env.txt 写到 VMware 共享目录的 windows\.wxmacro\diag-vm\，
        Mac 端可直接读取定位。

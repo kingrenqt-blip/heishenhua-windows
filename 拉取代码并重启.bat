@@ -15,6 +15,8 @@ rem and both take a timestamped backup of config.yaml + .wxmacro first.
 rem Then the stale console is stopped and a fresh one is started.
 rem All text is ASCII on purpose (cmd.exe codepage safe).
 setlocal enabledelayedexpansion
+rem --quiet: no pause and no browser tab, used by the hourly scheduled task
+if /I "%~1"=="--quiet" set "WXMACRO_QUIET=1"
 echo === wxmacro pull from GitHub ===
 echo.
 
@@ -37,7 +39,7 @@ if not defined REPO_URL (
   echo   Put the GitHub URL into git_url.txt next to this .bat, e.g.
   echo     https://github.com/yourname/wechat-macro
   echo   or set the env var WXMACRO_GIT_URL.
-  pause
+  if not defined WXMACRO_QUIET pause
   exit /b 1
 )
 rem strip all spaces (set /p may keep trailing blanks)
@@ -156,28 +158,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
 if exist "%WXMACRO_RUN_DIR%\.wxmacro\webui.port" del /q "%WXMACRO_RUN_DIR%\.wxmacro\webui.port" 2>nul
 pushd "%WXMACRO_RUN_DIR%"
 if errorlevel 1 goto :failed
-powershell -NoProfile -ExecutionPolicy Bypass -File "%WXMACRO_RUN_DIR%\start.ps1"
+if defined WXMACRO_QUIET (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%WXMACRO_RUN_DIR%\start.ps1" -NoBrowser
+) else (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%WXMACRO_RUN_DIR%\start.ps1"
+)
 set "WXMACRO_RC=%ERRORLEVEL%"
 popd
 echo.
 echo Done. Console url is printed above.
 echo Backup of the previous config/state: %BACKUP_DIR%
-pause
+if not defined WXMACRO_QUIET pause
 exit /b %WXMACRO_RC%
 
 :robocopy_failed
 echo ERROR: robocopy failed with code %errorlevel%. Nothing is half-synced:
 echo the console was NOT restarted.
-pause
+if not defined WXMACRO_QUIET pause
 exit /b 1
 
 :badurl
 echo ERROR: could not parse the repo URL "%REPO_URL%".
 echo Expected something like https://github.com/owner/repo
-pause
+if not defined WXMACRO_QUIET pause
 exit /b 1
 
 :failed
 echo ERROR: pull failed. The old console (if any) is still running.
-pause
+if not defined WXMACRO_QUIET pause
 exit /b 1

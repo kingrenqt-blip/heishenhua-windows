@@ -1,3 +1,4 @@
+param([switch]$NoBrowser)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 if ($root.StartsWith('\\')) {
@@ -410,7 +411,9 @@ if (-not $api) {
 }
 
 Write-Host "Console: $api/"
-Start-Process "$api/"
+# 2026-12-02: the hourly update task restarts the console every hour; opening a
+# browser tab each time would pile up 20+ tabs a day, so -NoBrowser skips it.
+if (-not $NoBrowser) { Start-Process "$api/" }
 
 try {
     Invoke-RestMethod -Method Post -Uri "$api/api/scheduler/start" -TimeoutSec 5 | Out-Null
