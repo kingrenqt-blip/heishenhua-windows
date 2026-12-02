@@ -1,0 +1,5 @@
+# cmd.exe reads .bat with the OEM code page and expects CRLF; PowerShell files
+# are CRLF too on Windows. Keep the repo blobs LF and force CRLF on checkout so
+# the VM gets the same bytes whether it pulls with git (primary) or a zip.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
