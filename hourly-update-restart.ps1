@@ -1,12 +1,13 @@
-﻿# Hourly maintenance for the Windows VM (2026-12-02).
+﻿# Daily maintenance for the Windows VM (2026-12-02).
 #
 # Runs 拉取代码并重启.bat --quiet:
 #   1) pull the latest code from GitHub (git fetch + reset, zip fallback)
 #   2) stop the stale console process
 #   3) start a fresh console without opening a browser tab
 #
-# Invoked by the "wxmacro-hourly-update" scheduled task created by
-# 安装每小时更新任务.bat. Log: .wxmacro\logs\hourly-update.log
+# Invoked by the "wxmacro-daily-update" scheduled task created by
+# 安装每小时更新任务.bat (file name kept for compatibility).
+# Log: .wxmacro\logs\hourly-update.log
 param([switch]$Quiet)
 
 $root = $PSScriptRoot

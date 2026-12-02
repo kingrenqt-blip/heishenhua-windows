@@ -411,8 +411,8 @@ if (-not $api) {
 }
 
 Write-Host "Console: $api/"
-# 2026-12-02: the hourly update task restarts the console every hour; opening a
-# browser tab each time would pile up 20+ tabs a day, so -NoBrowser skips it.
+# 2026-12-02: the daily update task restarts the console at 04:00; opening a
+# browser tab each time would pile up tabs, so -NoBrowser skips it.
 if (-not $NoBrowser) { Start-Process "$api/" }
 
 try {

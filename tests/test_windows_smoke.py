@@ -264,8 +264,10 @@ class TestWindowsPackage(unittest.TestCase):
             src = fh.read()
         self.assertIn("git_url.txt", src)          # URL 来源
         self.assertIn("WXMACRO_GIT_URL", src)      # 环境变量兜底
-        self.assertIn("git fetch --all --prune", src)
-        self.assertIn("git reset --hard FETCH_HEAD", src)  # repo 为唯一真源
+        # 2026-12-02：便携 MinGit 用绝对路径调用，避免新进程 PATH 丢失
+        self.assertIn('fetch --all --prune', src)
+        self.assertIn('reset --hard FETCH_HEAD', src)  # repo 为唯一真源
+        self.assertIn('"%GIT_EXE%"', src)
         self.assertIn("--depth 1", src)            # 全新克隆走浅克隆
         self.assertIn("codeload.github.com", src)  # zip 兜底下载
         self.assertIn("zip/refs/heads/", src)      # main/master 双分支尝试
@@ -278,14 +280,18 @@ class TestWindowsPackage(unittest.TestCase):
         self.assertIn("WXMACRO_QUIET", src)
         self.assertIn("-NoBrowser", src)
 
-    def test_hourly_task_scripts(self):
-        # 2026-12-02 用户：Windows 端每小时拉代码、杀旧进程、重启。
+    def test_daily_task_scripts(self):
+        # 2026-12-02 用户：Windows 端每天拉一次代码、杀旧进程、重启。
         with open(os.path.join(WIN_ROOT, "安装每小时更新任务.bat"), encoding="ascii") as fh:
             inst = fh.read()
-        self.assertIn("/SC HOURLY", inst)
+        self.assertIn("/SC DAILY", inst)
+        self.assertNotIn("/SC HOURLY", inst)   # 已改为每天一次
         self.assertIn("/MO 1", inst)
+        self.assertIn("/ST %AT%", inst)
         self.assertIn("hourly-update-restart.ps1", inst)
         self.assertIn("schtasks /Delete", inst)
+        # 从旧的每小时任务升级：必须顺手删掉旧任务，避免两套并存
+        self.assertIn("wxmacro-hourly-update", inst)
         with open(os.path.join(WIN_ROOT, "hourly-update-restart.ps1"),
                   encoding="utf-8-sig") as fh:
             runner = fh.read()
