@@ -2320,7 +2320,7 @@ class Mission:
     def _gather_task_step(self, blob):
         """按「提示：前往【X】（NN），抵达后【搜索资源】」完成采集任务。
 
-        - 不在目的地：发「前往#NN」，按预计到达时间睡过去；
+        - 不在目的地：路线有效时发路线下一站，无路线时才朝目的地寻路；
         - 已在目的地：发「搜索资源」；
         - 45 秒内不重复发指令（提示在状态页常驻）；连续 4 次提示仍在就先放一边，
           10 分钟内回正常探索/换点，避免在提示上死循环。
@@ -2350,10 +2350,12 @@ class Mission:
         st["at"] = now
         self._save()
         if here != hint["no"]:
-            # 2026-12-02 用户实测：直接「前往#目标编号」会被游戏拒（❌ 只能沿路线
-            # 前往下一站。当前【七星台】（08））。采集目的地必须沿路线一站一站走：
-            # 先算下一跳（路线顺序 / 已学地图 BFS），算不出才按原样直发目标。
+            # 2026-12-04：采集任务与普通探索使用同一条攻略路线，只取顺序下一站；
+            # 不为靠近目标反向走或走 BFS 捷径。路线走完/当前点不在路线时交还主流程，
+            # 禁止在这里直发目标编号。
             hop = self._gather_next_hop(here, hint["no"])
+            if hop is None and self.route and not self._route_degraded:
+                return False
             dest = hop if hop is not None else hint["no"]
             self._phase = "采集任务：前往#%02d" % dest
             self.log("采集任务提示：前往【%s】（%02d）后搜索资源，本跳前往#%02d"
@@ -2362,8 +2364,8 @@ class Mission:
             b2 = self.send_wait("前往#%02d" % dest, accept=_accept_travel)
             scheduler.request_worldboss_from_mission("采集任务前往#%02d 赶路" % dest)
             if b2 and "只能沿路线" in b2:
-                # 被拒说明这一跳不相邻：补一次「秘境地图」把相邻点学进来，
-                # 下一轮就能用 BFS 沿真实路线走，而不是反复撞同一个编号。
+                # 被拒说明这一跳不相邻：补一次「秘境地图」把相邻点学进来；
+                # 攻略路线仍优先，后续路线降级时可用这些地图边寻路。
                 self.log("前往#%02d 被拒（只能沿路线走），查地图学路线" % dest, "warn")
                 bmap = self.send_wait("秘境地图", timeout=35, accept=_accept_map,
                                       allow_stale=True)
@@ -2866,24 +2868,19 @@ class Mission:
     def _gather_next_hop(self, cur, target):
         """去采集目的地的下一跳：游戏只允许沿路线走，不能直接跳到任意编号。
 
-        2026-12-03 修复：**BFS 优先，route 兜底**。
-        route 是「探索顺序」（单向线性），不是地图物理连接。比如九尾妖界从
-        05 去 04，route 建议走 05→09（绕 14 站），但 BFS 能沿真实地图边直接
-        跳到相邻节点。只有地图边完全没学到（edges 为空）时，才退回按 route
-        走一格——此时也只朝 route 中离目标更近的方向。
+        2026-12-04：采集任务也必须遵循攻略路线。route 有效时只返回顺序下一站，
+        不再按目标方向倒走，也不再用 BFS 抄近路；route 不存在或已降级时，才用
+        已学地图寻找目的地。
         """
         if cur is None or cur == target:
             return None
-        rs = self.realm_state()
-        edges = rs.get("edges") or {}
-        path = self._bfs_to(rs, cur, target)
-        if path:
-            return path[0]
-        # BFS 没找到：退回 route 兜底（仅在 edges 为空时用 route，避免错误绕远）
-        if not edges and self.route and cur in self.route and target in self.route:
-            i, j = self.route.index(cur), self.route.index(target)
-            return self.route[i + (1 if j > i else -1)]
-        return None
+        if self.route and not self._route_degraded:
+            if cur not in self.route:
+                return None
+            idx = self.route.index(cur)
+            return self.route[idx + 1] if idx + 1 < len(self.route) else None
+        path = self._bfs_to(self.realm_state(), cur, target)
+        return path[0] if path else None
 
     @staticmethod
     def _bfs_to(rs, start, goal):
