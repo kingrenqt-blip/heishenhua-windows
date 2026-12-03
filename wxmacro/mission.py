@@ -801,6 +801,26 @@ def parse_side_task_offer(blob):
     return any(k in s for k in ("新任务", "新任", "接受任务", "上交", "采集"))
 
 
+def parse_task_list_offer(blob):
+    """新版「任务清单」里的可选任务 → 任务名；没有可接任务返回 None。
+
+    2026-12-04 实机回复使用「任务#1可选／可选任务#1穿戴护腕」，
+    不再带旧解析器认识的「新任务」或「可接」标记。
+    """
+    s = ocr.normalize(blob or "")
+    if "任务清单" not in s or "可选" not in s:
+        return None
+    # 任务详述里的「可选穿戴护腕【NPC】」边界最清楚，优先使用。
+    m = re.search(r"可选(?!任务#)([^【】@#]{1,20})【", s)
+    if not m:
+        m = re.search(r"可选任务#\d+([^【】@#]{1,20})", s)
+    if not m:
+        return None
+    name = re.sub(r"^(?:可选)+", "", m.group(1))
+    name = re.split(r"(?:按任务|任务清单|进行中任务|提交任务|探索地点|搜索资源)", name)[0]
+    return name.strip(":：") or None
+
+
 # ---- 上交材料类任务（用户 2026-11-26 秘境面板实测样本）----
 # 【神兵使】上交百炼玄铁×30（0/30）
 # 背包【百炼玄铁】95/30，发送【提交物品】上交；不够或不想做可【放弃任务】
@@ -2208,10 +2228,12 @@ class Mission:
         """
         if not self.accept_all_tasks:
             return False
+        list_offer = parse_task_list_offer(blob)
         offered = (
             parse_kill_task(blob) is not None
             or parse_secret_trial_offer(blob)
             or parse_side_task_offer(blob)
+            or list_offer is not None
             or "遇见故人" in blob
             or ("新任务" in blob and "可接" in blob)
         )
@@ -2221,13 +2243,41 @@ class Mission:
         loc = parse_location(blob)
         ex = parse_explores(blob)
         key = "%s|%s|%s" % (self.current_realm(), loc[1] if loc else "?", ex)
+        day = datetime.now().strftime("%Y-%m-%d")
+        if list_offer:
+            key += "|" + list_offer
+            reject_key = "%s|%s" % (self.current_realm(), list_offer)
+            rejected = rs.get("task_rejected") or {}
+            if (rejected.get("day") == day
+                    and reject_key in (rejected.get("keys") or [])):
+                # 常驻清单不能吞掉主流程；等任务完成信号触发提交。
+                return False
         prev = rs.get("task_accepted") or {}
         if prev.get("key") == key and time.time() - float(prev.get("at", 0)) < 600:
             return True
         rs["task_accepted"] = {"key": key, "at": time.time()}
         rs["no_pending_task"] = False
         self._phase = "接受任务"
-        self.send_wait("接受任务")
+        reply = self.send_wait("接受任务")
+        if (list_offer and reply and "不能添加任务" in reply
+                and ("已经完成" in reply or "正在进行中" in reply)):
+            rejected = rs.get("task_rejected") or {}
+            if rejected.get("day") != day:
+                rejected = {"day": day, "keys": []}
+            if reject_key not in rejected["keys"]:
+                rejected["keys"].append(reject_key)
+            rs["task_rejected"] = rejected
+            self._save()
+            # 回执无法区分「已接未完成」和「今日已完成」：先尝试提交一次；
+            # 没有可提交就保留任务，后续完成信号仍会打提交闸。
+            self._phase = "提交任务"
+            submit = self.send_wait("提交任务", accept=_accept_submit)
+            if submit and "没有可提交" not in submit and not _is_status_page(submit):
+                self.log("任务 %s 已存在，已提交：%s" % (list_offer, submit[:40]))
+            else:
+                self.log("任务 %s 已接或今日已完成，当天不再重复接取，等待完成信号"
+                         % list_offer, "warn")
+            return True
         self.log("接受任务（所有任务都不放弃）")
         return True
 
