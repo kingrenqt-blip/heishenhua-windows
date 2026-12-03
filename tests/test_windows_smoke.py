@@ -193,7 +193,8 @@ class TestWindowsPackage(unittest.TestCase):
             "cfg = Config.load(r'%s/config.yaml')\n"
             "st = safety.State(SimpleNamespace(state_dir=tempfile.mkdtemp()))\n"
             "task = next(t for t in cfg.tasks if t['name'] == 'xixing_reward')\n"
-            "late = datetime.datetime(2026, 11, 22, 8, 11, 5).timestamp()\n"
+            # 2026-12-01 配置把 xixing_reward 从 08:10 错到 08:15，用例同步到 08:15:05
+            "late = datetime.datetime(2026, 11, 22, 8, 15, 5).timestamp()\n"
             "assert st.due(task, cfg, now=late)[0], st.due(task, cfg, now=late)\n"
             "st.consume_slot(task, now=late)\n"
             "assert not st.due(task, cfg, now=late)[0]\n"
@@ -1070,8 +1071,8 @@ class TestDungeonStatusMachineBothSides(unittest.TestCase):
                 '"副本探索中"', '"双修中"', '"当前未在副本中"',
                 "def _dd_observe(cfg, win, scale):",
                 "状态显示当前未在副本挂机，开始双修",
-                "副本满 12h 且打怪已做完，结束副本回双修",
-                "双修满 12h 且打怪已做完，再双修",
+                "副本满 12h 且打怪/合欢都做完，结束副本回双修",
+                "双修满 12h 且打怪/合欢都做完，再双修",
             ):
                 self.assertIn(needle, src, (root, needle))
 

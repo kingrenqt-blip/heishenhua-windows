@@ -2256,7 +2256,7 @@ class Control:
         提示也回实际发出的那条，别再显示占位符 X。
         """
         return self._mission_query(self.mission.read_today_now,
-                                   "今日秘境%s" % self.mission.current_realm())
+                                   "今日秘境#%s" % self.mission.current_realm())
 
     def _mission_query(self, fn, label):
         if not self.mission.snapshot().get("running"):

@@ -40,7 +40,7 @@ RE_TASK = re.compile(r"[（(](\d+)/(\d+)[）)]")
 # 买通行令指令由 config mission.buy_pass_command 动态放行（见 _type）
 SAFE_RE = re.compile(
     r"^(秘境|技能|状态|回血|骑乘#1|探索地点|搜索资源|进入传送阵|放弃传送阵|提交任务|提交物品|接受任务|秘境试炼"
-    r"|离开秘境|秘境地图|秘境返程|今日秘境(?:收益|\s*[神佛道巫妖龙]界)"
+    r"|离开秘境|秘境地图|秘境返程|今日秘境(?:收益|\s*#?\s*[神佛道巫妖龙]界)"
     r"|前往#\d{1,2}|进入秘境#[神佛道巫妖龙太古尾九]{1,6}界"
     r"|挑战镇魂#\d{1,2}|秘境#[aqwe]|升级阵法#\d{1,2})$"
 )
@@ -1356,7 +1356,7 @@ class Mission:
             return None
         name = self.current_realm()
         try:
-            b = self.send_wait("今日秘境%s" % name, accept=_accept_today,
+            b = self.send_wait("今日秘境#%s" % name, accept=_accept_today,
                                allow_stale=True)
         except Exception as exc:
             self.log("查今日探索程度失败：%s（跳过）" % exc, "warn")
@@ -2873,7 +2873,7 @@ class Mission:
         if nxt is None:
             # 路线走完：先按用户要求查今日秘境，全部⭐才离开切换界域
             self._phase = "核查探索进度"
-            b = self.send_wait("今日秘境%s" % self.current_realm(),
+            b = self.send_wait("今日秘境#%s" % self.current_realm(),
                                accept=_accept_today, allow_stale=True)
             if b and "当前不在该界" in b:
                 self.log("今日秘境显示不在 %s，等待界域校正" % self.current_realm(), "warn")
@@ -3001,7 +3001,7 @@ class Mission:
         if rs.get("seeded"):
             return
         name = self.current_realm()
-        b = self.send_wait("今日秘境%s" % name, accept=_accept_today,
+        b = self.send_wait("今日秘境#%s" % name, accept=_accept_today,
                            allow_stale=True)
         if (b and any(k in b for k in REALM_UNAVAILABLE)
                 and len(parse_today(b)) < 18):

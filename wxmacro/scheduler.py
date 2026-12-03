@@ -1627,9 +1627,15 @@ def parse_heishi(blob):
 
 
 def parse_role(blob):
-    """「角色」→ 等级/金币/战力等。"""
+    """「角色」→ 等级/金币/战力等。
+
+    2026-12-03 修正：「进入副本」回执里同时有「推荐等级:101~110」和「你的等级:106」，
+    旧正则先命中「推荐等级」→ 把 106 级读成 101 级（108 级读成 101），
+    110 级会被算成第 10 层而不是第 11 层。必须优先「你的等级」。
+    """
     out = {}
-    m = re.search(r"等级[：:](\d+)", blob.replace(" ", ""))
+    b = blob.replace(" ", "")
+    m = re.search(r"你的等级[：:](\d+)", b) or re.search(r"(?<!推荐)等级[：:](\d+)", b)
     if m:
         out["level"] = int(m.group(1))
     m = re.search(r"金币[：:]([\d,]+)", blob.replace(" ", ""))
@@ -2123,6 +2129,14 @@ def parse_zhaixing_progress(blob):
             out["token_max"] = int(m.group(2))
     elif re.search(r"没有摘星令|无摘星令", blob):
         out["token"] = 0
+    # 当前进度:第N层(战斗中) —— 玩家已经在某层战斗中（手动/上一轮留下的进度），
+    # 此时不应再发「进入」指令，直接发技能继续打（2026-12-04 实测：进场回执
+    # 「你正在挑战【Boss名】」不带层数，重复进场会导致 floor 丢失 + 白耗摘星令）。
+    m = re.search(r"当前进度[：:]*第?(\d+)层", blob)
+    if m:
+        out["current_floor"] = int(m.group(1))
+    out["in_battle"] = bool(
+        re.search(r"当前进度[：:]*第?\d+层[（(]?\s*战斗中", blob))
     return out
 
 
@@ -3455,6 +3469,12 @@ def _dd_dungeon_layer(cfg, win, scale, state=None):
             level = int((state.data.get("daguai_layer") or {}).get("level") or 0)
         except (TypeError, ValueError):
             level = 0
+    if level <= 1:
+        # 2026-12-03：状态缓存也没有（新装/换机后第一次）→ 再读本机等级台账，
+        # 避免 100+ 级号盲发「进入副本#1」被「太简单了，请挑战更高层数」拦掉。
+        lv, _ts = _ledger_level(cfg)
+        if lv:
+            level = int(lv)
     if level <= 0:
         return 1, 1
     layer = max(1, min(20, level // 10))
@@ -3463,6 +3483,72 @@ def _dd_dungeon_layer(cfg, win, scale, state=None):
                                       "at": time.time()}
         state.save()
     return level, layer
+
+
+def _dd_level_from_blob(blob):
+    """从副本类回执里读等级/层数 → (level, layer)，读不出返回 (0, 0)。
+
+    「进入副本【X】推荐等级:101~110 你的等级:106」优先用「你的等级」，
+    没有时用推荐区间下限推层（101~110 → 第 10 层）。
+    """
+    b = (blob or "").replace(" ", "")
+    m = re.search(r"你的等级[：:](\d+)", b)
+    if m:
+        lv = int(m.group(1))
+        return lv, max(1, min(20, lv // 10))
+    m = re.search(r"推荐等级[：:](\d+)\s*[~～\-]\s*(\d+)", b)
+    if m:
+        lo = int(m.group(1))
+        return 0, max(1, min(20, lo // 10))
+    return 0, 0
+
+
+def _dd_enter_dungeon(cfg, win, scale, state):
+    """按等级选层并发送「进入副本#N」；被「太简单」拦下就抬层重发。
+
+    2026-12-03 用户截图：等级没读出来时状态机盲发「进入副本#1」，
+    机器人回「❌该副本对你来说太简单了，请挑战更高层数」，整轮挂机白费。
+    这里发出的指令带回执：被拦就按回执里的「你的等级」重算层（没有则 +5 层
+    递增），最多抬 3 次（1→6→11→16），并把学到的等级写回 daguai_layer 缓存，
+    下一轮不会再从第 1 层开始。
+
+    返回 (send_result, level, layer)。
+    """
+    level, layer = _dd_dungeon_layer(cfg, win, scale, state)
+    cmd = "进入副本#%d" % layer
+    pre = _pre_sky_block(cfg, win)
+    sent = _send_plain(cfg, win, scale, cmd, wait=2.0)
+    blob = _collect_burst_replies(cfg, win, pre, want=1, settle=1.0, timeout=6.0) or ""
+    tries = 0
+    while ("太简单" in blob or "更高层数" in blob) and tries < 3:
+        tries += 1
+        hinted_level, hinted_layer = _dd_level_from_blob(blob)
+        if hinted_level <= 1:
+            # 「太简单」回执本身不带等级 → 再查一次「角色」，多半这会儿能读到
+            lv2, _layer2 = _dd_dungeon_layer(cfg, win, scale, state)
+            if lv2 > 1:
+                hinted_level = lv2
+                hinted_layer = max(1, min(20, lv2 // 10))
+        new_layer = hinted_layer if hinted_layer else min(20, layer + 5)
+        if new_layer <= layer:
+            new_layer = min(20, layer + 1)
+        if hinted_level > 1:
+            level = hinted_level
+        layer = new_layer
+        if state is not None:
+            state.data["daguai_layer"] = {"layer": layer, "level": level,
+                                          "at": time.time()}
+            state.save()
+        cmd = "进入副本#%d" % layer
+        pre = _pre_sky_block(cfg, win)
+        sent = _send_plain(cfg, win, scale, cmd, wait=2.0)
+        blob = _collect_burst_replies(cfg, win, pre, want=1, settle=1.0,
+                                      timeout=6.0) or ""
+        record(cfg, "dd_enter_escalate", command=cmd, layer=layer,
+               ok=bool(sent.get("ok")), raw=blob[:120])
+    record(cfg, "dd_enter", command=cmd, layer=layer, level=level,
+           ok=bool(sent.get("ok")), raw=blob[:120])
+    return sent, level, layer
 
 
 def _dd_sync_observation(state, obs, now_ts):
@@ -3847,11 +3933,9 @@ def _run_dual_dungeon(cfg, win, scale, state):
         # 挂机，收益照拿；打怪任务在副本里照常自愈执行。busy_enter=True →
         # 这段副本收尾只看 12h 满，不因打怪/合欢做完就立刻又去撞双修。
         steps.append(_send_plain(cfg, win, scale, "结束副本"))
-        level, layer = _dd_dungeon_layer(cfg, win, scale, state)
-        steps += [
-            _send_plain(cfg, win, scale, "开始副本"),
-            _send_plain(cfg, win, scale, "进入副本#%d" % layer),
-        ]
+        steps.append(_send_plain(cfg, win, scale, "开始副本"))
+        sent_enter, level, layer = _dd_enter_dungeon(cfg, win, scale, state)
+        steps.append(sent_enter)
         _dd_transition(state, "dungeon", now_ts, busy_enter=True, busy_dual_tried=False)
         return {"status": "sent", "phase": "dungeon", "level": level,
                 "layer": layer, "steps": steps,
@@ -3899,12 +3983,12 @@ def _run_dual_dungeon(cfg, win, scale, state):
         if full and not tasks_done:
             # 副本满 12h 且打怪/合欢任一未完 → 结束副本后立刻重开重进，
             # 不回双修；即使打怪已满，只剩合欢也不能提前收尾。
-            level, layer = _dd_dungeon_layer(cfg, win, scale, state)
             steps = [
                 _send_plain(cfg, win, scale, "结束副本"),
                 _send_plain(cfg, win, scale, "开始副本"),
-                _send_plain(cfg, win, scale, "进入副本#%d" % layer),
             ]
+            sent_enter, level, layer = _dd_enter_dungeon(cfg, win, scale, state)
+            steps.append(sent_enter)
             if parse_dd_busy(_peek_reply(cfg, win, mark)):
                 # 结束副本没生效（回执还是「正在副本中」）→ 补发一轮，防死循环只补一次。
                 steps += [
@@ -3923,11 +4007,9 @@ def _run_dual_dungeon(cfg, win, scale, state):
         if parse_dd_busy(_peek_reply(cfg, win, mark)):
             # 双修还是被拒（占用没解开，多半是对方还在副本里）→ 不再空等，
             # 按用户 2026-11-30 定：转入副本挂机，满 12h 再试双修。
-            level, layer = _dd_dungeon_layer(cfg, win, scale, state)
-            steps += [
-                _send_plain(cfg, win, scale, "开始副本"),
-                _send_plain(cfg, win, scale, "进入副本#%d" % layer),
-            ]
+            steps.append(_send_plain(cfg, win, scale, "开始副本"))
+            sent_enter, level, layer = _dd_enter_dungeon(cfg, win, scale, state)
+            steps.append(sent_enter)
             _dd_transition(state, "dungeon", now_ts, busy_enter=True, busy_dual_tried=True)
             return {"status": "sent", "phase": "dungeon", "level": level,
                     "layer": layer, "steps": steps,
@@ -3946,11 +4028,9 @@ def _run_dual_dungeon(cfg, win, scale, state):
     steps = [_send_plain(cfg, win, scale, "结束双修")]
     if not tasks_done:
         # 打怪或合欢任一未完 → 开副本继续对应任务
-        level, layer = _dd_dungeon_layer(cfg, win, scale, state)
-        steps += [
-            _send_plain(cfg, win, scale, "开始副本"),
-            _send_plain(cfg, win, scale, "进入副本#%d" % layer),
-        ]
+        steps.append(_send_plain(cfg, win, scale, "开始副本"))
+        sent_enter, level, layer = _dd_enter_dungeon(cfg, win, scale, state)
+        steps.append(sent_enter)
         if parse_dd_busy(_peek_reply(cfg, win, mark)):
             # 「进入副本」被旧副本拦住 → 结束旧副本后重新开+进同一层（用户 2026-11-26）。
             steps += [
@@ -5826,6 +5906,21 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         if safe_floor is not None and target > safe_floor:
             return finish("属性斩杀线：当前属性最高安全到第 %d 层，今日下一层是第 %d 层，"
                           "不进场硬闯（闪避/3、生命/5+防御×2 均不达标）" % (safe_floor, target))
+
+    # 玩家已经在某层战斗中（今日摘星显示「当前进度:第N层(战斗中)」，多为手动/
+    # 上一轮留下的进度）：标记已进场 + 用 current_floor 填当前层，跳过下面的
+    # 「进入」指令直接发技能——避免重复消耗摘星令，且进场回执（「你正在挑战
+    # 【Boss名】」）不带层数会导致 floor 丢失（2026-12-04 实测记成「第 ? 层阵亡」）。
+    if daily.get("in_battle") and not daily.get("died") and not daily.get("blocked_next"):
+        cur = daily.get("current_floor") or daily.get("today_floor")
+        if cur:
+            data["floor"] = cur
+        if daily.get("today_floor"):
+            data["today_floor"] = daily["today_floor"]
+        data["entered_day"] = day
+        state.save()
+        record_ledger(cfg, ledger, event="tower_resume_in_battle",
+                      floor=cur, day=day, blob=(daily_blob or "")[:200])
 
     # 3) 进场（每日仅一轮，进场后的状态记在 entered_day 上）
     if data.get("entered_day") != day:
