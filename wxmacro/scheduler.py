@@ -3334,9 +3334,10 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
 
 
 # ---- 双修↔副本 12 小时状态机（用户 2026-11-23）----
-# 规则（用户确认）：
+# 规则（2026-12-03 用户确认）：
 #   1) 双修按「实际开始时间」满 12 小时才结束；早于 12h 一律不结束双修。
-#   2) 满 12h 后结束双修：当天打怪次数没用完 → 开副本去打怪；用完了 → 再双修（重新计时 12h）。
+#   2) 满 12h 后不限时段：打怪/合欢任一未满 → 结束双修、开副本继续任务；
+#      两项都完成 → 再双修（重新计时 12h）。
 #   3) 副本中：打怪 + 合欢魔主当天都做完 → 立刻结束副本回双修（不再挂满 12h）。
 # 状态存 state.data["dual_dungeon"] = {"phase": "dual"|"dungeon", "started_at": ts}。
 DUAL_CYCLE_SEC = 12 * 3600
@@ -3344,30 +3345,6 @@ DUAL_CYCLE_SEC = 12 * 3600
 # 每 30 分钟会同时命中。切换后 5 分钟内不允许再次切换，避免对同一次状态切换
 # 发两遍「结束副本/双修」。
 DUNGEON_SWITCH_COOLDOWN_SEC = 300
-
-# 2026-12-02 用户：双修没满 12h 一律不结束；就算满了，也只在凌晨（打怪/合欢开工
-# 时段）才结束去开副本打怪，其余时间继续挂双修，挂机经验最大化。
-DUAL_TO_DUNGEON_WINDOW = ("00:00", "08:00")
-
-
-def _dual_to_dungeon_open(cfg, now=None):
-    """是否允许「结束双修 → 开副本打怪」：仅凌晨窗口（dual_dungeon 配置可覆盖）。"""
-    sec = cfg.raw.get("dual_dungeon") or {}
-    win = sec.get("dual_to_dungeon_window") or DUAL_TO_DUNGEON_WINDOW
-
-    def _minutes(s):
-        hh, mm = str(s).split(":")[:2]
-        return int(hh) * 60 + int(mm)
-
-    try:
-        start, end = _minutes(win[0]), _minutes(win[1])
-    except Exception:
-        start, end = 0, 8 * 60
-    lt = time.localtime(now if now is not None else time.time())
-    cur = lt.tm_hour * 60 + lt.tm_min
-    if start <= end:
-        return start <= cur < end
-    return cur >= start or cur < end      # 跨零点窗口
 
 # 游戏「状态」回复实测（2026-11-25）：
 #   副本探索中 / 双修中(与【玩家255x】) / 当前未在副本中
@@ -3919,9 +3896,9 @@ def _run_dual_dungeon(cfg, win, scale, state):
             _dd_transition(state, "dual", now_ts)
             return {"status": "sent", "phase": "dual", "steps": steps,
                     "why": "打怪+合欢做完，结束副本回双修（不再进副本挂机）" + drift_note}
-        if full and not d_done:
-            # 2026-11-26 用户定：副本满 12h 且当天打怪没做完 → 结束副本后立刻重开重进，
-            # 不回双修（不然刚开出来的 12h 双修档期里今天的打怪次数就废了）。
+        if full and not tasks_done:
+            # 副本满 12h 且打怪/合欢任一未完 → 结束副本后立刻重开重进，
+            # 不回双修；即使打怪已满，只剩合欢也不能提前收尾。
             level, layer = _dd_dungeon_layer(cfg, win, scale, state)
             steps = [
                 _send_plain(cfg, win, scale, "结束副本"),
@@ -3938,7 +3915,7 @@ def _run_dual_dungeon(cfg, win, scale, state):
             _dd_transition(state, "dungeon", now_ts)
             return {"status": "sent", "phase": "dungeon", "level": level,
                     "layer": layer, "steps": steps,
-                    "why": "副本满 12h 且打怪未完，结束副本后重新进副本" + drift_note}
+                    "why": "副本满 12h 且打怪/合欢未完，结束副本后重新进副本" + drift_note}
         steps = [
             _send_plain(cfg, win, scale, "结束副本"),
             _send_plain(cfg, win, scale, "双修"),
@@ -3956,7 +3933,7 @@ def _run_dual_dungeon(cfg, win, scale, state):
                     "layer": layer, "steps": steps,
                     "why": "收尾双修被拒（正在副本中），转入副本挂机，这段挂满 12h 再试" + drift_note}
         _dd_transition(state, "dual", now_ts)
-        reason = "副本满 12h 且打怪已做完，结束副本回双修" if full else "打怪+合欢做完，结束副本回双修"
+        reason = "副本满 12h 且打怪/合欢都做完，结束副本回双修" if full else "打怪+合欢做完，结束副本回双修"
         return {"status": "sent", "phase": "dual", "steps": steps,
                 "why": reason + drift_note}
 
@@ -3964,16 +3941,11 @@ def _run_dual_dungeon(cfg, win, scale, state):
     if not full:
         return {"status": "skipped",
                 "why": "双修未满 12 小时（%.1f/12h）%s" % (hours, drift_note)}
-    # 2026-12-02 用户：双修满 12h 且打怪没做完，也只有凌晨才结束双修去开副本；
-    # 其余时间继续挂双修（结束指令必须在这条 return 之后，绝不能先发再判断）。
-    if not d_done and not _dual_to_dungeon_open(cfg, now_ts):
-        return {"status": "skipped",
-                "why": "双修已满 12h，但未到凌晨打怪/合欢窗口（%s-%s），继续双修不结束"
-                       % tuple(DUAL_TO_DUNGEON_WINDOW)}
+    # 2026-12-03：满 12h 后只看两份任务台账，不再限制凌晨窗口。
     mark = _reply_mark(cfg, win)
     steps = [_send_plain(cfg, win, scale, "结束双修")]
-    if not d_done:
-        # 还有打怪任务可做 → 开副本去打
+    if not tasks_done:
+        # 打怪或合欢任一未完 → 开副本继续对应任务
         level, layer = _dd_dungeon_layer(cfg, win, scale, state)
         steps += [
             _send_plain(cfg, win, scale, "开始副本"),
@@ -3988,29 +3960,16 @@ def _run_dual_dungeon(cfg, win, scale, state):
             ]
         _dd_transition(state, "dungeon", now_ts)
         return {"status": "sent", "phase": "dungeon", "level": level, "layer": layer,
-                "steps": steps, "why": "双修满 12h，开副本打怪" + drift_note}
-    # 打怪已做完 → 再双修（重新计时 12h）
+                "steps": steps, "why": "双修满 12h，开副本完成打怪/合欢" + drift_note}
+    # 打怪+合欢都做完 → 再双修（重新计时 12h）
     steps.append(_send_plain(cfg, win, scale, "双修"))
     if parse_dd_busy(_peek_reply(cfg, win, mark)):
-        if tasks_done:
-            # 任务都满额：只等双修，绝不进副本挂机（用户 2026-12-01）。
-            return {"status": "skipped",
-                    "why": "打怪/合欢当天都做完，只等双修；双修仍被占用（正在副本中），下一轮再试"}
-        # 双修被拒（正在副本中，占用多半是对方的）→ 不空等，转入副本挂机
-        # （用户 2026-11-30），满 12h 再回双修。
-        level, layer = _dd_dungeon_layer(cfg, win, scale, state)
-        steps += [
-            _send_plain(cfg, win, scale, "结束副本"),
-            _send_plain(cfg, win, scale, "开始副本"),
-            _send_plain(cfg, win, scale, "进入副本#%d" % layer),
-        ]
-        _dd_transition(state, "dungeon", now_ts, busy_enter=True, busy_dual_tried=True)
-        return {"status": "sent", "phase": "dungeon", "level": level,
-                "layer": layer, "steps": steps,
-                "why": "重开双修被拒（正在副本中），转入副本挂机，这段挂满 12h 再试" + drift_note}
+        # 任务都满额：只等双修，绝不进副本挂机。
+        return {"status": "skipped",
+                "why": "打怪/合欢当天都做完，只等双修；双修仍被占用（正在副本中），下一轮再试"}
     _dd_transition(state, "dual", now_ts)
     return {"status": "sent", "phase": "dual", "steps": steps,
-            "why": "双修满 12h 且打怪已做完，再双修" + drift_note}
+            "why": "双修满 12h 且打怪/合欢都做完，再双修" + drift_note}
 
 
 def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
@@ -6187,10 +6146,10 @@ def _run_daguai(cfg, win, scale, state, task=None):
     day = time.strftime("%Y-%m-%d")
     name = (task or {}).get("name") or "daguai"
 
-    # 0a) 2026-12-02 用户：双修没满 12h 绝不能被「打怪」的预处理「结束双修」打断
-    #     （实测 10:07 把只挂了 26 分钟的双修结束掉，白丢挂机经验）。这里的规则与
-    #     dungeon_loop 一致：在双修中 → 满 12h 且处于凌晨窗口才结束双修去做打怪；
-    #     不满 12h、或满了但不在窗口 → 整轮跳过，等状态机在凌晨收尾。
+    # 0a) 双修没满 12h 绝不能被「打怪」的预处理「结束双修」打断
+    #     （实测 10:07 把只挂了 26 分钟的双修结束掉，白丢挂机经验）。
+    #     2026-12-03 用户：满 12h 后打怪不限时段，不再受 dungeon_loop 的
+    #     凌晨窗口约束；只有未满 12h 才整轮跳过，避免白天永远打不完配额。
     #     本来就不在双修（副本中/未挂机）时照旧执行，不影响打怪配额。
     #     只认状态机显式记下的 dual_dungeon（不用 _dd_state 反推，避免刚启动时
     #     把「副本中/未知」误当双修而永久跳过打怪）；仍以游戏「状态」回复为准。
@@ -6206,10 +6165,6 @@ def _run_daguai(cfg, win, scale, state, task=None):
         if mode == "dual" and elapsed < DUAL_CYCLE_SEC:
             return {"status": "skipped",
                     "why": "双修未满 12 小时（%.1f/12h），打怪不结束双修" % (elapsed / 3600.0)}
-        if mode == "dual" and not _dual_to_dungeon_open(cfg, now):
-            return {"status": "skipped",
-                    "why": "双修已满 12 小时，但未到凌晨打怪窗口（%s-%s），不结束双修"
-                           % tuple(DUAL_TO_DUNGEON_WINDOW)}
 
     # 0) 用户 2026-11-29：打怪优先于双修——先「结束双修」，再「进入副本#N」，
     #    否则角色在双修里，「打怪」只会被「请先发送【开始副本】或【进入副本#层数】」

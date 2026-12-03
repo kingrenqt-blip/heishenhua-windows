@@ -2815,16 +2815,24 @@ class Mission:
     def _gather_next_hop(self, cur, target):
         """去采集目的地的下一跳：游戏只允许沿路线走，不能直接跳到任意编号。
 
-        优先按攻略路线顺序朝目标走一格；路线不含目标时用已学到的地图边 BFS
-        找最短路径的第一步；都算不出返回 None（调用方退回直发目标编号）。
+        2026-12-03 修复：**BFS 优先，route 兜底**。
+        route 是「探索顺序」（单向线性），不是地图物理连接。比如九尾妖界从
+        05 去 04，route 建议走 05→09（绕 14 站），但 BFS 能沿真实地图边直接
+        跳到相邻节点。只有地图边完全没学到（edges 为空）时，才退回按 route
+        走一格——此时也只朝 route 中离目标更近的方向。
         """
         if cur is None or cur == target:
             return None
-        if self.route and cur in self.route and target in self.route:
+        rs = self.realm_state()
+        edges = rs.get("edges") or {}
+        path = self._bfs_to(rs, cur, target)
+        if path:
+            return path[0]
+        # BFS 没找到：退回 route 兜底（仅在 edges 为空时用 route，避免错误绕远）
+        if not edges and self.route and cur in self.route and target in self.route:
             i, j = self.route.index(cur), self.route.index(target)
             return self.route[i + (1 if j > i else -1)]
-        path = self._bfs_to(self.realm_state(), cur, target)
-        return path[0] if path else None
+        return None
 
     @staticmethod
     def _bfs_to(rs, start, goal):
