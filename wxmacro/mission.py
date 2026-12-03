@@ -50,7 +50,7 @@ SAFE_RE = re.compile(
 # 用户 2026-11-25：秘境与世界boss冷却共用（同一组技能），池子由 scheduler 统一
 # 维护在 .wxmacro/skill_cd_shared.json；放空（CD 中）也写进这个共用池，跨战斗
 # 和世界boss都避开，不再用 mission.json 里各自为政的 skill_cast。
-SKILL_ORDER = ("e", "w", "q")
+SKILL_ORDER = ("a", "q", "w", "e")  # 全部就绪时按 a/q/w/e 顺序出手
 SKILL_CD_SEC = 600  # 保留给旧配置/兼容；实际冷却时长以共用池 worldboss.skill_cd_sec 为准
 
 # ---- 当日界域台账（用户 2026-11-21）----
@@ -2606,8 +2606,9 @@ class Mission:
             usable = {k: v for k, v in ready.items()
                       if k == "a" or k in shared_ready}
             key = pick_skill(usable)
-            if key != "a":
-                ready[key] = False
+            # a 也标记本轮已用，否则永远优先 a，轮不到 q/w/e；
+            # 全部不可用或冷却时 pick_skill 仍保留免费 a 兜底。
+            ready[key] = False
             b = self.send_wait("秘境#%s" % key, accept=_accept_battle)
             skill_uses += 1
             total_hits += 1
