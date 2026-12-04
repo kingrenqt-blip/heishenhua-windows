@@ -17,7 +17,14 @@ rem --quiet: no pause, used when invoked by the pull script / scheduled task
 if /I "%~1"=="--quiet" set "WXMACRO_QUIET=1"
 set "TASK=wxmacro-daily-update"
 set "OLD_TASK=wxmacro-hourly-update"
+rem Time comes from the console page (Overview > Software auto-update), which
+rem writes .wxmacro\auto_update_time.txt. Fall back to 04:00 when absent.
 set "AT=04:00"
+set "AT_FILE=%~dp0.wxmacro\auto_update_time.txt"
+if exist "%AT_FILE%" (
+  set /p AT_SAVED=<"%AT_FILE%"
+  if defined AT_SAVED set "AT=%AT_SAVED%"
+)
 set "RUNNER=%~dp0hourly-update-restart.ps1"
 
 if not exist "%RUNNER%" (
@@ -52,6 +59,7 @@ echo   Run it now : schtasks /Run /TN "%TASK%"
 echo   Log file   : .wxmacro\logs\hourly-update.log
 echo   Remove it  : schtasks /Delete /TN "%TASK%" /F
 echo.
-echo Change the time: edit the AT= line near the top of this file, then run it again.
+echo Change the time: open the console page > Overview > Software auto-update,
+echo or edit .wxmacro\auto_update_time.txt (HH:MM), then run this file again.
 if not defined WXMACRO_QUIET pause
 exit /b 0

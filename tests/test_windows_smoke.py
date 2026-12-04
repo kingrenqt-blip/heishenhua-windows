@@ -296,6 +296,8 @@ class TestWindowsPackage(unittest.TestCase):
         self.assertIn("/ST %AT%", inst)
         self.assertIn("hourly-update-restart.ps1", inst)
         self.assertIn("schtasks /Delete", inst)
+        # 2026-12-04 用户：控制台页面可改自动更新时间，拉取代码后按保存值重建任务
+        self.assertIn("auto_update_time.txt", inst)
         # 从旧的每小时任务升级：必须顺手删掉旧任务，避免两套并存
         self.assertIn("wxmacro-hourly-update", inst)
         # 拉取脚本自动调用时不能停住等回车

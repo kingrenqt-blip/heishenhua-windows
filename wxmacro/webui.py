@@ -642,7 +642,7 @@ function render(){
   else if (CUR === 'mission') p.innerHTML = missionHtml();
   else if (CUR === 'stats') p.innerHTML = statsPageHtml();
   else p.innerHTML = taskHtml(rowByName(CUR));
-  if (CUR === 'overview'){ syncPickAll(); loadTarget(); }
+  if (CUR === 'overview'){ syncPickAll(); loadTarget(); loadAutoUpdate(); }
   refreshDynamic();
 }
 
@@ -754,6 +754,18 @@ function overviewHtml(){
    <div class="kv dim" id="tg-runtime"></div>
    <div class="row"><button onclick="saveTarget()">保存目标群设置</button></div>
    <pre id="target-res" class="res"></pre>
+  </div>
+  <div class="panel" style="margin-top:10px">
+   <h2>软件自动更新</h2>
+   <div class="kv dim" id="au-note">每天到点自动拉取 GitHub 最新代码并重启控制台（Windows 计划任务 wxmacro-daily-update）。保存后立即更新系统任务，下次拉取代码也会沿用这个时间。</div>
+   <div class="row">
+    <label class="kv" style="margin:0">更新时间
+     <input type="time" id="au-time" step="60" style="margin-left:6px">
+    </label>
+    <button id="au-save" onclick="saveAutoUpdate()">保存更新时间</button>
+    <span class="dim">存进 .wxmacro，拉取代码不会覆盖</span>
+   </div>
+   <pre id="au-res" class="res"></pre>
   </div>
   <table id="tasks">
    <thead><tr><th style="width:34px"><input type="checkbox" id="pick-all" title="全选/全不选" onclick="pickAll(this.checked)"></th><th>任务</th><th>指令</th><th style="width:210px">计划</th><th class="nw">今日</th><th class="nw">上限</th><th class="nw">上次</th><th class="nw">开关</th><th style="width:100%">状态</th></tr></thead>
@@ -1710,6 +1722,41 @@ async function saveTarget(){
   toast('已保存 ' + names.length + ' 个群名' + (r.default ? '，默认群 ' + r.default : '') + (auto ? '，自动切群开' : '，自动切群关'));
 }
 
+async function loadAutoUpdate(){
+  try{
+    const d = await (await fetch('/api/update')).json();
+    const supported = !!d.supported;
+    const el = document.getElementById('au-time');
+    if (el && document.activeElement !== el) el.value = d.time || '04:00';
+    const btn = document.getElementById('au-save');
+    if (btn) btn.disabled = !supported;
+    const note = document.getElementById('au-note');
+    if (note){
+      if (!supported){
+        note.innerHTML = 'macOS 端不做定时自动更新：这里的时间只保存，不会更新系统任务；请手动运行「拉取代码并重启.command」。';
+      }else{
+        note.innerHTML = '每天 <b>' + esc(d.time) + '</b> 自动拉取 GitHub 最新代码并重启控制台（计划任务 <b>'
+          + esc(d.task) + '</b>）。保存后立即更新系统任务，下次拉取代码也会沿用这个时间。';
+      }
+    }
+  }catch(e){ /* 控制台重启时静默，下一轮再来 */ }
+}
+async function saveAutoUpdate(){
+  const el = document.getElementById('au-time');
+  const res = document.getElementById('au-res');
+  const val = el ? el.value : '';
+  if (!val){ toast('请选择更新时间'); return; }
+  if (res) res.textContent = '保存中…';
+  let r = null;
+  try{ r = await post('/api/update', {time: val}); }
+  catch(e){ if (res) res.textContent = String(e); return; }
+  if (res) res.textContent = JSON.stringify(r, null, 2);
+  if (!r || !r.ok){ toast((r && r.why) || '保存失败'); return; }
+  toast('已保存 ' + r.time + (r.applied ? '，系统计划任务已更新'
+    : '；系统计划任务未更新：' + (r.why || '')), r.applied);
+  loadAutoUpdate();
+}
+
 let _pollFails = 0;
 // 三台实例今日次数（共享库 task_counter）：10 秒一次，别跟着 2 秒轮询打库
 let _cntAt = 0;
@@ -1928,6 +1975,97 @@ def clean_at(values):
             seen.add(val)
             out.append(val)
     return sorted(out)
+
+
+AUTO_UPDATE_TASK = "wxmacro-daily-update"
+AUTO_UPDATE_TIME_FILE = "auto_update_time.txt"
+AUTO_UPDATE_DEFAULT = "04:00"
+
+
+def normalize_hhmm(value):
+    """把 4:5 / 04:05 统一成 HH:MM；非法返回空串。"""
+    m = re.match(r"^(\d{1,2}):(\d{1,2})$", str(value or "").strip())
+    if not m:
+        return ""
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return ""
+    return "%02d:%02d" % (hh, mm)
+
+
+def auto_update_time(cfg):
+    """当前生效的软件自动更新时间：控制台覆盖 > config.yaml > 04:00。
+
+    覆盖文件放 .wxmacro（拉取代码时 /XD .wxmacro），不会被 git reset 冲掉。
+    """
+    try:
+        with open(os.path.join(cfg.state_dir, AUTO_UPDATE_TIME_FILE),
+                  "r", encoding="utf-8") as fh:
+            val = normalize_hhmm(fh.read())
+        if val:
+            return val
+    except OSError:
+        pass
+    raw = cfg.raw.get("auto_update") or {}
+    return normalize_hhmm(raw.get("time")) or AUTO_UPDATE_DEFAULT
+
+
+def save_auto_update_time(cfg, value):
+    """保存控制台设置的时间；非法值抛 ValueError。"""
+    val = normalize_hhmm(value)
+    if not val:
+        raise ValueError("时间格式应为 HH:MM（00:00~23:59）")
+    os.makedirs(cfg.state_dir, exist_ok=True)
+    path = os.path.join(cfg.state_dir, AUTO_UPDATE_TIME_FILE)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(val + "\n")
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(val + "\n")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return val
+
+
+def apply_auto_update_time(cfg, value):
+    """让系统每日更新计划改用新时间，返回 {applied, why}。
+
+    Windows 端由 install_daily_update.bat 注册 wxmacro-daily-update 计划任务；
+    macOS 端不做定时自动更新（手动运行「拉取代码并重启.command」）。
+    """
+    if os.name != "nt":
+        return {"applied": False,
+                "why": "macOS 端不做定时自动更新，请手动运行「拉取代码并重启.command」"}
+    why = ""
+    try:
+        proc = subprocess.run(
+            ["schtasks", "/Change", "/TN", AUTO_UPDATE_TASK, "/ST", value],
+            capture_output=True, text=True, errors="replace", timeout=15)
+        if proc.returncode == 0:
+            return {"applied": True, "why": ""}
+        why = (proc.stderr or proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = str(exc)
+    # 任务还没注册过 / 改不动：直接调安装脚本按已保存的时间重建
+    script = os.path.join(os.path.dirname(os.path.abspath(cfg.path)),
+                          "install_daily_update.bat")
+    if os.path.exists(script):
+        try:
+            proc = subprocess.run(["cmd", "/c", script, "--quiet"],
+                                  cwd=os.path.dirname(script),
+                                  capture_output=True, text=True,
+                                  errors="replace", timeout=60)
+            if proc.returncode == 0:
+                return {"applied": True, "why": ""}
+            why = (proc.stderr or proc.stdout or why or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            why = str(exc)
+    return {"applied": False, "why": "计划任务更新失败：%s" % (why or "未知原因")}
 
 
 PORT_FILE = "webui.port"
@@ -2191,6 +2329,32 @@ class Control:
         scheduler.record(self.cfg, "ui", action="cfg",
                          detail="修改任务配置 %s：%s" % (name, json.dumps(patch, ensure_ascii=False)))
         return patch
+
+    def get_auto_update(self):
+        """总览页「软件自动更新」卡片：当前时间 + 本机是否支持改计划任务。"""
+        return {
+            "time": auto_update_time(self.cfg),
+            "default": AUTO_UPDATE_DEFAULT,
+            "task": AUTO_UPDATE_TASK,
+            "supported": os.name == "nt",
+            "override": os.path.exists(
+                os.path.join(self.cfg.state_dir, AUTO_UPDATE_TIME_FILE)),
+        }
+
+    def set_auto_update(self, value):
+        """保存自动更新时间，并立即让 Windows 计划任务改用新时间。"""
+        try:
+            val = save_auto_update_time(self.cfg, value)
+        except ValueError as exc:
+            return {"ok": False, "why": str(exc)}
+        applied = apply_auto_update_time(self.cfg, val)
+        scheduler.record(
+            self.cfg, "ui", action="auto_update",
+            detail="软件自动更新时间改为 %s%s" % (
+                val,
+                "" if applied["applied"] else "（系统任务未更新：%s）" % applied["why"]))
+        return {"ok": True, "time": val,
+                "applied": bool(applied["applied"]), "why": applied["why"]}
 
     def set_zhenhun_cfg(self, targets=None, mode=None):
         """秘境页「挑战镇魂」：改打法/清单，立刻对运行中的秘境生效。
@@ -2463,6 +2627,8 @@ def make_handler(control):
                 self._json({"logs": _tail_logs(control.cfg)})
             elif self.path == "/api/target":
                 self._json(control.get_target())
+            elif self.path == "/api/update":
+                self._json(control.get_auto_update())
             elif self.path == "/api/batch/status":
                 self._json(control.batch_status())
             elif self.path == "/api/liujie/rounds":
@@ -2502,6 +2668,10 @@ def make_handler(control):
                 self._json(control.set_target(body.get("title_contains"),
                                               body.get("default"),
                                               body.get("auto_switch")))
+                return
+            if self.path == "/api/update":
+                body = self._body_json()
+                self._json(control.set_auto_update(body.get("time")))
                 return
             if self.path == "/api/mission/zhenhun":
                 body = self._body_json()
