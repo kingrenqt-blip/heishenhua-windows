@@ -1499,6 +1499,10 @@ def snapshot(cfg, win, tag):
     return path
 
 
+# 微信窗口整个消失时尝试 Dock 还原的时间戳（每分钟最多一次）
+_REOPEN_STATE = {"at": 0.0}
+
+
 def prepare(cfg, state, pin=True):
     """取窗口也走同一把轮转锁：pin_window / Dock 还原会移动窗口、抢前台，
     不能和另一个任务正在进行的截图、点击、读回复交错。锁可重入，已经在
@@ -1515,7 +1519,12 @@ def _prepare_unlocked(cfg, state, pin=True):
             raise
         aliases = capture.owner_aliases(cfg)
         if capture.find_offscreen_twin(aliases) is None:
-            raise
+            # 2026-12-04：微信主窗口被点关闭/藏进托盘时，窗口列表里一个都没有，
+            # 旧逻辑直接放弃，任务只能每 10 秒空转等用户手动打开（实机空了 69 分钟）。
+            # 现在也走一次 Dock 还原把它拉回来，但最多每分钟一次，防止狂点 Dock。
+            if time.time() - float(_REOPEN_STATE.get("at") or 0) < 60:
+                raise
+            _REOPEN_STATE["at"] = time.time()
         ok, msg = capture.restore_via_dock(aliases)
         record(cfg, "restore_window", ok=ok, detail=msg)
         if not ok:
