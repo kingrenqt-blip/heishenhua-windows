@@ -1663,8 +1663,8 @@ function paintTargetPanel(){
   paintGroupRuntime();
 }
 
-// 群一直不回复就换下一个群（用户 2026-11-29）：把运行时状态显示出来，
-// 方便一眼看出「现在在哪个群、连续几次没回复、上次换群是什么时候」。
+// 群连续 180 秒无回复就换下一个群：把运行时状态显示出来，
+// 方便一眼看出「现在在哪个群、已经沉默多久、上次换群是什么时候」。
 function paintGroupRuntime(){
   const el = document.getElementById('tg-runtime');
   if (!el) return;
@@ -1672,7 +1672,7 @@ function paintGroupRuntime(){
   const parts = [];
   if (rt.group) parts.push('当前群：' + rt.group);
   else parts.push('当前群：还没校验过');
-  if (rt.limit) parts.push(`连续无回复 ${rt.silent || 0}/${rt.limit}`);
+  if (rt.limit_sec) parts.push(`连续无回复 ${rt.silent_sec || 0}/${rt.limit_sec} 秒`);
   if (rt.last_switch_at) {
     parts.push('上次换群：' + new Date(rt.last_switch_at * 1000).toLocaleTimeString()
                + (rt.last_switch_to ? ' → ' + rt.last_switch_to : ''));
@@ -2364,11 +2364,12 @@ class Control:
                 "auto_switch": safety.auto_switch_enabled(self.cfg),
                 "override_default": override["default"],
                 "override_auto_switch": override["auto_switch"],
-                # 群一直不回复就换下一个群（用户 2026-11-29）：面板上直接把运行时
+                # 群连续 180 秒无回复就换下一个群：面板上直接把运行时
                 # 状态显示出来，省得翻台账才知道「现在到底在哪个群」。
                 "runtime": {"group": rt.get("name") or "",
-                            "silent": int(rt.get("silent") or 0),
-                            "limit": scheduler.group_silent_limit(self.cfg),
+                            "silent_sec": int(time.time() - float(rt.get("silent_since") or 0))
+                                          if rt.get("silent_since") else 0,
+                            "limit_sec": scheduler.group_silent_sec(self.cfg),
                             "last_switch_at": float(rt.get("last_switch_at") or 0),
                             "last_switch_to": rt.get("last_to") or ""},
                 "source": "web" if os.path.exists(

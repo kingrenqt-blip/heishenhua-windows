@@ -1818,7 +1818,9 @@ def parse_skill_board(blob, now=None):
     到点即好）。实测 boss# 技能回复会附面板：
     =====我的技能=====【神威斩】cd:00:26:44【天帝之怒】cd:00:26:50…
     判定：名字后跟「cd:墙钟」且未到点=不能放；到点/「可用/可以」=能放；
-    跟 X/Y 且 Y>=X=能放；Y<X 或技能不在面板/读不出=不能放（保守）。
+    跟 X/Y 且 Y>=X=能放；Y<X=不能放；技能不在面板=未知，按能放处理
+    （2026-12-04 用户：面板 OCR 残缺时不能只剩 a，q/w/e 也要能出手；
+    真在冷却的交给秘境+世界boss 共用池挡住，放空再写回池子）。
     """
     ready = {}
     if not blob:
@@ -1830,7 +1832,9 @@ def parse_skill_board(blob, now=None):
     for key, name in BOSS_SKILLS.items():
         i = compact.find(name)
         if i < 0:
-            ready[key] = False
+            # 面板里没读到该技能=未知，不判死；判 False 会让 q/w/e 在
+            # 面板 OCR 残缺时整场只剩 a 能发（用户 2026-12-04）。
+            ready[key] = True
             continue
         window = compact[i:i + 24]
         # cd:HH:MM:SS（OCR 常把 : 读成其它分隔符，与争霸面板同款宽松匹配）
@@ -2432,8 +2436,8 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
                 if _clear_mijing_battle(cfg, win, scale):
                     attempts += 1     # 给原指令一次重发机会
                     time.sleep(1.0)
-        # 到这里就是「发了但一条合格回复都没有」：记一次群沉默，够数就换群
-        # （用户 2026-11-29：一直没回复的群自动切下一个）。换群不重发本条指令，
+        # 到这里就是「发了但一条合格回复都没有」：检查当前群沉默了多久，
+        # 满 180 秒（所有任务共享计时）就换下一个群。换群不重发本条指令，
         # 避免把消耗金币/次数的指令在另一个群再打一遍。
         _note_group_silent(cfg, win, scale, what=text)
         return ""
@@ -2796,9 +2800,10 @@ def _ensure_chat(cfg, win, task=None, img=None):
     try:
         info = safety.verify_target(cfg, capture.title_crops(img, cfg), **extra)
         matched = info.get("matched") or ""
-        # 换了群（自动切/用户手动点）→ 沉默计数从头数，别把上一个群的账记到新群上
+        # 换了群（自动切/用户手动点）或首次识别到群 → 沉默计时从这一刻重新开始，
+        # 别把上一个群的沉默时长记到新群头上（2026-12-04）。
         if matched and matched != _GROUP_STATE.get("name"):
-            _GROUP_STATE["silent"] = 0
+            _GROUP_STATE["silent_since"] = time.time()
         _GROUP_STATE["name"] = matched or _GROUP_STATE.get("name") or ""
         return info, img
     except safety.GuardError as exc:
@@ -2826,6 +2831,7 @@ def _ensure_chat(cfg, win, task=None, img=None):
             raise second
         _record_switch(cfg, task, target, True, title=info.get("title_text"))
         _GROUP_STATE["name"] = info.get("matched") or target
+        _GROUP_STATE["silent_since"] = time.time()
         return info, img2
     except safety.GuardError:
         raise
@@ -2842,13 +2848,13 @@ def _guard_chat(cfg, win, task=None):
         raise act.ActError("会话校验失败：%s" % exc)
 
 
-# ---- 群一直不回复就换下一个群（用户 2026-11-29）----
+# ---- 群连续 3 分钟无回复就换下一个群（2026-12-04 用户确认的方案）----
 # 群里的机器人被踢 / 被禁言 / 群消息被限流时，指令发得出去但永远等不到回复，
-# 任务就整晚空转。这里按「连续读不到回复」计数：同一个群连续 N 次（默认 3）
-# 没拿到任何符合 accept 的回复，就切到白名单里的下一个群接着跑，切完必须重新
-# 校验标题区才算成功；任何一条合格回复都清零。计数只在内存：重启后重新数，
-# 最多再多等 3 轮，不必落盘（state.json 是整份覆盖写，越少掺和越安全）。
-_GROUP_STATE = {"name": "", "silent": 0, "last_switch_at": 0.0,
+# 任务就整晚空转。这里按「当前群连续多久没有合格回复」计时：所有任务共享同一份
+# 沉默起点，任意一条符合 accept 的回复立即重置；满 silent_switch_after_sec
+# （默认 180 秒）就切到白名单里的下一个群，切完必须重新校验标题区才算成功。
+# 计时只在内存，进程重启后从首次识别当前群重新计，不落盘。
+_GROUP_STATE = {"name": "", "silent_since": 0.0, "last_switch_at": 0.0,
                 "last_to": ""}
 
 
@@ -2857,28 +2863,14 @@ def _target_cfg(cfg):
     return raw if hasattr(raw, "get") else {}
 
 
-def group_silent_limit(cfg):
-    """连续几次「无回复」才换群（target.silent_switch_after，默认 3）。"""
-    raw = _target_cfg(cfg).get("silent_switch_after")
+def group_silent_sec(cfg):
+    """当前群连续多少秒没有合格回复才换群（target.silent_switch_after_sec，默认 180）。"""
+    raw = _target_cfg(cfg).get("silent_switch_after_sec")
     try:
-        n = 3 if raw is None else int(raw)
+        n = 180 if raw is None else int(raw)
     except (TypeError, ValueError):
-        n = 3
+        n = 180
     return max(1, n)
-
-
-def group_switch_cooldown(cfg):
-    """两次换群之间至少隔多久（target.silent_switch_cooldown_sec，默认 600 秒）。
-
-    没有这个间隔，一个任务里连发几条查询就会把几个群一路点过去，反而把本来
-    正常的群也换掉。写 0 表示不设间隔（测试/手动调参用）。
-    """
-    raw = _target_cfg(cfg).get("silent_switch_cooldown_sec")
-    try:
-        n = 600 if raw is None else int(raw)
-    except (TypeError, ValueError):
-        n = 600
-    return max(0, n)
 
 
 def next_group(cfg, current=""):
@@ -2892,12 +2884,12 @@ def next_group(cfg, current=""):
 
 
 def _note_group_reply(cfg=None):
-    """读到任何一条合格回复 → 这个群还活着，清零。"""
-    _GROUP_STATE["silent"] = 0
+    """读到任何一条合格回复 → 这个群还活着，沉默计时从现在重新开始。"""
+    _GROUP_STATE["silent_since"] = time.time()
 
 
 def _note_group_silent(cfg, win, scale, what=""):
-    """又一次读不到回复：够数就换下一个群，换成功清零；换失败继续数。
+    """一次查询没拿到合格回复：沉默满 180 秒就换下一个群，换成功后重新计时。
 
     换群只是兜底优化，任何异常（配置/窗口/OCR 出问题）都不许往上冒——
     它挂在 `_query_reply` 的出口上，抛出去就等于整条发送链路崩了。
@@ -2908,18 +2900,21 @@ def _note_group_silent(cfg, win, scale, what=""):
             return False
         if not safety.auto_switch_enabled(cfg):
             return False
-        _GROUP_STATE["silent"] = int(_GROUP_STATE.get("silent") or 0) + 1
-        if _GROUP_STATE["silent"] < group_silent_limit(cfg):
-            return False
         now = time.time()
-        if now - float(_GROUP_STATE.get("last_switch_at") or 0) < group_switch_cooldown(cfg):
+        since = float(_GROUP_STATE.get("silent_since") or 0)
+        if since <= 0:
+            # 还没识别过群：先开始计时，不立刻切
+            _GROUP_STATE["silent_since"] = now
+            return False
+        silent_sec = now - since
+        if silent_sec < group_silent_sec(cfg):
             return False
         cur = _GROUP_STATE.get("name") or ""
         target = next_group(cfg, cur)
         if not target or target == cur:
             return False
-        _GROUP_STATE["last_switch_at"] = now     # 失败也计时，不要连环点击
-        silent = _GROUP_STATE["silent"]
+        _GROUP_STATE["last_switch_at"] = now
+        silent = int(silent_sec)
         try:
             act.switch_chat(cfg, win, target)
             info = safety.verify_target(cfg, capture.title_crops(capture.capture(win), cfg),
@@ -2927,14 +2922,14 @@ def _note_group_silent(cfg, win, scale, what=""):
         except Exception as exc:  # 切群任何异常都不能把发送链路带崩，只记账
             record(cfg, "group_switch", frm=cur, to=target, ok=False, why=str(exc)[:200])
             record_ledger(cfg, "group", event="switch_failed", frm=cur, to=target,
-                          silent=silent, what=what, why=str(exc)[:200])
+                          silent_sec=silent, what=what, why=str(exc)[:200])
             return False
-        _GROUP_STATE.update(name=info.get("matched") or target, silent=0,
-                            last_to=target)
+        _GROUP_STATE.update(name=info.get("matched") or target,
+                            silent_since=time.time(), last_to=target)
         record(cfg, "group_switch", frm=cur, to=target, ok=True,
-               why="%d 次无回复" % silent, title=info.get("title_text"))
-        record_ledger(cfg, "group", event="switch", frm=cur, to=target, silent=silent,
-                      what=what, title=info.get("title_text"))
+               why="%d 秒无回复" % silent, title=info.get("title_text"))
+        record_ledger(cfg, "group", event="switch", frm=cur, to=target,
+                      silent_sec=silent, what=what, title=info.get("title_text"))
         return True
     except Exception:  # 配置读不出/记录失败等：当作没换，继续下一轮
         return False
