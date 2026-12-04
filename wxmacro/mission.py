@@ -1388,6 +1388,7 @@ class Mission:
         rs = self.realm_state()
         rs["counts"].update(counts)
         rs["seeded"] = True
+        rs["seed_date"] = datetime.now().strftime("%Y-%m-%d")
         self._save()
         prog = today_progress(b, self._explore_limit())
         self.log("%s 今日探索程度：%s" % (name, self._progress_desc(prog)), "win")
@@ -2920,20 +2921,43 @@ class Mission:
         return path[::-1]
 
     def _route_next(self):
-        """攻略路线：当前点在路线里就按顺序去下一个点（探索满与否都前进）。"""
-        if self._route_degraded or not self.route:
-            return None
-        cur = self._loc[1] if self._loc else None
-        if cur not in self.route:
-            return None
+        """攻略路线：按当前方向去下一站；到端点就折返，保证每个点都会再经过。
+
+        2026-12-04 用户：路线是按顺序设计的，走到 4 就停会漏掉中途没探满的点
+        （18/20 一整天都是 0 次）。改成端点折返的双向循环。
+        """
+        return self._route_neighbor(self._loc[1] if self._loc else None)[0]
+
+    def _route_dir(self):
+        """当前行走方向：1 正向、-1 反向。"""
+        return 1 if int(self.realm_state().get("route_dir") or 1) >= 0 else -1
+
+    def _flip_route_dir(self):
+        rs = self.realm_state()
+        rs["route_dir"] = -self._route_dir()
+        # 折返时给「反复搜寻」的点一次重试机会，别让它当天被永久跳过
+        rs["exhausted"] = {}
+        self._save()
+
+    def _route_neighbor(self, cur):
+        """返回 (下一站, 是否到达路线端点)。只读，不改方向。"""
+        if self._route_degraded or not self.route or cur not in self.route:
+            return None, False
+        if len(self.route) < 2:
+            return None, False
         idx = self.route.index(cur)
-        return self.route[idx + 1] if idx + 1 < len(self.route) else None
+        d = self._route_dir()
+        if 0 <= idx + d < len(self.route):
+            return self.route[idx + d], False
+        return self.route[idx - d], True
 
     def _move(self):
         rs = self.realm_state()
-        nxt = self._route_next()
-        if nxt is None:
-            # 路线走完：先按用户要求查今日秘境，全部⭐才离开切换界域
+        cur = self._loc[1] if self._loc else None
+        nxt, at_end = self._route_neighbor(cur)
+        if at_end:
+            # 到路线端点：查今日秘境，全部⭐才离开；否则折返继续走，
+            # 让中途没探满的点在回程补上（2026-12-04 用户确认）。
             self._phase = "核查探索进度"
             b = self.send_wait("今日秘境#%s" % self.current_realm(),
                                accept=_accept_today, allow_stale=True)
@@ -2944,7 +2968,13 @@ class Mission:
                 self.log("%s 全部探索完成（全⭐），离开切换界域" % self.current_realm(), "win")
                 self._leave_realm()
                 return
-            # 没走完就继续：回退到按地图选点的旧逻辑
+            self._flip_route_dir()
+            nxt, _ = self._route_neighbor(cur)
+            if nxt is None:
+                return
+            self.log("路线到头，折返继续（下一站 #%02d）" % nxt)
+        if nxt is None:
+            # 当前点不在路线里：只能回退到按地图选点的旧逻辑
             self._phase = "查看地图"
             b = self.send_wait("秘境地图", timeout=35, accept=_accept_map, allow_stale=True)
             if not b:
@@ -3060,8 +3090,11 @@ class Mission:
 
     def _seed_counts(self):
         rs = self.realm_state()
-        if rs.get("seeded"):
+        today = datetime.now().strftime("%Y-%m-%d")
+        # 今日秘境是每日记录：跨天必须重读，否则 counts/exhausted 还是昨天的
+        if rs.get("seeded") and rs.get("seed_date") == today:
             return
+        new_day = bool(rs.get("seed_date")) and rs.get("seed_date") != today
         name = self.current_realm()
         b = self.send_wait("今日秘境#%s" % name, accept=_accept_today,
                            allow_stale=True)
@@ -3091,8 +3124,13 @@ class Mission:
                      (name, self._realm_fail_streak, self.max_realm_fail), "warn")
             return
         counts = parse_today(b)
-        rs["counts"].update(counts)
+        if new_day:
+            rs["counts"] = dict(counts)   # 新的一天以今日秘境为准，丢掉昨天的
+            rs["exhausted"] = {}
+        else:
+            rs["counts"].update(counts)
         rs["seeded"] = True
+        rs["seed_date"] = today
         self._realm_fail_streak = 0
         prog = today_progress(b, self._explore_limit())
         if _today_all_done(b, self._explore_limit()):
