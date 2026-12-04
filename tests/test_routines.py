@@ -1265,6 +1265,33 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(self.state.data.get("hehuan_boss_alive"), day)
         self.assertFalse(scheduler._dd_hehuan_done(self.cfg, self.state))
 
+    def test_hehuan_silent_probe_keeps_attacking_when_boss_alive(self):
+        # 2026-12-05 用户：「你已有合欢魔主，请先完成当前战斗」后不发技能——技能回复被
+        # 刷屏顶掉/深夜 OCR 漏识别，旧逻辑连续 2 次读不到就停，boss 还活着却不打。
+        # 修复：silent 达 3 次插「合欢魔主」探针，boss 还在就清零继续打，直到击杀。
+        panel = "boss:合欢魔主 hp:12,000 战斗指令【合欢#a/q】"
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            "⚠️你已有合欢魔主，请先完成当前战斗！",  # 召唤查询：alive，进技能循环
+            "", "", "",                              # 合欢#a/#q/#a 三次读不到 → silent=3
+            panel,                                   # 探针：boss 还活着 → 清零继续
+            "合欢#q 造成伤害",                        # 继续打（非击杀、非冷却）
+            "击杀 结算奖励",                          # 击杀
+        ))
+        self.assertEqual(out["status"], "sent")
+        self.assertIsNotNone(out["killed_in"], "boss 还活着时不该因读不到回复停手")
+        self.assertNotIn("hehuan_boss_alive", self.state.data)
+
+    def test_hehuan_silent_probe_gone_triggers_resummon(self):
+        # 连续读不到回复后探针确认 boss 已消散 → 走 gone 当场重召，而不是停手空等下一轮。
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            "合欢魔主已召唤",
+            "", "", "",                              # 三次技能回复读不到 → silent=3
+            "当前没有你召唤的合欢魔主",               # 探针：gone → 当场重召
+            "合欢魔主已召唤", "击杀 结算奖励",
+        ))
+        self.assertEqual(out["status"], "sent")
+        self.assertIsNotNone(out["killed_in"])
+
     def test_routine_dry_run_sends_nothing(self):
         task = next(t for t in self.cfg.tasks if t["name"] == "garden_care")
         with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \

@@ -4679,10 +4679,33 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                 reply = _query_reply(cfg, win, scale, skill, accept=lambda b: True, timeout=15)
                 if not reply:
                     silent += 1
-                    if silent >= 2:
-                        settle(False, why="连续两次读不到攻击回复，停止")
-                        return {"status": "sent", "summon_replied": True, "killed_in": None,
-                                "why": "连续两次读不到攻击回复，停止"}
+                    if silent >= 3:
+                        # 连续读不到技能回复（深夜群静 OCR 漏识别 / 播报被刷屏顶出可视区）：
+                        # 旧逻辑连续 2 次就停，boss 明明还活着却不打了（2026-12-05 用户：
+                        # 「你已有合欢魔主」却不发技能）。改为先插一次「合欢魔主」探针
+                        # 确认 boss 还在不在——活着就清零继续打，没了才走重召/收尾，
+                        # 与世界boss「读不到回复就转查询重探」一致，不轻易停手。
+                        probe = _query_reply(
+                            cfg, win, scale, "合欢魔主",
+                            accept=lambda b: (_hehuan_boss_alive(b) or
+                                              any(k in b for k in _HEHUAN_GONE_KEYS)),
+                            timeout=15)
+                        if _hehuan_boss_alive(probe):
+                            silent = 0
+                            continue
+                        if probe and any(k in probe for k in _HEHUAN_GONE_KEYS):
+                            exhausted, have = gone(probe)
+                            if exhausted:
+                                return {"status": "skipped", "summon_replied": True,
+                                        "why": "boss 已不在，台账显示今日已召唤 %d/%d 次，当天停止" % (have, cap)}
+                            resummon = True
+                            break
+                        # 探针也读不出：再给一轮机会，silent>=4 才真正停（防刷屏空打）
+                        if silent >= 4:
+                            settle(False, why="连续读不到攻击回复且探针无回复，停止",
+                                   skipped_cd=skipped_cd)
+                            return {"status": "sent", "summon_replied": True, "killed_in": None,
+                                    "why": "连续读不到攻击回复，停止"}
                     continue
                 silent = 0
                 if any(k in reply for k in ("结算", "击杀", "奖励", "掉落", "结束")):
