@@ -4604,6 +4604,18 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                 _sync_counter(cfg, state, name="hehuan_mozhu")
             return exhausted, have
 
+        def mark_exhausted(source, reply=""):
+            """游戏已确认满额：对齐共享台账、校准到 cap、回写并当天停发。"""
+            have = max(cap, _hehuan_recorded_summons(cfg, state, today))
+            state.data["hehuan_day"] = {"date": today, "summons": have}
+            state.data["hehuan_halt"] = today
+            state.save()
+            record_ledger(cfg, "hehuan", event="exhausted", date=today,
+                          summons=have, cap=cap, source=source,
+                          blob=(reply or "")[:200])
+            _sync_counter(cfg, state, name="hehuan_mozhu")
+            return have
+
         # 2026-12-03：每轮入口先对齐本机共享台账；gone 时还会再核对一次。
         _hehuan_recorded_summons(cfg, state, today)
         for _round in range(2):  # 首轮 + 当场重召 1 次；不要一轮连发一串
@@ -4615,6 +4627,13 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             flagged = (state.data.get("hehuan_boss_alive") or "") == today
             if not flagged:
                 if (state.data.get("hehuan_halt") or "") == today:
+                    have = _hehuan_summons(state, today)
+                    if have < cap:
+                        # 旧版只写 halt 未校准 summons；升级后首轮自动补账。
+                        have = mark_exhausted("legacy_halt")
+                        return {"status": "skipped",
+                                "why": "今日召唤次数已用尽，台账已校准 %d/%d，等明日 0 点重置"
+                                       % (have, cap)}
                     return {"status": "skipped", "why": "今日召唤次数已用尽，等明日 0 点重置"}
                 have = _hehuan_summons(state, today)
                 if have >= cap:
@@ -4640,14 +4659,7 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                 if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
                     # 游戏明确告知当日额度耗尽：先读本地/共享台账，再以游戏回执
                     # 校准到 cap 并回写共享库；不能只写 halt，留下旧的 3/5、4/5。
-                    have = max(cap, _hehuan_recorded_summons(cfg, state, today))
-                    state.data["hehuan_day"] = {"date": today, "summons": have}
-                    state.data["hehuan_halt"] = today
-                    state.save()
-                    record_ledger(cfg, "hehuan", event="exhausted", date=today,
-                                  summons=have, cap=cap, source="game_reply",
-                                  blob=(blob or "")[:200])
-                    _sync_counter(cfg, state, name="hehuan_mozhu")
+                    have = mark_exhausted("game_reply", blob)
                     return {"status": "skipped",
                             "why": "游戏回执今日召唤次数已用尽，台账已校准 %d/%d，当天停止"
                                    % (have, cap)}

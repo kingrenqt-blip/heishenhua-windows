@@ -1217,6 +1217,23 @@ class TestRoutines(unittest.TestCase):
         self.assertIn("用尽", out2["why"])
         self.assertEqual(sent2, [])
 
+    def test_hehuan_legacy_halt_backfills_counter(self):
+        # 旧版收到次数用尽只写 halt、没改 summons；升级后首轮应补齐历史台账。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 3}
+        self.state.data["hehuan_halt"] = day
+        with mock.patch.object(scheduler, "_sync_counter") as sync, \
+             mock.patch.object(scheduler, "record_ledger") as ledger:
+            out, sent = self._run("hehuan_mozhu", query_replies=())
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("5/5", out["why"])
+        self.assertEqual(sent, [])
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)
+        sync.assert_any_call(self.cfg, self.state, name="hehuan_mozhu")
+        self.assertTrue(any(c.kwargs.get("event") == "exhausted"
+                            and c.kwargs.get("source") == "legacy_halt"
+                            for c in ledger.call_args_list))
+
     def test_hehuan_panel_with_cooldown_line_attacks(self):
         # 2026-11-26 用户：boss 面板里就写着「下次召唤冷却：30分钟」，旧逻辑当成
         # 召唤失败整晚只查不打 → 面板=boss 在场，必须直接进技能循环。
