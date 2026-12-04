@@ -3896,6 +3896,11 @@ def _run_dual_dungeon(cfg, win, scale, state):
     """
     if state is None:
         return {"status": "failed", "why": "缺状态"}
+    mission = getattr(state, "mission", None)
+    # 秘境里的普通「状态」同样会显示「当前未在副本中」，不能把秘境当成普通副本
+    # 收尾；秘境运行期间整轮跳过，避免插入「结束副本 / 双修」打断采集与移动。
+    if mission is not None and mission.snapshot().get("running"):
+        return {"status": "skipped", "why": "秘境任务运行中，暂停双修/副本状态机"}
     now_ts = time.time()
     # 2026-12-01：两个入口同时命中时，只允许第一个真正切换；后一个在冷却期内
     # 直接跳过（连「状态」都不发），避免同一分钟重复「结束副本/双修」。

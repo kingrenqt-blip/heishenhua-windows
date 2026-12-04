@@ -1007,6 +1007,17 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(sent, ["双修"])
         self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
 
+    def test_dual_dungeon_skips_while_mission_running(self):
+        # 秘境里普通「状态」也显示未在副本中，不能据此结束副本或开始双修。
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=8, hehuan_today=5)
+        self.state.mission = mock.Mock()
+        self.state.mission.snapshot.return_value = {"running": True, "phase": "采集任务"}
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_NONE,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("秘境任务运行中", out["why"])
+        self.assertEqual(sent, [])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dungeon")
+
     def test_parse_dd_busy(self):
         self.assertTrue(scheduler.parse_dd_busy(DD_BUSY_BLOB))
         self.assertFalse(scheduler.parse_dd_busy(STATUS_DUNGEON_13H))
