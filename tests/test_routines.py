@@ -1,0 +1,5143 @@
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from wxmacro import capture, mission, safety, scheduler
+from wxmacro.config import Config
+
+YAML = """
+window: {owner: 微信}
+target: {title_contains: ["部落4~15本①群"]}
+regions:
+  title: {x0: 0.19, y0: 0.0, x1: 0.8, y1: 0.06}
+  messages: {x0: 0.19, y0: 0.06, x1: 1.0, y1: 0.81}
+  composer: {x0: 0.2, y0: 0.82, x1: 0.97, y1: 0.95}
+limits:
+  per_day_max: 200
+  min_interval_sec: 40
+  jitter_pct: 0.2
+  quiet_hours: []
+forbidden: [寻宝boss, 扫荡摘星]
+equip:
+  batch_command: 批量免费一键升级#1#2#3#4#5#6#7#8#9#10
+zhenling: {}
+zhenfa:
+  upgrade_slots: [9, 10, 1]
+paiwei:
+  skill: a
+  max_blows: 5
+  daily_people: 5
+worldboss:
+  summon_min_sec: 1800
+  attempt_min_sec: 600
+  summon_max: 24
+  summon_max_wait_sec: 1800
+  skill_cd_sec: 600
+zhengba:
+  skills: [a, q, w, e]
+tasks:
+  - {name: boss_a, command: boss#a, interval_sec: 1800}
+  - {name: off_task, command: 签到, at: ["08:05"], enabled: false}
+  - {name: garden_care, command: 收获/除虫/一键种植, interval_sec: 14400, routine: garden}
+  - {name: dungeon_loop, command: 副本, at: ["08:40"], routine: dungeon}
+  - {name: daguai, command: 打怪, interval_sec: 1860, daily_max: 8}
+  - {name: hehuan_mozhu, command: 合欢魔主, interval_sec: 2160, daily_max: 5, routine: hehuan}
+  - {name: dungeon_close, command: 结束副本→双修, interval_sec: 600, routine: dungeon_close}
+  - {name: equip_upgrade, command: 批量免费一键升级#1~#10, at: ["08:06"], routine: equip}
+  - {name: zhenling_awaken, command: 装备, at: ["08:30"], routine: zhenling}
+  - {name: zhenling_auto, command: 背包 阵灵→装备→一键觉醒, at: ["08:30"], routine: zhenling_auto}
+  - {name: zhenfa_upgrade, command: 升级阵法#9/10/1, at: ["08:35"], routine: zhenfa}
+  - {name: xp_card, command: 状态→金币购买#22, at: ["08:25"], routine: xp_card}
+  - {name: zhengba_a, command: 争霸技能→争霸#技能, interval_sec: 300, routine: zhengba}
+  - {name: paiwei_challenge, command: 排位, at: ["09:30"], routine: paiwei}
+  - {name: worldboss_loop, command: 世界boss, interval_sec: 300, ignore_quiet: true, routine: worldboss}
+"""
+
+# 游戏「状态」回复实测（2026-11-25）：副本探索中 / 双修中 / 当前未在副本中
+STATUS_DUAL_11H = ("@龙霸天======我的状态======双修中(与【玩家255x】)持续时长11小时0分钟"
+                   "当前血量:157770/157770开始时间:11/2507:00:00亲密度:247发送【结束双修】结算奖励")
+STATUS_DUAL_13H = STATUS_DUAL_11H.replace("持续时长11小时0分钟", "持续时长13小时0分钟")
+STATUS_DUNGEON_SHORT = ("@龙霸天======我的状态======k副本探索中持续时长1分钟"
+                        "当前血量:157770/157770开始时间:11/2507:00:00打怪可用")
+STATUS_DUNGEON_13H = STATUS_DUNGEON_SHORT.replace("持续时长1分钟", "持续时长13小时0分钟")
+STATUS_NONE = ("@龙霸天======我的状态======当前血量:157770/157770当前未在副本中"
+               "世界boss:今日已进攻3/24场双倍经验卡生效中(剩余133小时40分钟)")
+
+# 实测回执（用户 2026-11-26）：旧副本没结束就发双修/进副本会被拦在这里
+DD_BUSY_BLOB = "@龙霸天❌【龙霸天徒弟king】正在副本中，请先【结束副本】"
+
+# 实测回复（2026-11-19 真实 OCR，含形近字与分行噪声）
+ZHENFA_BLOB = (
+    "八卦阵法 已激活：乾天阵•天罡破军 生效等级 1 定位：单体爆发 身上刻画： "
+    "武器：刑天断首刃 乾•1级 头盔：祝融焚天冠 兑•1级 衣甲：女娲补天甲 离•1级 "
+    "裤子：共工触山裤 震•1级 鞋子：夸父逐日鞋 巽 2级 手套：黄帝擒蚩手 坎•1级 "
+    "项链：精卫衔石链 艮•1级 戒指：后羿射日戒 坤•1级 搜帝：应龙画江带 生门•2级 "
+    "披风：羲和御日披 开门.2级"
+)
+QIANTIAN_BLOB = (
+    "乾天阵．乾天界主 基础： 百炼玄铁 ×54 天金砂 ×92 乾纹石 x286 稀有： "
+    "太白精金 ×15 天罡符骨 ×3 核心：天罡战魂 ×16 阵灵：天罡阵灵 ×4"
+)
+HEISHI_BLOB = (
+    "［260804］混沌魂（195）322万 [401655] 乘黄魂 （16） 321万 "
+    "［264360］应龙魂（598）320万 ［293430］毕方魂（265）320万 "
+    "［940507」祷机魂（46） 310万"
+)
+ROLE_BLOB = (
+    "【龙霸天】 编号：YCJ3A3 流派：神族 等级：105 经验：30.9223亿/60亿 "
+    "生命：157770/157770 钻石：7288 金币：297425013 战力：445497"
+)
+
+# 2026-11-19 23:20 实测「排位」回复（20:00 已定榜，只显示前 20 名名字，无战力）
+PAIWEI_SETTLED_BLOB = (
+    "@sky每日排位i今日最终名次:第187名今日已结算,榜单将保留至明日明日0点后继续按此榜挑战;"
+    "未上榜者发送【排位】登记将排在末位不今日最终排行(共881人)"
+    "#1【鲸落】#2【羽】#3【玄宸】【sossos】#4#5【轩辕破天】#6【飞流】#7【妖月】"
+    "#8【冰魄】#9【回回回回】#10【胤风】#11【白也】【龘龘】#12【猫的小狗】#13#14【沧尧】"
+    "#15【崔巉】#16【紫月圣君】#17【赑屃】#18【孟川】#19【北凉王。】#20【静心】"
+)
+
+# 挑战期「排位」回复的预期形态：可挑战对象带战力（实测抓到前按此解析）
+PAIWEI_CHALLENGE_BLOB = (
+    "@sky当前名次:第187名可挑战对象(共20人)"
+    "#167【张三丰】战力500123#168【李四】战力445000#169【王五】战力430000#170【赵六】战力555555"
+)
+
+# 2026-11-20 实测世界boss 回复（真实 OCR，含分行噪声）
+BOSS_SUMMON_BLOB = (
+    "【龙霸天】成功召唤出全域强敌【每日魔王】 等级参考:lv.105 "
+    "boss生命:10000000/10000000 x物攻440 物防1 击杀奖励池:经验20000000(按伤害分配) "
+    "本群今日剩余召唤:99/100 召唤冷却1小时;今日24:00前未击杀则boss消失 "
+    "本群玩家可发送【boss#a】【boss#q/w/e】参与"
+)
+BOSS_ALIVE_BLOB = (
+    "群内boss战进行中 【每日魔王】 生命:4868589/10000000 "
+    "发送【boss#a】或【boss#q/w/e】参与"
+)
+BOSS_HIT_BLOB = (
+    "【神威斩】造成 274970 点伤害！ 暴击！ 神族【君临天下】无视敌方 80% 双防御 "
+    "敌人：9725030/10000000 你：157770/157770 你对BOSS 累计伤害：274970（100.0%）"
+)
+BOSS_KILL_BLOB = "你击杀了【每日魔王】！奖励已按伤害分配，boss已消失"
+# 2026-11-23 用户截图：本群没召唤 boss 时发 boss#a/q 被机器人拒
+BOSS_NOT_IN_GROUP_BLOB = (
+    "@龙霸天 世界 BOSS 需在召唤它的群内战斗，请回到该群使用【boss#a】或【boss#q/w/e】"
+)
+BOSS_LUNHUI_BLOB = "轮回boss【××】战斗进行中，发送boss#a继续攻击"
+# 2026-11-27：凌晨轮回boss流水线的战报播报，曾误判成 boss#a 转向轮回boss
+BOSS_LUNHUI_REPORT_BLOB = (
+    "@暖树如初【狐影刺】造成144790点伤害!暴击!【轮回boss-第2层荒野凶兽•獠牙巨狼】"
+    "被击败!奖励池:经验480,000金币1,000,000宠物蛋×2—群内轮回boss战已结束"
+)
+SKILL_BOARD_BLOB = (
+    "=====我的技能=====【神威斩】可用【天帝之怒】100/338"
+    "【神恩浩荡】300/538【天道裁决】500/938【回血】可用【回"
+)
+MISSION_STATUS_BLOB = "本地探索:0/3 坐骑速度:428 境内无时限 【五行道人】采集破阵石×20(0/20)"
+
+
+def equip_blob(entries):
+    """按实测格式拼「装备」回复：entries = [(slot, stat, progress%)]。"""
+    parts = ["======当前装备======"]
+    for slot, stat, prog in entries:
+        parts.append("【%d】【装备名】等级lv.105(%s)lv.2强化lv.10天罡阵灵%d%%" % (slot, stat, prog))
+    parts.append("======指令提示======升级#序号强化#序号")
+    return "".join(parts)
+
+
+class TestParsers(unittest.TestCase):
+    def test_parse_zhenfa(self):
+        out = scheduler.parse_zhenfa(ZHENFA_BLOB)
+        self.assertEqual(out["set"], "乾天阵•天罡破军")
+        self.assertEqual(out["set_level"], 1)
+        levels = {p["mark"]: p["level"] for p in out["pieces"]}
+        self.assertEqual(len(out["pieces"]), 10)
+        self.assertEqual(levels, {
+            "乾": 1, "兑": 1, "离": 1, "震": 1, "巽": 2,
+            "坎": 1, "艮": 1, "坤": 1, "生门": 2, "开门": 2,
+        })
+
+    def test_parse_zhenfa_empty(self):
+        self.assertEqual(scheduler.parse_zhenfa(""), {"pieces": []})
+
+    def test_parse_qiantian(self):
+        sec = scheduler.parse_qiantian(QIANTIAN_BLOB)["sections"]
+        self.assertEqual(sec["基础"], {"百炼玄铁": 54, "天金砂": 92, "乾纹石": 286})
+        self.assertEqual(sec["稀有"], {"太白精金": 15, "天罡符骨": 3})
+        self.assertEqual(sec["核心"], {"天罡战魂": 16})
+        self.assertEqual(sec["阵灵"], {"天罡阵灵": 4})
+
+    def test_parse_heishi(self):
+        offers = scheduler.parse_heishi(HEISHI_BLOB)
+        first = offers[0]
+        self.assertEqual(first, {"id": "260804", "item": "混沌魂", "qty": 195, "price_wan": 322})
+        # 分行噪声不影响编号在前、名字在后的单
+        self.assertEqual(offers[1], {"id": "401655", "item": "乘黄魂", "qty": 16, "price_wan": 321})
+        self.assertEqual(offers[2]["item"], "应龙魂")
+
+    def test_parse_role(self):
+        out = scheduler.parse_role(ROLE_BLOB)
+        self.assertEqual(out["level"], 105)
+        self.assertEqual(out["gold"], 297425013)
+        self.assertEqual(out["power"], 445497)
+        self.assertAlmostEqual(out["exp"], 30.9223)
+
+    def test_parse_role_prefers_your_level_over_recommend(self):
+        # 2026-12-03：「进入副本」回执同时含「推荐等级:101~110」「你的等级:106」，
+        # 旧正则先命中推荐等级 → 106 级被读成 101 级（110 级会少一层）。
+        blob = "@丙戌黄钟義进入副本【炎魔领域】推荐等级:101~110你的等级:106经验倍率:4.6x"
+        self.assertEqual(scheduler.parse_role(blob)["level"], 106)
+        self.assertEqual(scheduler._dd_level_from_blob(blob), (106, 10))
+        # 只有推荐区间时按区间下限推层：101~110 → 第 10 层
+        self.assertEqual(scheduler._dd_level_from_blob("推荐等级:101~110"), (0, 10))
+
+    def test_parse_equip(self):
+        # 实测格式（2026-11-19 真实 OCR）：阵灵名+觉醒进度% 跟在强化后面
+        blob = (
+            "======当前装备======【1】×【刑天断首刃】等级lv.105(攻击)lv.2强化lv.54a天罡阵灵53%"
+            "【2】【祝融焚天冠】等级lv.105(法防)lv.o泽海阵灵58%强化lv.18"
+            "【9】【应龙画江带】x等级lv.105(闪避)lv.2强化lv.42万象阵灵67%"
+            "【10】【羲和御日披】等级lv.105(生命)lv.o破界阵灵78%强化lv.44a"
+            "======指令提示======升级#序号强化#序号"
+        )
+        pieces = scheduler.parse_equip(blob)
+        by_slot = {p["slot"]: p for p in pieces}
+        self.assertEqual(len(pieces), 4)
+        self.assertEqual(by_slot[1]["stat"], "攻击")
+        self.assertEqual(by_slot[1]["progress"], 53)
+        self.assertEqual(by_slot[9], {"slot": 9, "stat": "闪避", "spirit": "万象阵灵", "progress": 67})
+        self.assertEqual(by_slot[10]["progress"], 78)
+        self.assertEqual(by_slot[2]["spirit"], "泽海阵灵")
+        self.assertEqual(by_slot[2]["progress"], 58)
+
+    def test_parse_bag_spirits(self):
+        blob = ("@sky========[113]天罡阵灵(25)[114]泽海阵灵×21"
+                "[115]万象阵灵(19)[116]破界阵灵(30)========⚠️背包已使用100/210")
+        self.assertEqual(scheduler.parse_bag_spirits(blob), {
+            "天罡阵灵": 25, "泽海阵灵": 21, "万象阵灵": 19, "破界阵灵": 30,
+        })
+        self.assertEqual(scheduler.parse_bag_spirits("背包 阵灵(25万金币)"), {})
+        self.assertEqual(scheduler.parse_bag_spirits("天罡阵灵53%泽海阵灵58%"), {})
+        self.assertEqual(scheduler.parse_bag_spirits("背包里没有阵灵"), {})
+        self.assertEqual(scheduler.parse_bag_spirits(""), {})
+
+    def test_parse_paiwei_settled(self):
+        out = scheduler.parse_paiwei(PAIWEI_SETTLED_BLOB)
+        self.assertEqual(out["rank"], 187)
+        self.assertTrue(out["settled"])
+        self.assertEqual(out["targets"][0], {"rank": 1, "name": "鲸落"})
+        names = [t["name"] for t in out["targets"]]
+        self.assertIn("轩辕破天", names)
+        self.assertIn("静心", names)
+        self.assertTrue(all("power" not in t for t in out["targets"]))
+
+    def test_parse_paiwei_challenge_with_power(self):
+        out = scheduler.parse_paiwei(PAIWEI_CHALLENGE_BLOB)
+        self.assertEqual(out["rank"], 187)
+        self.assertFalse(out["settled"])
+        self.assertEqual(out["targets"][0], {"rank": 167, "name": "张三丰", "power": 500123})
+        self.assertEqual(out["targets"][3], {"rank": 170, "name": "赵六", "power": 555555})
+
+    def test_parse_paiwei_no_rank(self):
+        out = scheduler.parse_paiwei("可挑战对象#167【张三丰】战力500123")
+        self.assertIsNone(out["rank"])
+        self.assertEqual(out["targets"][0]["power"], 500123)
+
+    def test_classify_paiwei_reply(self):
+        self.assertEqual(scheduler.classify_paiwei_reply(""), "unknown")
+        self.assertEqual(scheduler.classify_paiwei_reply("你击败了【王五】，排名上升至第169名"), "win")
+        self.assertEqual(scheduler.classify_paiwei_reply("你被反击击败，阵亡"), "lose")
+        self.assertEqual(scheduler.classify_paiwei_reply("双方难分胜负，可更换挑战目标"), "undecided")
+        self.assertEqual(scheduler.classify_paiwei_reply("阵法被动触发"), "unknown")
+
+    def test_classify_boss_status(self):
+        self.assertEqual(scheduler.classify_boss_status(""), None)
+        # 召唤成功（含「击杀奖励池」「消失」字样也不能误判 dead）
+        self.assertEqual(scheduler.classify_boss_status(BOSS_SUMMON_BLOB), "alive")
+        self.assertEqual(scheduler.classify_boss_status(BOSS_ALIVE_BLOB), "alive")
+        self.assertEqual(scheduler.classify_boss_status("【每日魔王】已被击杀，30分钟后可再次召唤"), "dead")
+        self.assertEqual(scheduler.classify_boss_status("召唤冷却中，请稍后再来"), "dead")
+        # 非 boss 战内容（如秘境状态被 OCR 顶到）读不出状态
+        self.assertEqual(scheduler.classify_boss_status(MISSION_STATUS_BLOB), None)
+
+    def test_parse_boss_hit(self):
+        self.assertEqual(scheduler.parse_boss_hit(""), None)
+        hit = scheduler.parse_boss_hit(BOSS_HIT_BLOB)
+        self.assertEqual(hit, {"status": "alive", "hp": 9725030, "hp_max": 10000000})
+        self.assertEqual(scheduler.parse_boss_hit(BOSS_KILL_BLOB), {"status": "dead"})
+        # 2026-11-27：轮回boss 与 worldboss 是独立任务，任何轮回boss文字都不
+        # 判 lunhui、不触发红线（战斗进行中 和 战报播报 都返回 None）。
+        self.assertIsNone(scheduler.parse_boss_hit(BOSS_LUNHUI_BLOB))
+        self.assertIsNone(scheduler.parse_boss_hit(BOSS_LUNHUI_REPORT_BLOB))
+        # boss 已死时 boss#a 没有 boss 战回复（读到别的消息文本）
+        self.assertIsNone(scheduler.parse_boss_hit(MISSION_STATUS_BLOB))
+
+    def test_parse_zhaixing_tower_need_enter(self):
+        # 2026-11-27 用户截图（@好运气）：技能被回「上一层已通关，请先进入第5层」。
+        # 「第5层」是目标层、不是已通关层 → need_enter=True，floor=5；调用方
+        # 据此重发进入指令而不是走 cleared 分支 +1 成 6。
+        blob = ("@好运气 ❌上一层已通关，请先发送【进入#摘星楼】挑战第5层"
+                "（每层须先进入再发送【摘星#技能】）")
+        info = scheduler.parse_zhaixing_tower(blob)
+        self.assertTrue(info["need_enter"])
+        self.assertEqual(info["floor"], 5)
+        # 这条含「通关」也会命中 cleared，但调用方 need_enter 分支优先，
+        # 不会再 +1；这里只验证解析层把两种语义分开。
+        normal = scheduler.parse_zhaixing_tower("@龙霸天 第4层通关，进入下一层")
+        self.assertTrue(normal["cleared"])
+        self.assertFalse(normal["need_enter"])
+        self.assertEqual(normal["floor"], 4)
+
+    def test_parse_zhaixing_tower_real_enter_blob(self):
+        # 2026-11-30 00:14 真实回执：进场成功是「摘星楼•1层|•枉死山魈【进入战斗】…
+        # 今日已挑战:1/50层发送【摘星#技能】开战」。此前两个 bug 叠加——
+        # 「今日已挑战:1/50层」被 ended 的「今日已」误判成已结束、层数格式
+        # 「摘星楼•N层」解析不出（只认「第N层」）→ floor=null+ended=True，
+        # 当天被误判弃疗，技能一发没发白耗 1 个摘星令。
+        real = ("@龙霸天摘星楼•1层|•枉死山魈【进入战斗】灰蒙蒙的轮回第一层瘴雾翻涌,"
+                "山魈利爪裹挟阴风朝你猛扑而来!防守方120,000/120,000消耗摘星令:1(剩余5)"
+                "今日已挑战:1/50层发送【摘星#技能】开战")
+        info = scheduler.parse_zhaixing_tower(real)
+        self.assertEqual(info["floor"], 1)     # 「摘星楼•1层」格式
+        self.assertFalse(info["ended"])        # 进度≠已结束
+        self.assertFalse(info["died"])         # boss 名「枉死山魈」不是阵亡
+        self.assertTrue(info["token_short"] is False)
+        # 真正的「已结束」仍要判对（含「今日挑战已结束」无在场特征）
+        done = scheduler.parse_zhaixing_tower(
+            "当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开")
+        self.assertTrue(done["ended"])
+
+    def test_parse_zhaixing_progress_death(self):
+        # 2026-11-27 用户要求：发「今日摘星」看今天有没有阵亡、死在哪层，
+        # 死过就不能进下一层。实测回执（2026-11-26 台账原文）：
+        real = ("@龙霸天今日摘星开始时间:2026-11-2604:35:02今日挑战层数:8/50"
+                "历史最高通关:第8层今日可扫最高:第7层"
+                "当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开"
+                "轮回石额度:0/2(每层消耗10)")
+        p = scheduler.parse_zhaixing_progress(real)
+        self.assertEqual(p["today_floor"], 8)   # 死在第 8 层
+        self.assertTrue(p["died"])               # 曾阵亡
+        self.assertTrue(p["blocked_next"])       # 不可进下一层
+        self.assertEqual(p["quota"], 0)
+        # 未阵亡的回执：不能误判死亡，照常爬塔
+        alive = scheduler.parse_zhaixing_progress(
+            "@龙霸天今日挑战层数:3/50当前进度:挑战中轮回石额度:50/100")
+        self.assertEqual(alive["today_floor"], 3)
+        self.assertFalse(alive["died"])
+        self.assertFalse(alive["blocked_next"])
+        # 「退出」导致的结束：died=False 但 blocked_next=True（当日同样不进层）
+        quit_blob = "今日挑战层数:5/50当前进度:今日挑战已结束(退出),不可进下一层"
+        q = scheduler.parse_zhaixing_progress(quit_blob)
+        self.assertFalse(q["died"])
+        self.assertTrue(q["blocked_next"])
+
+    def test_parse_zhaixing_progress_in_battle(self):
+        # 2026-12-04 实测（zhaixing.jsonl）：玩家手动/上一轮留下的进度，
+        # 今日摘星显示「当前进度:第7层(战斗中)」→ 应识别为已在战斗中，
+        # _run_zhaixing_tower 据此跳过重复「进入」、用 current_floor 填当前层。
+        real = ("@龙霸天今日摘星开始时间:2026-12-0400:09:06今日挑战层数:7/50"
+                "历史最高通关:第9层今日可扫最高:第8层"
+                "当前进度:第7层(战斗中)轮回石额度:0/0(每层消耗10)")
+        p = scheduler.parse_zhaixing_progress(real)
+        self.assertTrue(p["in_battle"])
+        self.assertEqual(p["current_floor"], 7)
+        self.assertEqual(p["today_floor"], 7)
+        self.assertFalse(p["died"])
+        self.assertFalse(p["blocked_next"])
+        # 「挑战中」不带「第N层(战斗中)」→ 不能误判为已在战斗中
+        alive = scheduler.parse_zhaixing_progress(
+            "@龙霸天今日挑战层数:3/50当前进度:挑战中轮回石额度:50/100")
+        self.assertFalse(alive.get("in_battle"))
+        # 已结束的回执 → 不能误判 in_battle
+        done = scheduler.parse_zhaixing_progress(
+            "@龙霸天今日挑战层数:8/50当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层")
+        self.assertFalse(done.get("in_battle"))
+        self.assertTrue(done["blocked_next"])
+
+    def test_parse_boss_not_in_group(self):
+        # 2026-11-23 用户截图：本群没 boss 时攻击被拒 → 要自己发世界boss召唤
+        self.assertTrue(scheduler.parse_boss_not_in_group(BOSS_NOT_IN_GROUP_BLOB))
+        self.assertTrue(scheduler.parse_boss_not_in_group(
+            "世界BOSS需在召唤它的群内战斗,请回到该群使用【boss#a】"))
+        # 正常 boss 战/召唤回复不能误判
+        self.assertFalse(scheduler.parse_boss_not_in_group(BOSS_HIT_BLOB))
+        self.assertFalse(scheduler.parse_boss_not_in_group(BOSS_SUMMON_BLOB))
+        self.assertFalse(scheduler.parse_boss_not_in_group(""))
+        self.assertFalse(scheduler.parse_boss_not_in_group(MISSION_STATUS_BLOB))
+
+    def test_parse_skill_board(self):
+        self.assertEqual(scheduler.parse_skill_board(""), {})
+        # 实测面板：数字是技能数值不是冷却，面板上列出的技能都能放（用户 2026-11-20）
+        ready = scheduler.parse_skill_board(SKILL_BOARD_BLOB)
+        self.assertEqual(ready, {"a": True, "q": True, "w": True, "e": True})
+        ready = scheduler.parse_skill_board("【天帝之怒】可用【神威斩】可用")
+        self.assertTrue(ready["q"])
+        self.assertTrue(ready["a"])
+        ready = scheduler.parse_skill_board("【神恩浩荡】300/538【天道裁决】500/938")
+        self.assertTrue(ready["w"])
+        self.assertTrue(ready["e"])
+        # 数字反序（Y<X，OCR 噪声/冷却形态）保守判不能放
+        ready = scheduler.parse_skill_board("【天帝之怒】338/100【神恩浩荡】538/300")
+        self.assertFalse(ready["q"])
+        self.assertFalse(ready["w"])
+        # 面板里没出现的技能=未知，按能放处理（2026-12-04：不能只剩 a 可发）
+        ready = scheduler.parse_skill_board("【神威斩】可用【回血】可用")
+        self.assertEqual(ready, {"a": True, "q": True, "w": True, "e": True})
+
+    def test_parse_skill_board_cd_format(self):
+        """2026-11-23：技能带 cd:HH:MM:SS = 冷却中不可用；到点/可用 = 能放。"""
+        # 墙钟 00:30:00：cd:00:26:44 已过=可用，cd:00:31:00 未到=不可用
+        now = datetime(2026, 11, 23, 0, 30, 0).timestamp()
+        blob = ("=====我的技能=====【神威斩】cd:00:26:44【天帝之怒】cd:00:31:00"
+                "【神恩浩荡】可用【天道裁决】cd:00:27:12")
+        ready = scheduler.parse_skill_board(blob, now=now)
+        self.assertTrue(ready["a"])      # cd 时间已过
+        self.assertFalse(ready["q"])     # cd 未到
+        self.assertTrue(ready["w"])      # 可用
+        self.assertTrue(ready["e"])      # cd 时间已过
+        # 面板里常见的一个技能「可用」紧跟另一个技能的 cd，不能被前一个吞掉
+        blob2 = "【天帝之怒】可用【神恩浩荡】cd:23:59:59"
+        ready2 = scheduler.parse_skill_board(blob2, now=now)
+        self.assertTrue(ready2["q"])
+        self.assertFalse(ready2["w"])
+
+    def test_reply_skill_cooling(self):
+        """技能回复 CD 字样识别（用户 2026-11-23：有 CD 字样=不可用）。"""
+        self.assertTrue(scheduler._reply_skill_cooling("【神威斩】cd:00:26:44"))
+        self.assertTrue(scheduler._reply_skill_cooling("技能冷却中，还需等待"))
+        self.assertTrue(scheduler._reply_skill_cooling("该技能 CD"))
+        # 真打出伤害即使附带面板 cd 行也不算冷却
+        self.assertFalse(scheduler._reply_skill_cooling("你施展【神威斩】造成24521点伤害【神威斩】cd:00:26:44"))
+        self.assertFalse(scheduler._reply_skill_cooling("合欢#a 造成了伤害"))
+        self.assertFalse(scheduler._reply_skill_cooling(""))
+
+    def test_parse_hp(self):
+        self.assertIsNone(scheduler.parse_hp(""))
+        self.assertIsNone(scheduler.parse_hp("状态回复 界面加载中"))
+        self.assertEqual(scheduler.parse_hp("生命：157770/157770"), (157770, 157770))
+        self.assertEqual(scheduler.parse_hp("血量:40000/100000"), (40000, 100000))
+        self.assertEqual(scheduler.parse_hp("气血 8000／16000"), (8000, 16000))
+        self.assertEqual(scheduler.parse_hp("当前HP:123/456 回血冷却中"), (123, 456))
+
+    def test_parse_heal_cd_at(self):
+        # 2026-11-27 截图：回血成功回执带「技能冷却：07:29:00」，是墙钟不是倒计时
+        import datetime as dt
+        now = dt.datetime(2026, 11, 27, 7, 26, 0).timestamp()
+        got = scheduler.parse_heal_cd_at("✅ 回血成功162770/162770 技能冷却：07:29:00", now=now)
+        self.assertEqual(dt.datetime.fromtimestamp(got), dt.datetime(2026, 11, 27, 7, 29, 0))
+        # 已过去的时间顺延到明天（昨天/上午的到点不能当成刚刚）
+        got = scheduler.parse_heal_cd_at("回血成功 技能冷却:06:00:00", now=now)
+        self.assertEqual(dt.datetime.fromtimestamp(got), dt.datetime(2026, 11, 28, 6, 0, 0))
+        self.assertIsNone(scheduler.parse_heal_cd_at(""))
+        self.assertIsNone(scheduler.parse_heal_cd_at("回血成功162770/162770"))
+        self.assertIsNone(scheduler.parse_heal_cd_at("技能冷却：99:99:99"))
+
+    def test_parse_xp_left(self):
+        # 实测格式：双倍经验卡生效中(剩余113小时21分钟)
+        self.assertEqual(scheduler.parse_xp_left("双倍经验卡生效中(剩余113小时21分钟)"), 113 * 60 + 21)
+        self.assertEqual(scheduler.parse_xp_left("双倍经验卡 生效中 (剩余 5 小时)"), 300)
+        self.assertEqual(scheduler.parse_xp_left("剩余59分钟"), 59)
+        self.assertEqual(scheduler.parse_xp_left("剩余3天4小时"), 3 * 1440 + 240)
+        self.assertEqual(scheduler.parse_xp_left("剩余0小时0分钟"), 0)
+        self.assertIsNone(scheduler.parse_xp_left(""))
+        self.assertIsNone(scheduler.parse_xp_left("当前血量:42685/157770 打怪冷19分58秒"))
+
+    def test_parse_zhengba_board(self):
+        # cd 是墙钟时间：过去=就绪，未来=冷却中；「可用」=无冷却
+        now = time.time()
+        board = zhengba_board(delta_a=-60, delta_q=120, delta_w=240, delta_e=360)
+        ready, nxt_ts = scheduler.parse_zhengba_board(board, now)
+        self.assertEqual(ready, {"a": True})
+        self.assertAlmostEqual(nxt_ts, now + 120, delta=5)
+        board = zhengba_board(delta_a=-60, delta_q=-30, delta_w=30, delta_e=60)
+        ready, nxt_ts = scheduler.parse_zhengba_board(board, now)
+        self.assertEqual(set(ready), {"a", "q"})
+        self.assertAlmostEqual(nxt_ts, now + 30, delta=5)
+        board = zhengba_board(avail=("a", "e"), delta_q=120, delta_w=240)
+        ready, _ = scheduler.parse_zhengba_board(board, now)
+        self.assertEqual(set(ready), {"a", "e"})
+        self.assertEqual(scheduler.parse_zhengba_board(""), ({}, None))
+        self.assertEqual(scheduler.parse_zhengba_board("界面加载中"), ({}, None))
+
+    def test_parse_support_reply(self):
+        self.assertIsNone(scheduler.parse_support_reply(""))
+        self.assertEqual(scheduler.parse_support_reply("你本轮尚未应援"), "unsupported")
+        self.assertEqual(scheduler.parse_support_reply("你当前阵营：妖族 累计应援金币：5000000"), "supported")
+        # 回复里显示「已应援」就不用再应援（用户 2026-11-20）
+        self.assertEqual(scheduler.parse_support_reply("你已应援妖族"), "supported")
+        self.assertEqual(scheduler.parse_support_reply("本轮己应援"), "supported")
+        self.assertEqual(scheduler.parse_support_reply("六界争霸应援阶段公告"), None)
+
+    def test_parse_support_faction(self):
+        self.assertIsNone(scheduler.parse_support_faction(""))
+        self.assertEqual(scheduler.parse_support_faction("当前所属阵营:妖族本次累计应援金币:1000000"), "妖")
+        self.assertEqual(scheduler.parse_support_faction("你当前阵营：巫族 累计应援金币：5000000"), "巫")
+        self.assertEqual(scheduler.parse_support_faction("你已应援神族阵营"), "神")
+        self.assertIsNone(scheduler.parse_support_faction("你已应援 累计金币5000000"))
+
+    def test_mission_pick_skill(self):
+        # 固定 a>q>w>e，冷却跳过，全没好才用无 CD 的 a 兜底
+        self.assertEqual(mission.pick_skill({"a": True, "q": True, "w": True, "e": True}), "a")
+        self.assertEqual(mission.pick_skill({"a": False, "q": True, "w": True, "e": True}), "q")
+        self.assertEqual(mission.pick_skill({"a": False, "q": False, "w": True, "e": True}), "w")
+        self.assertEqual(mission.pick_skill({"a": False, "q": False, "w": False, "e": True}), "e")
+        self.assertEqual(mission.pick_skill({"a": False, "q": False, "w": False, "e": False}), "a")
+        self.assertEqual(mission.pick_skill({}), "a")
+
+    def test_mission_safe_commands_include_skill(self):
+        from wxmacro import ocr
+        self.assertIsNotNone(mission.SAFE_RE.match(ocr.normalize("技能")))
+        self.assertIsNotNone(mission.SAFE_RE.match(ocr.normalize("状态")))
+        self.assertIsNotNone(mission.SAFE_RE.match(ocr.normalize("回血")))
+        for key in "aqwe":
+            self.assertIsNotNone(mission.SAFE_RE.match(ocr.normalize("秘境#%s" % key)))
+
+    def test_mission_accept_skill(self):
+        self.assertTrue(mission._accept_skill("=====我的技能=====【神威斩】可用【天帝之怒】100/338"))
+        self.assertTrue(mission._accept_skill("=====我的技能=====【天道裁决】500/938【神威斩】可用"))
+        self.assertFalse(mission._accept_skill("秘境状态回复【当前位置】【探索地点】"))
+
+
+class TestEffectiveTasks(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="routines_test_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _by_name(self, name):
+        return next(t for t in scheduler.effective_tasks(self.cfg, self.state) if t["name"] == name)
+
+    def test_config_enabled_flag(self):
+        self.assertTrue(self._by_name("boss_a")["enabled"])
+        self.assertFalse(self._by_name("off_task")["enabled"])
+
+    def test_ui_toggle_override(self):
+        self.state.set_task_cfg("boss_a", {"enabled": False})
+        self.assertFalse(self._by_name("boss_a")["enabled"])
+        self.state.set_task_cfg("boss_a", {"enabled": True})
+        self.assertTrue(self._by_name("boss_a")["enabled"])
+
+    def test_ui_at_override(self):
+        self.state.set_task_cfg("off_task", {"at": ["10:00", "12:00"]})
+        t = self._by_name("off_task")
+        self.assertTrue(t["at_override"])
+        self.assertEqual(t["at"], ["10:00", "12:00"])
+        self.state.set_task_cfg("off_task", {"at": []})
+        t = self._by_name("off_task")
+        self.assertEqual(t["at"], [])
+
+    def _disable_all(self):
+        for t in self.cfg.tasks:
+            self.state.set_task_cfg(t["name"], {"enabled": False})
+
+    def test_run_loop_skips_disabled(self):
+        self._disable_all()
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task") as boom:
+            boom.side_effect = AssertionError("停用任务不该被执行")
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0)
+            self.assertEqual(boom.call_count, 0)
+
+    def test_run_loop_executes_enabled(self):
+        self._disable_all()
+        self.state.set_task_cfg("boss_a", {"enabled": True})
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task") as boom:
+            boom.return_value = {"task": "boss_a", "status": "sent"}
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0)
+            self.assertEqual(boom.call_count, 1)
+
+    def test_run_loop_capture_error_surfaced_and_stops(self):
+        # 截图权限缺失等致命错误：线程不再无声崩掉，原因写进 state 让页面显示
+        self._disable_all()
+        self.state.set_task_cfg("boss_a", {"enabled": True})
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture",
+                               side_effect=capture.CaptureError("截图返回空，通常是屏幕录制权限未授予。")), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task") as boom:
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0)
+        self.assertEqual(boom.call_count, 0)
+        err = self.state.data.get("sched_error") or {}
+        self.assertIn("屏幕录制权限", err.get("why", ""))
+
+    def test_run_loop_task_error_does_not_stop_other_tasks(self):
+        # 2026-11-21 18:00 六界应援抛 AttributeError，旧逻辑直接终止整条调度，
+        # 20:00 的西行证道就全都不会跑了
+        self._disable_all()
+        for n in ("boss_a", "daguai"):
+            self.state.set_task_cfg(n, {"enabled": True})
+        calls = []
+
+        def boom(cfg, state, task, execute, reason=""):
+            calls.append(task["name"])
+            if task["name"] == "boss_a":
+                raise AttributeError("'NoneType' object has no attribute 'strftime'")
+            return {"task": task["name"], "status": "sent"}
+
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task", side_effect=boom):
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0)
+        self.assertEqual(calls, ["boss_a", "daguai"])
+        self.assertNotIn("sched_error", self.state.data)
+
+    def test_travel_request_set_and_consumed_once(self):
+        # 秘境赶路只置标志；调度器消费一次后清空，同一请求不会连打两轮
+        with mock.patch.object(scheduler, "_boss_request", 0.0):
+            self.assertFalse(scheduler._take_worldboss_request(now=1000.0))
+            self.assertTrue(scheduler.request_worldboss_from_mission("赶路"))
+            self.assertTrue(scheduler._take_worldboss_request(now=1001.0))
+            self.assertFalse(scheduler._take_worldboss_request(now=1001.1))
+
+    def test_travel_request_expires_after_120s(self):
+        # 秘境停了以后残留的标志不能隔很久补打
+        with mock.patch.object(scheduler, "_boss_request", 0.0):
+            scheduler.request_worldboss_from_mission("赶路")
+            self.assertFalse(scheduler._take_worldboss_request(now=time.time() + 121))
+
+    def test_travel_request_forces_worldboss_past_interval(self):
+        # 世界boss interval 没到（due=False），赶路请求仍强制插一轮
+        import threading
+
+        self._disable_all()
+        self.state.set_task_cfg("worldboss_loop", {"enabled": True})
+        # 让 due 一律 False，模拟 interval 没到；赶路请求应能强制放行这一轮
+        self.assertTrue(scheduler.request_worldboss_from_mission("赶路"))
+        stop = threading.Event()
+        calls = []
+
+        def boom(cfg, state, task, execute, reason=""):
+            calls.append(task["name"])
+            if task["name"] == "worldboss_loop":
+                stop.set()
+            return {"task": task["name"], "status": "sent"}
+
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(self.state, "due", return_value=(False, "interval 未到")), \
+             mock.patch.object(scheduler, "execute_task", side_effect=boom):
+            scheduler.run_loop(self.cfg, self.state, True, once=False, tick_sec=0, stop_event=stop)
+        self.assertIn("worldboss_loop", calls, "赶路请求应让世界boss 绕过 interval 跑一轮")
+
+    def test_run_loop_pre_set_stop_skips_everything(self):
+        # 停止按钮生效后：循环一进去就退出，一个任务都不执行
+        import threading
+
+        stop = threading.Event()
+        stop.set()
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task") as boom:
+            boom.side_effect = AssertionError("已停止不该执行任务")
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0, stop_event=stop)
+            self.assertEqual(boom.call_count, 0)
+
+    def test_run_loop_stop_during_task_halts_next(self):
+        # 执行中途点停止：当前任务跑完，后续任务全部跳过
+        import threading
+
+        stop = threading.Event()
+        calls = []
+
+        def boom(cfg, state, task, execute, reason=""):
+            calls.append(task["name"])
+            stop.set()
+            return {"task": task["name"], "status": "sent"}
+
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task", side_effect=boom):
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0, stop_event=stop)
+        self.assertEqual(calls, ["boss_a"])
+
+    def test_run_loop_worldboss_background_does_not_block_others(self):
+        # 世界boss 一轮几分钟：在后台线程里跑，主循环不等它、其他任务照常执行
+        import threading
+
+        self._disable_all()
+        self.state.set_task_cfg("worldboss_loop", {"enabled": True})
+        self.state.set_task_cfg("boss_a", {"enabled": True})
+        stop = threading.Event()
+        blocked = threading.Event()
+        released = threading.Event()
+        done = threading.Event()
+        calls = []
+        boss_a_ran_while_blocked = []
+
+        def boom(cfg, state, task, execute, reason=""):
+            calls.append(task["name"])
+            if task["name"] == "worldboss_loop":
+                blocked.set()
+                released.wait(timeout=10)
+                done.set()
+                return {"task": task["name"], "status": "sent"}
+            # boss_a 只在世界boss 已派发后停循环（世界boss 不在首个位置）
+            boss_a_ran_while_blocked.append(not released.is_set())
+            if "worldboss_loop" in calls:
+                stop.set()
+            return {"task": task["name"], "status": "sent"}
+
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task", side_effect=boom):
+            scheduler.run_loop(self.cfg, self.state, True, once=False, tick_sec=0, stop_event=stop)
+
+        self.assertTrue(blocked.wait(timeout=5), "世界boss 应被派发到后台线程")
+        self.assertEqual(calls.count("worldboss_loop"), 1, "世界boss 后台运行期间不该叠跑")
+        # 主循环没等世界boss 结束就继续执行了 boss_a
+        self.assertIn("boss_a", calls)
+        self.assertTrue(boss_a_ran_while_blocked[0], "boss_a 应在世界boss 尚未结束时执行")
+        released.set()
+        self.assertTrue(done.wait(timeout=5), "世界boss 后台线程应正常结束")
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            with scheduler._bg_lock:
+                if "worldboss_loop" not in scheduler._bg_inflight:
+                    break
+            time.sleep(0.05)
+        with scheduler._bg_lock:
+            self.assertNotIn("worldboss_loop", scheduler._bg_inflight)
+
+
+class TestRoutines(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="routines_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, name, query_replies=(), peeks=(), dual_open=True,
+             enter_replies=()):
+        task = next(t for t in self.cfg.tasks if t["name"] == name)
+        sent = []
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            sent.append(text)
+            return {"command": text, "ok": True, "verified": "ocr"}
+
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        peek_iter = iter(peeks)
+
+        def fake_peek(cfg, win, mark=None, wait=1.2):
+            try:
+                return next(peek_iter)
+            except StopIteration:
+                return ""
+
+        enter_iter = iter(enter_replies)
+
+        def fake_collect(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
+                         accept=None, tail=0):
+            try:
+                return next(enter_iter)
+            except StopIteration:
+                return ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "_peek_reply", side_effect=fake_peek), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_collect_burst_replies", side_effect=fake_collect), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, sent
+
+    def test_garden_steps(self):
+        # 2026-11-29 起改为完整灵植园流程：回执读不出不盲发收获提示，
+        # 每日升级/炼丹仍查（query 发出）；旧 stub 的 收获/除虫 盲发已删
+        out, sent = self._run("garden_care")
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, [])
+        steps = [s["step"] for s in out["steps"]]
+        self.assertIn("upgraded", steps)
+        self.assertIn("pill", steps)
+        self.assertEqual(self.state.task_sent_today("garden_care"), 1)
+
+    def _seed_dd(self, phase, elapsed_sec, daguai_today=0, hehuan_today=0):
+        """构造状态机现场：phase 已持续 elapsed_sec，打怪/合欢今日已发次数。"""
+        now = time.time()
+        self.state.data["dual_dungeon"] = {"phase": phase, "started_at": now - elapsed_sec}
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        self.state.data.setdefault("daily_tasks", {}).setdefault("daguai", {})[day] = daguai_today
+        self.state.data["daily_tasks"].setdefault("hehuan_mozhu", {})[day] = hehuan_today
+        # 2026-11-26：合欢「做完」改用真实召唤次数 hehuan_day.summons（空转轮次不算）
+        self.state.data["hehuan_day"] = {"date": day, "summons": hehuan_today}
+        self.state.save()
+
+    def test_dual_under_12h_never_ends(self):
+        # 用户 2026-11-23：没满 12h 绝不结束双修
+        self._seed_dd("dual", 11 * 3600)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_11H,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("未满 12 小时", out["why"])
+        self.assertEqual(sent, [])
+
+    def test_dual_12h_with_daguai_left_opens_dungeon(self):
+        # 满 12h 且打怪没做完 → 结束双修→开副本→进层（层数=等级÷10）
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_13H, ROLE_BLOB))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(out["level"], 105)
+        self.assertEqual(out["layer"], 10)
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#10"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dungeon")
+
+    def test_dual_full_12h_outside_morning_window_opens_dungeon(self):
+        # 2026-12-03 用户：只要打怪/合欢任一未满，双修满 12h 后不限时段进副本。
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        out, sent = self._run("dungeon_loop",
+                              query_replies=(STATUS_DUAL_13H, ROLE_BLOB), dual_open=False)
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#10"])
+
+    def test_dual_12h_only_hehuan_left_opens_dungeon(self):
+        # 打怪已满 8、合欢未满 5 也属于任务未完，不能直接重新双修。
+        self._seed_dd("dual", 13 * 3600, daguai_today=8, hehuan_today=4)
+        out, sent = self._run("dungeon_loop",
+                              query_replies=(STATUS_DUAL_13H, ROLE_BLOB), dual_open=False)
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#10"])
+
+    def test_dual_enter_too_simple_relearns_level(self):
+        # 2026-12-03 用户截图：等级读不出时盲发第 1 层被「太简单」拦下。
+        # 被拒后补查一次「角色」，按 106 级重算第 10 层重发并写回缓存。
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        self.state.data.pop("daguai_layer", None)
+        self.state.save()
+        too_simple = "@龙霸天徒弟 king ❌ 该副本对你来说太简单了，请挑战更高层数"
+        out, sent = self._run(
+            "dungeon_loop",
+            query_replies=(STATUS_DUAL_13H, "", "等级：106"),
+            enter_replies=(too_simple, ""))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(out["layer"], 10)
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#1", "进入副本#10"])
+        self.assertEqual(self.state.data["daguai_layer"]["layer"], 10)
+
+    def test_dual_enter_too_simple_without_level_escalates_by_five(self):
+        # 补查也读不出等级 → 按 1→6→11 逐次抬 5 层，最多 3 次，不会死循环。
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        self.state.data.pop("daguai_layer", None)
+        self.state.save()
+        too_simple = "@龙霸天x该副本对你来说太简单了，请挑战更高层数"
+        out, sent = self._run(
+            "dungeon_loop", query_replies=(STATUS_DUAL_13H, "", ""),
+            enter_replies=(too_simple, too_simple, ""))
+        self.assertEqual(out["layer"], 11)
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#1",
+                                "进入副本#6", "进入副本#11"])
+
+    def test_dual_full_12h_morning_window_opens_dungeon(self):
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_13H, ROLE_BLOB),
+                              dual_open=True)
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#10"])
+
+    def _run_daguai(self, query_replies=(), dual_open=True):
+        # 测试 YAML 里的 daguai 没写 routine，这里补上走真打怪流程
+        next(t for t in self.cfg.tasks if t["name"] == "daguai")["routine"] = "daguai"
+        return self._run("daguai", query_replies=query_replies, dual_open=dual_open)
+
+    def test_daguai_does_not_end_dual_before_12h(self):
+        # 2026-12-02 实测事故：10:07「打怪」预处理发了「结束双修」，把只挂了
+        # 26 分钟的双修结算掉。双修未满 12h 时打怪必须整轮跳过、一条指令都不发。
+        dual_26m = STATUS_DUAL_11H.replace("持续时长11小时0分钟", "持续时长26分钟")
+        self._seed_dd("dual", 26 * 60, daguai_today=2)
+        out, sent = self._run_daguai(query_replies=(dual_26m,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("未满 12 小时", out["why"])
+        self.assertEqual(sent, [])
+
+    def test_daguai_ends_full_dual_outside_morning_window(self):
+        # 2026-12-03 用户：打怪在双修满 12h 后不限时段执行；即使旧测试夹具
+        # dual_open=False，也必须结束双修并进场打怪。
+        self._seed_dd("dual", 13 * 3600, daguai_today=2)
+        out, sent = self._run_daguai(
+            query_replies=(STATUS_DUAL_13H, ROLE_BLOB), dual_open=False)
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束双修", "进入副本#10", "打怪"])
+
+    def test_daguai_runs_when_not_in_dual(self):
+        # 不在双修（副本中）时打怪照常执行，不影响打怪配额。
+        self._seed_dd("dungeon", 3600, daguai_today=2)
+        out, sent = self._run_daguai()
+        self.assertEqual(sent[0], "结束双修")
+        self.assertIn("打怪", sent[-1])
+
+    def test_dual_12h_layer_fallback(self):
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_13H, ""))
+        self.assertEqual(out["layer"], 1)
+        self.assertEqual(sent[2], "进入副本#1")
+
+    def test_dual_12h_both_tasks_done_reduals(self):
+        # 满 12h 且打怪、合欢都做完 → 结束双修→再双修（重新计时 12h）
+        self._seed_dd("dual", 13 * 3600, daguai_today=8, hehuan_today=5)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_13H,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dual")
+        self.assertEqual(sent, ["结束双修", "双修"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
+        self.assertLess(time.time() - self.state.data["dual_dungeon"]["started_at"], 60)
+
+    def test_dungeon_waits_until_daguai_and_hehuan_done(self):
+        # 副本中：打怪/合欢任一没做完都不收尾，不挂 12h 也继续等
+        self._seed_dd("dungeon", 1, daguai_today=6, hehuan_today=3)
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_SHORT,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+
+    def test_dungeon_ends_immediately_when_both_done(self):
+        # 打怪+合欢当天都做完 → 立刻结束副本回双修（哪怕副本才 1 秒）
+        self._seed_dd("dungeon", 1, daguai_today=8, hehuan_today=5)
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_SHORT,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束副本", "双修"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
+        self.assertLess(time.time() - self.state.data["dual_dungeon"]["started_at"], 60)
+
+    def test_dungeon_full_12h_daguai_left_reenters(self):
+        # 2026-11-26 用户定：副本满 12h 且当天打怪没做完 → 结束副本后立刻重开重进，
+        # 不回双修（否则新开的 12h 双修档期里今天的打怪次数就废了）
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=2, hehuan_today=5)
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_13H, ROLE_BLOB))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(out["layer"], 10)
+        self.assertEqual(sent, ["结束副本", "开始副本", "进入副本#10"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dungeon")
+        # 重新进副本要重新计时，否则下一轮立刻又判「满 12h」死循环
+        self.assertLess(time.time() - self.state.data["dual_dungeon"]["started_at"], 60)
+
+    def test_dungeon_full_12h_only_hehuan_left_reenters(self):
+        # 打怪已满但合欢未满：副本满 12h 后仍重进副本做合欢，不能回双修。
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=8, hehuan_today=4)
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_13H, ROLE_BLOB))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["结束副本", "开始副本", "进入副本#10"])
+
+    def test_dungeon_full_12h_daguai_done_duals(self):
+        # 满 12h 且打怪、合欢都已做完 → 结束副本回双修
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=8, hehuan_today=5)
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_13H,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dual")
+        self.assertEqual(sent, ["结束副本", "双修"])
+
+    def test_dungeon_close_halts_by_halt_flag(self):
+        # hehuan_halt（召唤次数用尽标记）也算合欢已做完
+        self._seed_dd("dungeon", 1, daguai_today=8, hehuan_today=0)
+        self.state.data["hehuan_halt"] = time.strftime("%Y-%m-%d")
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_SHORT,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束副本", "双修"])
+
+    def test_parse_dd_status_from_real_replies(self):
+        d = scheduler.parse_dd_status(STATUS_DUNGEON_13H)
+        self.assertEqual(d["mode"], "dungeon")
+        self.assertEqual(d["minutes"], 13 * 60)
+        d = scheduler.parse_dd_status(STATUS_DUAL_11H)
+        self.assertEqual(d["mode"], "dual")
+        self.assertEqual(d["minutes"], 11 * 60)
+        d = scheduler.parse_dd_status(STATUS_NONE)
+        self.assertEqual(d["mode"], "none")
+        self.assertIsNone(d["minutes"])
+        self.assertIsNone(scheduler.parse_dd_status("随便一段读不懂的回复")["mode"])
+
+    def test_status_none_starts_dual(self):
+        # 状态明确说「当前未在副本中」→ 不管本地 phase 是什么都开始双修
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=8, hehuan_today=5)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_NONE,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["双修"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
+
+    def test_parse_dd_busy(self):
+        self.assertTrue(scheduler.parse_dd_busy(DD_BUSY_BLOB))
+        self.assertFalse(scheduler.parse_dd_busy(STATUS_DUNGEON_13H))
+        self.assertFalse(scheduler.parse_dd_busy(STATUS_NONE))
+        self.assertFalse(scheduler.parse_dd_busy(""))
+
+    def test_status_none_but_busy_goes_dungeon_when_daguai_left(self):
+        # 状态读成「未在副本中」，双修被「正在副本中，请先结束副本」拦住 →
+        # 结束旧副本后进副本继续打怪（用户 2026-11-26）
+        self._seed_dd("dungeon", 1, daguai_today=3, hehuan_today=5)
+        out, sent = self._run("dungeon_loop",
+                              query_replies=(STATUS_NONE, ROLE_BLOB),
+                              peeks=(DD_BUSY_BLOB,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["双修", "结束副本", "开始副本", "进入副本#10"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dungeon")
+
+    def test_status_none_but_busy_only_duals_when_tasks_done(self):
+        # 2026-12-01 用户：打怪满 8 次、合欢满 5 次后，双修被拒也不再进副本挂机，
+        # 结束旧副本后只回双修（拿经验）。
+        self._seed_dd("dungeon", 1, daguai_today=8, hehuan_today=5)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_NONE, ROLE_BLOB),
+                              peeks=(DD_BUSY_BLOB,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dual")
+        self.assertEqual(sent, ["双修", "结束副本", "双修"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
+
+    def test_busy_entered_dungeon_closes_when_both_done(self):
+        # 2026-12-01 用户改规则：双修被拒转入的副本挂机档，照常检查打怪+合欢，
+        # 当天都做完就结束副本回双修（不再一律挂满 12h）。
+        self._seed_dd("dungeon", 2 * 3600, daguai_today=8, hehuan_today=5)
+        self.state.data["dual_dungeon"]["busy_enter"] = True
+        self.state.save()
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_SHORT,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束副本", "双修"])
+        self.assertIn("打怪+合欢做完", out["why"])
+
+    def test_busy_entered_dungeon_only_duals_when_tasks_done(self):
+        # 2026-12-01 用户：打怪/合欢都满额后，结束副本只回双修；双修被拒也不进副本。
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=8, hehuan_today=5)
+        self.state.data["dual_dungeon"]["busy_enter"] = True
+        self.state.save()
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_13H, ROLE_BLOB),
+                              peeks=(DD_BUSY_BLOB,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, ["结束副本", "双修"])
+        self.assertIn("只等双修", out["why"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dungeon")
+
+    def test_dd_layer_uses_cached_level_when_role_unreadable(self):
+        # 2026-11-30 截图实测：角色在秘境战斗中「角色」回执被播报顶掉读不出，
+        # 100+ 级却发「进入副本#1」被拒「太简单了」。等级读不出时改用
+        # daguai_layer 缓存（107 级 → #10），不再回第 1 层。
+        # 副本满 12h 且打怪还没做完 → 结束副本后重新进副本，等级读不出用缓存层数
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=3, hehuan_today=5)
+        self.state.data["daguai_layer"] = {"layer": 10, "level": 107,
+                                           "at": time.time()}
+        self.state.save()
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_13H, ""))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(out["layer"], 10)
+        self.assertIn("进入副本#10", sent)
+
+    def test_dual_12h_redual_rejected_never_enters_when_tasks_done(self):
+        # 两项任务都完成后，重开双修被拒也只能下轮再试，绝不能转入副本挂机。
+        self._seed_dd("dual", 13 * 3600, daguai_today=8, hehuan_today=5)
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_13H,),
+                              peeks=(DD_BUSY_BLOB,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("只等双修", out["why"])
+        self.assertEqual(sent, ["结束双修", "双修"])
+        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
+        self.assertFalse(self.state.data["dual_dungeon"].get("busy_enter", False))
+
+    def test_dual_12h_enter_dungeon_retries_after_ending_leftover(self):
+        # 满 12h 开副本，但「进入副本」被旧副本拦住 →
+        # 结束副本 → 重新开始副本 → 重进同一层（用户 2026-11-26）
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        out, sent = self._run("dungeon_loop",
+                              query_replies=(STATUS_DUAL_13H, ROLE_BLOB),
+                              peeks=(DD_BUSY_BLOB,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(out["layer"], 10)
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#10",
+                                "结束副本", "开始副本", "进入副本#10"])
+
+    def test_dungeon_12h_ends_even_if_tasks_left(self):
+        # 用户 2026-11-25：满 12h 也要结束副本，不再无限等打怪+合欢。
+        # 2026-11-26 补充：打怪还没做完就结束副本后直接重进，不空转回双修。
+        self._seed_dd("dungeon", 13 * 3600, daguai_today=3, hehuan_today=3)
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_13H, ROLE_BLOB))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束副本", "开始副本", "进入副本#10"])
+        self.assertIn("副本满 12h", out["why"])
+
+    def test_game_status_overrides_stored_phase(self):
+        # 本地以为在双修，游戏实际在副本且当天打完 → 仍按游戏状态收尾
+        self._seed_dd("dual", 1, daguai_today=8, hehuan_today=5)
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_SHORT,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束副本", "双修"])
+        self.assertIn("纠正本地记录", out["why"])
+
+    def test_unreadable_status_does_nothing(self):
+        # 状态读不出时保守停手，不能凭旧 phase 发「结束双修/结束副本」
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        out, sent = self._run("dungeon_loop", query_replies=("",))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("状态读不出", out["why"])
+
+    def test_hehuan_kill_loop(self):
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            "合欢魔主已召唤",
+            "合欢#a 造成了伤害",
+            "击杀！结算奖励",
+        ))
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(out["summon_replied"])
+        self.assertEqual(out["killed_in"], 2)
+
+    def test_hehuan_summon_failed_no_attacks(self):
+        # 召唤冷却/失败时绝不空打：游戏会回「当前没有你召唤的合欢魔主」
+        out, sent = self._run("hehuan_mozhu", query_replies=("召唤冷却中，请稍后再试",))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("冷却", out["why"])
+        self.assertEqual(sent, [])
+
+    def test_hehuan_summon_unreadable_no_attacks(self):
+        out, sent = self._run("hehuan_mozhu", query_replies=("",))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+
+    def test_hehuan_boss_gone_stops_and_counts_resummon(self):
+        # 2026-12-01：boss 消散/没有你召唤的 → 立刻停技能、清存活标记、当场重召；
+        # 重召回复读不出则本轮结束，并记一次空回执（累计 3 次当天停发）。
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            "合欢魔主已召唤",
+            "当前没有你召唤的合欢魔主",
+        ))
+        self.assertNotIn("killed_in", out)
+        self.assertIsNone(self.state.data.get("hehuan_boss_alive"))
+        self.assertEqual((self.state.data.get("hehuan_gone") or {}).get("n"), 1)
+
+    def test_hehuan_gone_checks_shared_counter_before_resummon(self):
+        # 本机共享台账已满 5 次：即使本地漏记成 4，也不能再召，直接当天收尾。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 4}
+        self.state.data["hehuan_boss_alive"] = day
+        rows = [{"instance": "龙霸天", "task": "hehuan", "value": 5, "cap": 5}]
+        with mock.patch.object(scheduler, "counter_instance", return_value="龙霸天"), \
+             mock.patch.object(scheduler.ledgerdb, "counters", return_value=rows):
+            out, _ = self._run("hehuan_mozhu", query_replies=(
+                "当前没有你召唤的合欢魔主",
+                "合欢魔主已召唤",
+                "击杀！结算奖励",
+            ))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("5/5", out["why"])
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)
+        self.assertEqual(self.state.data.get("hehuan_halt"), day)
+
+    def test_hehuan_unrelated_status_is_not_summon_success(self):
+        # 「我的状态」里的世界boss等字样不是合欢召唤成功，不得计数或进入攻击循环。
+        day = datetime.now().strftime("%Y-%m-%d")
+        out, _ = self._run("hehuan_mozhu", query_replies=(STATUS_NONE,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 0)
+        self.assertNotIn("hehuan_boss_alive", self.state.data)
+
+    def test_hehuan_damage_reply_confirms_summon(self):
+        # 实测召唤成功可能直接返回合欢技能战报，没有「已召唤」字样。
+        day = datetime.now().strftime("%Y-%m-%d")
+        battle = ("@龙霸天x【神威斩】造成250280点伤害!敌人:5430976/10000000"
+                  "你对boss累计伤害:4569024(100.0%)")
+        out, _ = self._run("hehuan_mozhu", query_replies=(battle, "击杀！结算奖励"))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["killed_in"], 1)
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 1)
+
+    def test_hehuan_summon_quota_exhausted_halts_day(self):
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            "今日合欢魔主召唤次数已用尽(上限5次)",
+        ))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(self.state.data.get("hehuan_halt"), datetime.now().strftime("%Y-%m-%d"))
+        out2, sent2 = self._run("hehuan_mozhu", query_replies=())
+        self.assertEqual(out2["status"], "skipped")
+        self.assertIn("用尽", out2["why"])
+        self.assertEqual(sent2, [])
+
+    def test_hehuan_panel_with_cooldown_line_attacks(self):
+        # 2026-11-26 用户：boss 面板里就写着「下次召唤冷却：30分钟」，旧逻辑当成
+        # 召唤失败整晚只查不打 → 面板=boss 在场，必须直接进技能循环。
+        panel = ("@龙霸天======双修•合欢魔主======boss:合欢魔主hp:53,000"
+                 "规则:每人召唤自己的合欢魔主今日剩余召唤次数:4/5"
+                 "BOSS剩余存活:30分0秒下次召唤冷却:30分钟战斗指令:【合欢#a/q/w/e】")
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            panel, "合欢#a 造成伤害", "击杀！结算奖励",
+        ))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["killed_in"], 2)
+        # 面板=已有 boss，不重召；剩余 4/5 同时校准出今天已真实召唤 1 次。
+        self.assertEqual(scheduler._hehuan_summons(self.state, datetime.now().strftime("%Y-%m-%d")), 1)
+
+    def test_hehuan_battle_in_progress_attacks_without_summoning(self):
+        # 「⚠️你已有合欢魔主，请先完成当前战斗！」→ 不重召唤，直接打，且不占召唤额度
+        out, sent = self._run("hehuan_mozhu", query_replies=(
+            "⚠️你已有合欢魔主，请先完成当前战斗！", "合欢#a 造成伤害", "击杀 结算奖励",
+        ))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["killed_in"], 2)
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 0)
+        self.assertNotIn("hehuan_boss_alive", self.state.data)
+
+    def test_hehuan_skipped_rounds_do_not_eat_summon_quota(self):
+        # 旧实现拿 task_sent_today 计「今日召唤次数」，4 次空转就把 5 次额度烧完；
+        # 现在只数真实召唤成功。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data.setdefault("daily_tasks", {}).setdefault("hehuan_mozhu", {})[day] = 5
+        self.state.data["hehuan_day"] = {"date": day, "summons": 2}
+        self.state.save()
+        out, _ = self._run("hehuan_mozhu", query_replies=("合欢魔主已召唤", "击杀 结算奖励"))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 3)
+
+    def test_hehuan_full_quota_still_finishes_alive_boss(self):
+        # 召唤次数满了但 boss 还活着（上一轮没打死）→ 继续补打，不重召唤
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 5}
+        self.state.data["hehuan_boss_alive"] = day
+        panel = "boss:合欢魔主 hp:12,000 BOSS剩余存活:3分0秒 战斗指令【合欢#a/q】"
+        out, sent = self._run("hehuan_mozhu", query_replies=(panel, "击杀 结算奖励"))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["killed_in"], 1)
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)   # 没多召唤
+        self.assertNotIn("hehuan_boss_alive", self.state.data)
+
+    def test_hehuan_unsettled_boss_flagged_for_next_round(self):
+        # 10 轮都没结算（技能全在冷却）→ 挂待打标记，下一轮即使额度满了也要接着打
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 5}
+        self.state.data["hehuan_boss_alive"] = day
+        self.state.save()
+        panel = "boss:合欢魔主 hp:12,000 BATTLE 战斗指令【合欢#a/q】"
+        replies = [panel] + ["合欢技能冷却中 cd:00:00:30"] * 10
+        out, _ = self._run("hehuan_mozhu", query_replies=tuple(replies))
+        self.assertEqual(out["status"], "sent")
+        self.assertIsNone(out["killed_in"])
+        self.assertEqual(self.state.data.get("hehuan_boss_alive"), day)
+        self.assertFalse(scheduler._dd_hehuan_done(self.cfg, self.state))
+
+    def test_routine_dry_run_sends_nothing(self):
+        task = next(t for t in self.cfg.tasks if t["name"] == "garden_care")
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "x", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain") as boom:
+            boom.side_effect = AssertionError("dry-run 不该发指令")
+            out = scheduler.execute_task(self.cfg, self.state, task, False)
+        self.assertEqual(out["status"], "dry-run")
+
+    def test_unknown_routine_raises(self):
+        with self.assertRaises(ValueError):
+            scheduler._run_routine(None, None, None, "nope")
+
+    def test_at_task_consumes_slot_after_send(self):
+        # 应援 double-fire 回归（2026-11-20 08:00:28/08:00:59 连发两次）：
+        # at 任务发送成功后没占掉时点，同一分钟下一次 tick 又命中 due() 重发。
+        # 修复：成功后 consume_slot，due() 同分钟不再放行。
+        from wxmacro import act
+        from datetime import datetime
+
+        fixed = datetime(2026, 11, 20, 8, 0, 15).timestamp()
+        task = {"name": "once_at", "command": "签到", "at": ["08:00"]}
+        with mock.patch("wxmacro.scheduler.time.time", return_value=fixed), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}), \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True,
+                                         now=datetime(2026, 11, 20, 8, 0, 15))
+        self.assertEqual(out["status"], "sent")
+        due, why = self.state.due(task, self.cfg, now=fixed)
+        self.assertFalse(due, "同一分钟不该再放行（上次就是这里重发了应援）")
+
+    def test_support_with_default_now_does_not_crash(self):
+        # 调度循环调 execute_task 时不传 now，六界应援分支的 now.strftime
+        # 在 2026-11-21 18:00 抛 AttributeError 把整条调度带停
+        from wxmacro import act
+        task = {"name": "lj_s", "command": "应援妖族#1000000",
+                "liujie_action": "support", "at": ["18:00"], "log_to": "liujie"}
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "x", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}), \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="六界争霸应援阶段公告"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        # 2026-11-25 起「读不出阵营也照押」，这里不再 skipped；关键是别抛 AttributeError
+        self.assertIn(out["status"], ("sent", "sent-unconfirmed", "skipped"))
+
+    def test_support_check_appends_when_already_supported(self):
+        # 我的阵营回「已应援」→ 双数点自动应援（用户 2026-11-21）：追加同阵营
+        # append_amount，可追加不可换阵
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 10, 0, 15)
+        task = {"name": "lj_s", "command": "应援妖族#1000000",
+                "liujie_action": "support", "at": ["10:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="你当前阵营：妖族 累计应援金币：5000000"), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}) as typed, \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertEqual(out["status"], "sent")
+        typed.assert_called_once()
+        self.assertEqual(typed.call_args[0][3], "应援妖族#1000000")
+        bet = self.state.data["liujie_bet"]
+        self.assertEqual((bet["faction"], bet["amount"], bet["date"]), ("妖", 1000000, "2026-11-20"))
+        self.assertEqual(self.state.data["liujie_day_bet"]["total"], 1000000)
+
+    def test_support_append_falls_back_when_faction_unreadable(self):
+        # 已应援但阵营读不出 → 2026-11-25 用户改「照押兜底阵营」，不能漏场
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 12, 0, 15)
+        task = {"name": "lj_s", "command": "应援妖族#1000000",
+                "liujie_action": "support", "at": ["12:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="你已应援 累计应援金币：5000000"), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}) as typed, \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertIn(out["status"], ("sent", "sent-unconfirmed"))
+        typed.assert_called_once()
+        self.assertIn("应援", typed.call_args[0][3])
+
+    def test_support_append_over_budget_still_bets(self):
+        # 2026-11-25 用户：每场都要参加，daily_budget 只记台账不拦发送
+        # （enforce_daily_budget 打开时才恢复「超预算跳过」）
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 14, 0, 15)
+        self.state.data["liujie_day_bet"] = {"date": "2026-11-20", "total": 19500000}
+        task = {"name": "lj_s", "command": "应援妖族#1000000",
+                "liujie_action": "support", "at": ["14:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="你当前阵营：妖族 累计应援金币：5000000"), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}) as typed, \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertIn(out["status"], ("sent", "sent-unconfirmed"))
+        typed.assert_called_once()
+
+    def test_support_append_accumulates_same_day_bet(self):
+        # 同日同阵营追加 → liujie_bet.amount 累加、liujie_day_bet.total 累加
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 16, 0, 15)
+        self.state.data["liujie_bet"] = {"faction": "妖", "amount": 8000000,
+                                         "date": "2026-11-20", "at": 1}
+        self.state.data["liujie_day_bet"] = {"date": "2026-11-20", "total": 8000000}
+        task = {"name": "lj_s", "command": "应援妖族#1000000",
+                "liujie_action": "support", "at": ["16:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="你当前阵营：妖族 累计应援金币：9000000"), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}) as typed, \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertEqual(out["status"], "sent")
+        typed.assert_called_once()
+        self.assertEqual(self.state.data["liujie_bet"]["amount"], 9000000)
+        self.assertEqual(self.state.data["liujie_day_bet"]["total"], 9000000)
+
+    def test_support_check_bets_when_unsupported(self):
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 8, 0, 15)
+        task = {"name": "lj_s", "command": "应援妖族#1000000",
+                "liujie_action": "support", "at": ["08:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="你本轮尚未应援"), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}) as typed, \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertEqual(out["status"], "sent")
+        typed.assert_called_once()
+        self.assertIn("应援", typed.call_args[0][3])
+
+    def test_support_success_clears_zhengba_halt(self):
+        # 2026-11-23 用户：补应援成功后当天争霸应自动恢复，不必等跨天。
+        # 现场：13:01 争霸回「未应援」写了 zhengba_halt，14:00 补应援。
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 14, 0, 15)
+        self.state.data["zhengba_halt"] = "2026-11-20"
+        self.state.save()
+        task = {"name": "lj_s", "command": "应援巫教#10000000",
+                "liujie_action": "support", "at": ["14:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="你本轮尚未应援"), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}), \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertEqual(out["status"], "sent")
+        self.assertNotIn("zhengba_halt", self.state.data)
+        # 落盘也要生效，不能只在内存里 pop（进程重启后才读 state.json）
+        self.assertNotIn("zhengba_halt", safety.State(self.cfg).data)
+
+    def test_support_unconfirmed_keeps_zhengba_halt(self):
+        # 应援指令没确认成功（OCR 没匹配上）不能误清熔断，否则会白刷一整场争霸
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 14, 0, 15)
+        self.state.data["zhengba_halt"] = "2026-11-20"
+        self.state.save()
+        task = {"name": "lj_s", "command": "应援巫教#10000000",
+                "liujie_action": "support", "at": ["14:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply",
+                               return_value="你本轮尚未应援"), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}), \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": False}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertEqual(self.state.data.get("zhengba_halt"), "2026-11-20")
+
+    def test_support_check_unreadable_falls_back(self):
+        # 我的阵营读不出 → 2026-11-25 用户改「用兜底阵营照押」，不再空过一场
+        from wxmacro import act
+        from datetime import datetime
+        fixed = datetime(2026, 11, 20, 8, 0, 15)
+        task = {"name": "lj_s", "command": "应援妖族#1000000",
+                "liujie_action": "support", "at": ["08:00"]}
+        with mock.patch("wxmacro.scheduler.time.time",
+                        return_value=fixed.timestamp()), \
+             mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply", return_value=""), \
+             mock.patch.object(act, "type_into_composer",
+                               return_value={"verified": "ocr"}) as typed, \
+             mock.patch.object(act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        self.assertIn(out["status"], ("sent", "sent-unconfirmed"))
+        typed.assert_called_once()
+        due, _ = self.state.due(task, self.cfg, now=fixed.timestamp())
+        self.assertFalse(due, "押出去后要占时点，别同分钟重复押")
+
+
+class TestWorldbossRoutine(unittest.TestCase):
+    """世界boss 24 小时循环（用户 2026-11-20/21/22/23 规则）：死后半小时才召唤、
+    活着每轮查「状态」（低血回血+记召唤额度），再按世界boss 独立冷却池把到点的
+    e>w>q 连发、a 无 CD 必发；发过的技能写进独立池（本地 600 秒兜底），
+    再用连发回复里的技能面板 cd:HH:MM:SS 覆盖，CD 一过就四个技能全发。
+    共用 skill_cd 只属于争霸/乱斗，不再连坐世界boss。
+    技能不限次数（冷却好了就发），24 只限每天召唤次数。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="worldboss_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies=(), wb=None, status_reply=None, burst_blob=BOSS_HIT_BLOB):
+        task = next(t for t in self.cfg.tasks if t["name"] == "worldboss_loop")
+        today = time.strftime("%Y-%m-%d")
+        if wb is not None or "worldboss" not in self.state.data:
+            self.state.data["worldboss"] = wb if wb is not None else {
+                "day": today, "alive": None, "ticks": 0,
+                "attacks": {"day": today, "count": 0},
+            }
+        self.state.save()
+        replies = iter(query_replies)
+        self.bursts = []
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            # 「状态」查询默认回满血（不触发回血），回血场景由 status_reply 覆盖
+            if text == "状态":
+                return status_reply if status_reply is not None else "生命:157770/157770"
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            self.bursts.append(list(commands))
+            return [{"command": c, "ok": True, "verified": True} for c in commands]
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               return_value=burst_blob), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            return scheduler.execute_task(self.cfg, self.state, task, True)
+
+    def _alive_state(self, ticks=0):
+        today = time.strftime("%Y-%m-%d")
+        return {"day": today, "alive": True, "ticks": ticks,
+                "attacks": {"day": today, "count": 0}}
+
+    def test_probe_alive_then_next_tick_attacks(self):
+        # 状态未知（首轮）：发「世界boss」查询，召唤成功回复 → alive
+        out = self._run(query_replies=(BOSS_SUMMON_BLOB,))
+        self.assertEqual(out["probe"], "alive")
+        wb = self.state.data["worldboss"]
+        self.assertTrue(wb["alive"])
+        # 下一轮：不再查「技能」面板，四个技能直接连发（e>w>q + 无 CD 的 a）
+        out = self._run()
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertEqual(out["count"], 4)
+        self.assertEqual(self.bursts, [["boss#e", "boss#w", "boss#q", "boss#a"]])
+
+    def test_shared_pool_cooling_does_not_block_worldboss(self):
+        # 2026-11-23：争霸/乱斗写进共用 skill_cd 不再连坐世界boss，四个技能照发
+        self.state.data["skill_cd"] = {"e": time.time() + 600,
+                                       "w": time.time() + 600,
+                                       "q": time.time() + 600}
+        out = self._run(wb=self._alive_state(ticks=1))
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertEqual(out["count"], 4)
+
+    def test_independent_pool_cooling_skips_only_that_skill(self):
+        # 2026-11-25 起世界boss 与秘境共用 skill_cd_shared.json：共用池里 e 没到点
+        # → 本轮只连发 w/q/a（乱斗的 state.json skill_cd 不再连坐世界boss）
+        scheduler._save_shared_skill_pool(self.cfg, {"e": time.time() + 600})
+        out = self._run(wb=self._alive_state(ticks=1))
+        self.assertEqual(out["command"], "boss#w,boss#q,boss#a")
+        self.assertEqual(out["count"], 3)
+
+    def test_cast_writes_independent_pool_and_leaves_shared_untouched(self):
+        # 世界boss 写共用文件 skill_cd_shared.json（本地兜底），乱斗的 skill_cd 不动
+        now = time.time()
+        self.state.data["skill_cd"] = {"q": now + 999}
+        self._run(wb=self._alive_state(ticks=1))
+        pool = scheduler._shared_skill_pool(self.cfg)
+        cd = scheduler._skill_cd_sec(self.cfg, "worldboss")
+        for key in ("e", "w", "q"):
+            self.assertGreater(pool[key], now + cd - 5)
+            self.assertLess(pool[key], now + cd + 5)
+        self.assertNotIn("a", pool)
+        self.assertEqual(self.state.data["skill_cd"], {"q": now + 999})
+        # 下一轮：e/w/q 都在冷却，只剩 a 必发
+        out = self._run(wb=self._alive_state(ticks=2))
+        self.assertEqual(out["command"], "boss#a")
+
+    def test_board_available_clears_pool_next_round_all_four(self):
+        # 用户 2026-11-23：CD 过了就打四个技能。连发回复面板显示「可用/数值」
+        # → 清掉共用池，下一轮四个技能立刻连发，不再锁 10 分钟。
+        self._run(wb=self._alive_state(ticks=1),
+                  burst_blob=BOSS_HIT_BLOB + SKILL_BOARD_BLOB)
+        self.assertEqual(scheduler._shared_skill_pool(self.cfg), {})
+        out = self._run(wb=self._alive_state(ticks=2))
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertEqual(out["count"], 4)
+
+    def test_real_cd_board_shortens_fallback_to_seconds(self):
+        # 面板 cd:HH:MM:SS 是墙钟到点时刻，实测只差几十秒，不是 600 秒
+        now = time.time()
+        blob = ("=====我的技能=====【神威斩】cd:00:26:44【天帝之怒】cd:00:26:50"
+                "【神恩浩荡】cd:00:27:06【天道裁决】cd:00:27:12【回血】可用")
+        self._run(wb=self._alive_state(ticks=1),
+                  burst_blob=BOSS_HIT_BLOB + blob)
+        pool = scheduler._shared_skill_pool(self.cfg)
+        cd = scheduler._skill_cd_sec(self.cfg, "worldboss")
+        for key in ("q", "w", "e"):
+            # 面板的墙钟得数覆盖了本地兜底（值不再是 now+兜底秒数）
+            self.assertNotAlmostEqual(pool[key], now + cd, delta=5)
+        self.assertNotIn("a", pool)
+
+    def test_not_in_group_reply_triggers_self_summon_immediately(self):
+        # 2026-12-02：alive 状态下攻击收到「需在召唤它的群内战斗」→ 当轮立即
+        # 发「世界boss」召唤，不依赖下一 tick 的 alive/need_summon 状态。
+        out = self._run(wb=self._alive_state(ticks=1), burst_blob=BOSS_NOT_IN_GROUP_BLOB,
+                        query_replies=(BOSS_SUMMON_BLOB,))
+        self.assertEqual(out["probe"], "alive")
+        wb = self.state.data["worldboss"]
+        self.assertTrue(wb["alive"])
+        self.assertNotIn("need_summon", wb)
+        self.assertIsNone(wb["dead_at"])
+        # 召唤成功后下一轮才恢复技能攻击。
+        out2 = self._run(wb=wb)
+        self.assertEqual(out2["command"], "boss#e,boss#w,boss#q,boss#a")
+
+    def test_not_in_group_does_not_wait_summon_min(self):
+        # 关键：本群无 boss ≠ 我打死了 boss，不该等半小时召唤冷却
+        wb = self._alive_state(ticks=1)
+        wb["dead_at"] = None
+        out = self._run(wb=wb, burst_blob=BOSS_NOT_IN_GROUP_BLOB)
+        self.assertNotEqual(out["status"], "skipped")
+        self.assertIsNone(self.state.data["worldboss"].get("dead_at"))
+
+    def test_all_skills_silent_reprobes(self):
+        # 连发后一条回复都没读到（boss 可能已死/刷屏顶掉）→ 不判死，转查询重探
+        out = self._run(wb=self._alive_state(ticks=1), burst_blob="")
+        self.assertIsNone(self.state.data["worldboss"]["alive"])
+        self.assertIn("转查询", out["why"])
+        self.assertEqual(out["count"], 4)  # 四条指令都发出去了
+
+    def test_low_hp_heals_before_attack(self):
+        # 「状态」血量 40% < 50% 阈值 → 先发「回血」再连发技能
+        now = time.time()
+        out = self._run(query_replies=("回血成功",),
+                        wb=self._alive_state(ticks=1),
+                        status_reply="生命:40000/100000")
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        wb = self.state.data["worldboss"]
+        self.assertGreater(wb["heal_cast"], now)
+        self.assertEqual(wb["attacks"]["count"], 4)
+
+    def test_healthy_hp_skips_heal(self):
+        out = self._run(wb=self._alive_state(ticks=1),
+                        status_reply="生命:90000/100000")
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertNotIn("heal_cast", self.state.data["worldboss"])
+
+    def test_hp_unreadable_skips_heal(self):
+        out = self._run(wb=self._alive_state(ticks=1),
+                        status_reply="状态回复 今日进攻:5/24")
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertNotIn("heal_cast", self.state.data["worldboss"])
+
+    def test_heal_cooling_skips_recast(self):
+        # 回血冷却内「状态」仍每轮查（额度/血量），但不再重复发「回血」
+        now = time.time()
+        wb = self._alive_state(ticks=1)
+        wb["heal_cast"] = now + 600
+        out = self._run(wb=wb, status_reply="生命:40000/100000")
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertEqual(self.state.data["worldboss"]["heal_cast"], now + 600)
+
+    def test_kill_reply_marks_dead(self):
+        out = self._run(wb=self._alive_state(ticks=1), burst_blob=BOSS_KILL_BLOB)
+        self.assertEqual(out["status"], "sent")
+        wb = self.state.data["worldboss"]
+        self.assertFalse(wb["alive"])
+        self.assertIsNotNone(wb["dead_at"])
+
+    def test_unreadable_hit_reply_reprobes_next_tick(self):
+        # 连发后读到的是别的消息（已死/刷屏顶掉）→ 转查询模式
+        out = self._run(wb=self._alive_state(ticks=1), burst_blob=MISSION_STATUS_BLOB)
+        self.assertIsNone(self.state.data["worldboss"]["alive"])
+        self.assertIn("转查询", out["why"])
+
+    def test_dead_waits_summon_min(self):
+        now = time.time()
+        out = self._run(wb={"day": time.strftime("%Y-%m-%d"), "alive": False,
+                            "dead_at": now - 60, "attacks": {"count": 0}})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("可再召唤", out["why"])
+
+    def test_dead_after_summon_min_probes(self):
+        now = time.time()
+        out = self._run(query_replies=("召唤冷却中，请稍后再来",),
+                        wb={"day": time.strftime("%Y-%m-%d"), "alive": False,
+                            "dead_at": now - 2000, "attacks": {"count": 0}})
+        self.assertEqual(out["probe"], "dead")
+        self.assertFalse(self.state.data["worldboss"]["alive"])
+
+    def test_probe_throttled_by_attempt_min(self):
+        now = time.time()
+        out = self._run(wb={"day": time.strftime("%Y-%m-%d"), "alive": None,
+                            "last_summon_try": now - 60, "attacks": {"count": 0}})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("刚发过", out["why"])
+
+    def test_quota_parsed_from_status(self):
+        # 实测格式：世界boss:今日已进攻1/24场（24=每天召唤上限）
+        self.assertEqual(scheduler.parse_boss_quota("世界boss:今日已进攻1/24场"), (1, 24))
+        self.assertEqual(scheduler.parse_boss_quota("今日进攻:5/24"), (5, 24))
+        self.assertEqual(scheduler.parse_boss_quota("今日已召唤 23/24"), (23, 24))
+        self.assertIsNone(scheduler.parse_boss_quota("生命:157770/157770"))
+        self.assertIsNone(scheduler.parse_boss_quota(""))
+
+    def test_quota_has_room_keeps_attacking_past_old_cap(self):
+        # 用户 2026-11-21：攻击不封顶，召唤额度没满就一直打
+        today = time.strftime("%Y-%m-%d")
+        wb = self._alive_state(ticks=1)
+        wb["attacks"] = {"day": today, "count": 20}
+        out = self._run(wb=wb, status_reply="世界boss:今日已进攻20/24场")
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertEqual(self.state.data["worldboss"]["attacks"]["count"], 24)
+
+    def test_quota_full_attacks_continue(self):
+        # 用户 2026-11-21：技能不限次数，24/24 只限召唤，攻击照打
+        today = time.strftime("%Y-%m-%d")
+        wb = self._alive_state(ticks=1)
+        wb["attacks"] = {"day": today, "count": 24}
+        out = self._run(wb=wb, status_reply="世界boss:今日已进攻24/24场")
+        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertEqual(self.state.data["worldboss"]["attacks"]["count"], 28)
+        self.assertEqual(self.state.data["worldboss"]["quota_used"], 24)
+
+    def test_summon_quota_full_slows_probes(self):
+        # 召唤达上限：探测间隔拉长到 summon_max_wait_sec，不再每 10 分钟点一次召唤
+        now = time.time()
+        today = time.strftime("%Y-%m-%d")
+        out = self._run(wb={"day": today, "alive": False, "dead_at": now - 2000,
+                            "last_summon_try": now - 700, "quota_used": 24, "quota_total": 24,
+                            "attacks": {"day": today, "count": 0}})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("刚发过", out["why"])
+
+    def test_summon_quota_not_full_probes_normally(self):
+        # 召唤没到上限：探测间隔照常 attempt_min，700 秒前发过也能再发
+        now = time.time()
+        today = time.strftime("%Y-%m-%d")
+        out = self._run(query_replies=(BOSS_SUMMON_BLOB,),
+                        wb={"day": today, "alive": False, "dead_at": now - 2000,
+                            "last_summon_try": now - 700, "quota_used": 23, "quota_total": 24,
+                            "attacks": {"day": today, "count": 0}})
+        self.assertEqual(out["probe"], "alive")
+
+    def test_lunhui_reply_does_not_halt(self):
+        # 2026-11-27：轮回boss 是独立任务，boss#a 回复里出现「轮回boss战斗
+        # 进行中/继续攻击」也只是群消息，不该让 worldboss 全天停打。
+        out = self._run(wb=self._alive_state(ticks=1), burst_blob=BOSS_LUNHUI_BLOB)
+        self.assertNotEqual(out["status"], "skipped")
+        wb = self.state.data["worldboss"]
+        self.assertIsNone(wb.get("halt"))
+        self.assertIsNone(wb.get("halt_day"))
+
+    def test_lunhui_report_does_not_halt(self):
+        # 凌晨轮回boss流水线的战报播报（被击败/战已结束）同样不影响 worldboss。
+        out = self._run(wb=self._alive_state(ticks=1), burst_blob=BOSS_LUNHUI_REPORT_BLOB)
+        self.assertNotEqual(out["status"], "skipped")
+        wb = self.state.data["worldboss"]
+        self.assertIsNone(wb.get("halt"))
+        self.assertIsNone(wb.get("halt_day"))
+
+    def test_day_rollover_resets_state(self):
+        yesterday = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+        out = self._run(query_replies=(BOSS_SUMMON_BLOB,),
+                        wb={"day": yesterday, "alive": True, "ticks": 9, "dead_at": 1,
+                            "attacks": {"day": yesterday, "count": 15}})
+        wb = self.state.data["worldboss"]
+        self.assertEqual(wb["day"], time.strftime("%Y-%m-%d"))
+        self.assertIsNone(wb["dead_at"])
+        self.assertEqual(wb["attacks"]["count"], 0)
+        self.assertEqual(out["probe"], "alive")
+
+
+DAGUAI_SUMMON_BLOB = (
+    "@龙霸天 🐺 阴影中窜出一只凶兽，拦住了你的去路！【怪物档案】"
+    "【龙骨守卫】Lv.107 生命值53500/53500 状态完好，蓄势待发 "
+    "【boss#a】普攻 【boss#q/w/e】技能 【逃跑】"
+)
+
+
+class TestDaguaiAttackRoutine(unittest.TestCase):
+    """2026-11-27：发完「打怪」召唤出怪后，接着按共用冷却池连发 boss#a/q/w/e。
+    2026-11-29 用户：打怪优先于双修——每次先「结束双修」→「进入副本#10」→ 打怪。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="daguai_routine_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        yaml = YAML.replace(
+            "- {name: daguai, command: 打怪, interval_sec: 1860, daily_max: 8}",
+            "- {name: daguai, command: 打怪, interval_sec: 1860, daily_max: 8, routine: daguai}")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(yaml)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, summon_blob=DAGUAI_SUMMON_BLOB, hit_blob=BOSS_HIT_BLOB, pool=None,
+             role_blob=None, enter_reply=""):
+        task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
+        if role_blob is None:
+            # 默认 107 级 → 第 10 层
+            role_blob = ROLE_BLOB.replace("等级：105", "等级：107")
+        if pool is not None:
+            with open(os.path.join(self.cfg.state_dir, scheduler.SHARED_SKILL_CD_FILE),
+                      "w", encoding="utf-8") as fh:
+                json.dump(pool, fh)
+        self.plains, self.bursts = [], []
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            self.plains.append(text)
+            return {"command": text, "ok": True, "verified": True}
+
+        collect_calls = [0]
+        heal = "双修" in (enter_reply or "") or "正在副本中" in (enter_reply or "")
+        toosimple = "太简单" in (enter_reply or "") or "更高层数" in (enter_reply or "")
+
+        def fake_collect(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0, accept=None):
+            # 第1次=结束双修回执，第2次=进副本回执；进副本被拦触发自愈时
+            # 第3/4次=补指令与重进的回执；层数被拒抬层重试时第3次=仍被拒、
+            # 第4次=通过；之后=召唤回复、技能回复。
+            collect_calls[0] += 1
+            n = collect_calls[0]
+            if n == 1:
+                return ""
+            if n == 2:
+                return enter_reply
+            if heal and n in (3, 4):
+                return ""
+            if toosimple and n == 3:
+                return enter_reply        # 第一次抬层仍被拒
+            if n == (5 if (heal or toosimple) else 3):
+                return summon_blob
+            return hit_blob
+
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            self.bursts.append(list(commands))
+            return [{"command": c, "ok": True, "verified": True} for c in commands]
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "g", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_guard_chat"), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_query_reply", return_value=role_blob), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+             mock.patch.object(scheduler, "_collect_burst_replies", side_effect=fake_collect), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            return scheduler.execute_task(self.cfg, self.state, task, True)
+
+    def test_summon_then_burst_skills_and_mark_cd(self):
+        now = time.time()
+        out = self._run()
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
+        # a 无 CD 必发；e/w/q 首次未冷却也全发
+        self.assertEqual(len(self.bursts), 1)
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+        self.assertTrue(out.get("summoned"))
+        # 发过的技能写进共用池（e/w/q 有until，a 不写）
+        pool = scheduler._shared_skill_pool(self.cfg)
+        for k in ("e", "w", "q"):
+            self.assertGreater(pool.get(k, 0), now)
+
+    def test_cooling_skills_skipped_but_a_always_fired(self):
+        now = time.time()
+        # q、w 还在冷却
+        out = self._run(pool={"q": now + 100, "w": now + 100})
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#a"])
+        self.assertEqual(out["cooling"], ["w", "q"])
+
+    def test_enter_blocked_by_dual_auto_heals_then_enters(self):
+        # 2026-11-29 21:24 实测：「结束双修」回复错位未生效，「进入副本#10」被
+        # 「双修中无法进入副本」拦回 → 自愈补 结束双修→重进，然后正常召唤+连发技能。
+        out = self._run(enter_reply="@龙霸天x双修中无法进入副本,请先【结束双修】")
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "结束双修",
+                                       "进入副本#10", "打怪"])
+        self.assertTrue(out.get("summoned"))
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+
+    def test_enter_blocked_by_old_dungeon_closes_then_reenters(self):
+        # 旧副本还挂着（「正在副本中」）→ 补「结束副本」再重进同层。
+        out = self._run(enter_reply="@龙霸天x正在副本中，请先结束当前副本")
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "结束副本",
+                                       "进入副本#10", "打怪"])
+        self.assertTrue(out.get("summoned"))
+
+    def test_layer_too_easy_escalates_and_retries(self):
+        # 2026-11-30 截图实测：「❌该副本对你来说太简单了，请挑战更高层数」→
+        # 抬 5 层重试（10→15 仍被拒 → 20 通过），最多 3 次。
+        out = self._run(enter_reply="@龙霸天x该副本对你来说太简单了，请挑战更高层数")
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "进入副本#15",
+                                       "进入副本#20", "打怪"])
+        self.assertTrue(out.get("summoned"))
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+
+    def test_no_summon_reply_skips_skills(self):
+        out = self._run(summon_blob="你已有怪物，请先完成当前战斗！")
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
+        self.assertEqual(self.bursts, [])  # 没召唤成功，不发技能
+        self.assertFalse(out.get("summoned"))
+
+    def test_pre_cmds_configurable(self):
+        # 命令可被任务级配置覆盖；enter_cmd 写死（无 {layer}）按原文发，不查角色
+        task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
+        task["dual_end_cmd"] = "双修收工"
+        task["enter_cmd"] = "进入副本#9"
+        out = self._run()
+        self.assertEqual(out.get("summoned"), True)
+        self.assertEqual(self.plains[:3], ["双修收工", "进入副本#9", "打怪"])
+
+    def test_layer_follows_level(self):
+        # {layer} 占位符：107 级→#10，110 级→#11；等级读不出沿用上次成功层
+        task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
+        task["enter_cmd"] = "进入副本#{layer}"
+        out = self._run(role_blob=ROLE_BLOB.replace("等级：105", "等级：107"))
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
+
+        self.plains.clear()
+        self._run(role_blob=ROLE_BLOB.replace("等级：105", "等级：110"))
+        self.assertEqual(self.plains, ["结束双修", "进入副本#11", "打怪"])
+
+        self.state.data["daguai_layer"] = {"layer": 11, "level": 110, "at": time.time()}
+        self.plains.clear()
+        self._run(role_blob="看不出等级的回复")
+        self.assertEqual(self.plains, ["结束双修", "进入副本#11", "打怪"])
+
+
+    def test_rejected_not_in_dungeon_not_counted(self):
+        # 被「请先发送【开始副本】」拦回 = 无效发送，不计 daily_max（2026-11-29 用户）
+        out = self._run(summon_blob="@8x请先发送【开始副本】或【进入副本#层数】")
+        self.assertEqual(out.get("status"), "skipped")
+        self.assertEqual(self.state.task_sent_today("daguai"), 0)
+        # 但冷却照记，30 分钟内不会重发刷屏
+        self.assertIsNotNone(self.state.last_fire("daguai"))
+
+
+class TestZhaixingDeathGuard(unittest.TestCase):
+    """2026-11-27：发「今日摘星」看到今日曾阵亡/已结束 → 当日停手，不进下一层。"""
+
+    DEATH_BLOB = ("@龙霸天今日挑战层数:8/50历史最高通关:第8层今日可扫最高:第7层"
+                  "当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开"
+                  "轮回石额度:0/2(每层消耗10)")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhaixing_death_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+        self.task = {"name": "zhaixing_tower"}
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, daily_blob):
+        def fake_query(cfg, win, scale, cmd, **kw):
+            if "今日摘星" in cmd:
+                return daily_blob
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send") as burst, \
+             mock.patch.object(scheduler, "_send_plain") as plain, \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             mock.patch.object(scheduler, "set_zhaixing_active"):
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, self.task)
+        return out, burst, plain
+
+    def test_death_stops_before_enter_and_skills(self):
+        out, burst, plain = self._run(self.DEATH_BLOB)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("阵亡", out["why"])
+        self.assertIn("第 8 层", out["why"])
+        # 死过就不再发进入指令、不发技能
+        burst.assert_not_called()
+        plain.assert_not_called()
+        # 当日写 done_day / task_halt，后续 tick 静默
+        zt = self.state.data["zhaixing_tower"]
+        self.assertEqual(zt["done_day"], time.strftime("%Y-%m-%d"))
+        self.assertIn("阵亡", zt.get("done_reason") or "")
+        self.assertEqual(zt.get("today_floor"), 8)
+        self.assertEqual(self.state.data["task_halt"].get("zhaixing_tower"),
+                         time.strftime("%Y-%m-%d"))
+        # 再跑一次直接 skipped（done_day 生效）
+        out2, _, _ = self._run(self.DEATH_BLOB)
+        self.assertEqual(out2["status"], "skipped")
+
+    def test_quit_only_also_blocks_next_floor(self):
+        # 「退出」导致的今日结束：died=False 但 blocked_next=True，同样不进层
+        blob = ("@龙霸天今日挑战层数:5/50当前进度:今日挑战已结束(退出),不可进下一层")
+        out, burst, plain = self._run(blob)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("退出", out["why"])
+        burst.assert_not_called()
+        plain.assert_not_called()
+
+
+class TestZhaixingTokenGate(unittest.TestCase):
+    """2026-11-30：兑换摘星令消耗轮回石。
+
+    「财富」轮回石 0/0 → 无从兑换：只查「背包 摘星」；包里有令 → 摘星照常，
+    包里也没令 → 摘星任务当日暂停（paused_day），不再每 15 分钟空查。
+    """
+
+    WEALTH_EMPTY = ("======我的财富====== 💰金币：313,606,760 💎钻石：7,139 "
+                    "💠精粹：1 🔄轮回石：0/0 🎉副本经验加成0%")
+    WEALTH_FULL = ("======我的财富====== 💰金币：313,606,760 💎钻石：7,139 "
+                   "🔄轮回石：3/5 🎉副本经验加成0%")
+    BAG_HAS_TOKEN = "==================\n［24］摘星令（14）\n==================\n⚠️背包已使用112/210，"
+    BAG_NO_TOKEN = "==================\n⚠️背包已使用112/210，没有摘星令"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhaixing_gate_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        # 测试模板没有 zhaixing_tower/lunhui_boss 段；这里按生产配置打开用令门槛
+        self.cfg.raw.setdefault("zhaixing_tower", {}).update({
+            "use_token": True, "status_cmd": "背包 摘星",
+            "exchange_cmd": "兑换#1", "exchange_confirm_cmd": "确认兑换",
+            "exchange_when_no_token": True, "exchange_daily_max": 1})
+        self.cfg.raw.setdefault("lunhui_boss", {}).update({"token_bag_cmd": "背包 摘星"})
+        self.state = safety.State(self.cfg)
+        self.day = time.strftime("%Y-%m-%d")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run_lunhui(self, wealth_blob, bag_blob, exchange=None):
+        """跑 _run_lunhui_boss，返回 (结果, exchange_mock 调用列表)。"""
+        calls = []
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            if "财富" in cmd:
+                return wealth_blob
+            if "背包" in cmd:
+                return bag_blob
+            return ""
+
+        if exchange is not None:
+            fn = exchange if callable(exchange) else (
+                lambda *a, **k: {"tokens": 15, "bag": ""})
+            exchange_patch = mock.patch.object(
+                scheduler, "exchange_zhaixing_token",
+                side_effect=lambda *a, **k: calls.append(a) or fn(*a, **k))
+        else:
+            exchange_patch = mock.patch.object(
+                scheduler, "exchange_zhaixing_token",
+                return_value={"tokens": None, "bag": ""})
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_capture_lines", return_value=[]), \
+             mock.patch.object(scheduler, "_burst_send") as burst, \
+             mock.patch.object(scheduler, "_stopped", return_value=False), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             exchange_patch as ex_mock:
+            out = scheduler._run_lunhui_boss(
+                self.cfg, object(), 1.0, self.state, {"name": "lunhui_boss"})
+        return out, calls, ex_mock, burst
+
+    def test_lunhui_no_stones_no_tokens_pauses_today(self):
+        # 轮回石 0/0：无法兑换，背包也没令 → 今日摘星暂停，且不白发兑换
+        out, calls, ex_mock, _ = self._run_lunhui(self.WEALTH_EMPTY, self.BAG_NO_TOKEN)
+        ex_mock.assert_not_called()
+        zt = self.state.data["zhaixing_tower"]
+        self.assertEqual(zt.get("paused_day"), self.day)
+        self.assertIn("暂停", out["why"])
+        self.assertEqual(out["tokens"], 0)
+
+    def test_lunhui_no_stones_but_has_tokens_runs_normally(self):
+        # 轮回石 0/0 但背包有 14 个令（真实回执「［24］摘星令（14）」）→ 不暂停
+        out, calls, ex_mock, _ = self._run_lunhui(self.WEALTH_EMPTY, self.BAG_HAS_TOKEN)
+        ex_mock.assert_not_called()
+        self.assertEqual(out["tokens"], 14)
+        self.assertIsNone(self.state.data["zhaixing_tower"].get("paused_day"))
+        self.assertNotIn("暂停", out["why"])
+
+    def test_lunhui_with_stones_exchanges_when_no_token(self):
+        # 轮回石 3/5 且背包没令 → 照旧两段式兑换换 15 个
+        out, calls, _, _ = self._run_lunhui(self.WEALTH_FULL, self.BAG_NO_TOKEN,
+                                            exchange=True)
+        self.assertEqual(len(calls), 1)          # exchange_zhaixing_token 被调
+        self.assertEqual(out["tokens"], 15)
+        self.assertTrue(out["exchanged"])
+        self.assertIsNone(self.state.data["zhaixing_tower"].get("paused_day"))
+
+    def test_tower_skips_when_paused(self):
+        # 暂停日：摘星塔每 15 分钟的 tick 直接静默跳过，一条查询都不发
+        zt = self.state.data.setdefault("zhaixing_tower", {})
+        zt["paused_day"] = self.day
+        self.state.save()
+        with mock.patch.object(scheduler, "_query_reply") as q:
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("暂停", out["why"])
+        q.assert_not_called()
+
+    def test_daily_check_first_blocks_before_bag_query(self):
+        # 用户 2026-11-30：先发「今日摘星」判断能不能做；真实回执（带空格/
+        # 全角冒号）显示已结束 → 当日收工，连「背包 摘星」都不发。
+        daily_blob = ("🌟 今日摘星\n开始时间：2026-11-30 00:13:58\n"
+                      "今日挑战层数：7/50\n历史最高通关：第 9 层\n"
+                      "今日可扫最高：第 8 层\n当前进度：今日挑战已结束（曾阵亡/退出），"
+                      "不可进下一层或从第 1 层重开\n轮回石额度：0 / 0（每层消耗 10）")
+        order = []
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            order.append(cmd)
+            if "今日摘星" in cmd:
+                return daily_blob
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send"), \
+             mock.patch.object(scheduler, "_send_plain"), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             mock.patch.object(scheduler, "set_zhaixing_active"):
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("曾阵亡", out["why"])   # died 优先于 blocked_next 显示
+        self.assertEqual(order, ["今日摘星"])      # 背包查询没发生
+        zt = self.state.data["zhaixing_tower"]
+        self.assertEqual(zt.get("today_floor"), 7)  # 真实回执全字段解析正确
+        self.assertEqual(zt.get("done_day"), self.day)
+
+    def _run_tower(self, bag_blob, wealth_blob):
+        def fake_query(cfg, win, scale, cmd, **kw):
+            if "背包" in cmd:
+                return bag_blob
+            if "财富" in cmd:
+                return wealth_blob
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send") as burst, \
+             mock.patch.object(scheduler, "_send_plain") as plain, \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             mock.patch.object(scheduler, "set_zhaixing_active"), \
+             mock.patch.object(scheduler, "exchange_zhaixing_token",
+                               return_value={"tokens": 15, "bag": ""}) as ex_mock:
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
+        return out, ex_mock, plain
+
+    def test_tower_no_token_no_stones_pauses_without_exchange(self):
+        # 爬塔途中令耗尽且轮回石 0：先查「财富」确认，不白发兑换，写暂停
+        out, ex_mock, plain = self._run_tower(self.BAG_NO_TOKEN, self.WEALTH_EMPTY)
+        ex_mock.assert_not_called()
+        plain.assert_not_called()                 # 兑换#1/确认兑换 都没发
+        self.assertEqual(self.state.data["zhaixing_tower"].get("paused_day"), self.day)
+        self.assertEqual(out["status"], "skipped")
+
+    def test_tower_no_token_with_stones_exchanges(self):
+        # 爬塔途中令耗尽但轮回石 3/5 → 正常兑换补令
+        out, ex_mock, _ = self._run_tower(self.BAG_NO_TOKEN, self.WEALTH_FULL)
+        ex_mock.assert_called_once()
+
+
+class TestZhaixingAttrGate(unittest.TestCase):
+    """2026-11-28：进场前发「属性」按斩杀线表算安全层数，超过就当日收工不硬闯。"""
+
+    # 用户 2026-11-28 实测「属性」回复（emoji 图标格式）
+    ATTR_BLOB = ("📊【龙霸天】属性📜经验:38.0844亿/80亿⭐等级:107☯境界:结丹期"
+                 "📿流派:神族❤️生命:164550/164550⚔️物攻:33945🛡️物防:12280"
+                 "✨法攻:29755🔮法防:11645💨闪避:44890🎯命中:29097💥暴击:17231"
+                 "🔰防爆:34031⚡战力:474055💰金币:405,608,925💎钻石:447🔄轮回石:0/2")
+    TOKEN_BLOB = "@sky========[102]摘星令(3)========⚠️背包已使用95/210"
+    DAILY_BLOB = ("@龙霸天今日挑战层数:8/50历史最高通关:第8层今日可扫最高:第7层"
+                  "轮回石额度:50/2(每层消耗10)")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhaixing_attr_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+        self.task = {"name": "zhaixing_tower"}
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, replies):
+        queries = []
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            queries.append(cmd)
+            # 长关键词优先匹配：「今日摘星」不能被「摘星」抢走
+            for needle, blob in sorted(replies.items(), key=lambda kv: -len(kv[0])):
+                if needle in cmd:
+                    return blob
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send", return_value=[]), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               return_value="@sky❌轮回石额度不足，摘星挑战结束"), \
+             mock.patch.object(scheduler, "_send_plain") as plain, \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_apply_shared_skill_board"), \
+             mock.patch.object(scheduler, "_mark_shared_skill_cd"), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             mock.patch.object(scheduler, "set_zhaixing_active"):
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, self.task)
+        return out, queries, plain
+
+    def test_parse_attributes_and_safe_floor(self):
+        attrs = scheduler.parse_attributes(self.ATTR_BLOB)
+        self.assertEqual(attrs["level"], 107)
+        self.assertEqual(attrs["hp"], 164550)
+        self.assertEqual(attrs["dodge"], 44890)
+        self.assertEqual(attrs["def_min"], 11645)
+        self.assertEqual(attrs["crit_guard"], 34031)
+        self.assertEqual(attrs["faction"], "神族")
+        # 闪避/3=14963 → 命中斩杀线到第6层(14400)，第7层(16800)不达标；
+        # 生命/5+防御×2=56200 → 攻击斩杀线也是第6层(50400)，第7层(58800)不达标
+        self.assertEqual(scheduler.zhaixing_safe_floor(attrs), 6)
+        self.assertFalse(scheduler.zhaixing_safe_floor({}))
+        self.assertEqual(scheduler.parse_attributes("背包整理完成"), {})
+
+    def test_survive_line_only_boundary(self):
+        # ②生命/5+防御×2=132000 到第11层(109200)，第12层(134400)超；
+        # 但防爆9000只到第5层暴击(9000)，第6层(10800)就超 → 安全区=5
+        attrs = {"dodge": None, "hp": 600000, "def_min": 6000, "crit_guard": 9000}
+        self.assertEqual(scheduler.zhaixing_safe_floor(attrs), 5)
+
+    def test_gate_stops_before_enter(self):
+        out, queries, plain = self._run({
+            "摘星": self.TOKEN_BLOB, "今日摘星": self.DAILY_BLOB,
+            "属性": self.ATTR_BLOB})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("属性斩杀线", out["why"])
+        self.assertIn("第 6 层", out["why"])
+        self.assertIn("第 9 层", out["why"])
+        plain.assert_not_called()
+        # 只发了三条查询：今日摘星 / 背包摘星令 / 属性（2026-11-30 起今日摘星先查），
+        # 绝没有发进入指令
+        self.assertEqual(queries, ["今日摘星", "背包 摘星", "属性"])
+        zt = self.state.data["zhaixing_tower"]
+        self.assertEqual(zt["safe_floor"], 6)
+        self.assertIn("属性斩杀线", zt["done_reason"])
+
+    def test_unreadable_attrs_still_climbs(self):
+        # 属性读不出：不启用闸门，照旧进场（保持旧行为，别被 OCR 噪声卡死）
+        out, queries, _ = self._run({
+            "摘星": self.TOKEN_BLOB, "今日摘星": self.DAILY_BLOB,
+            "属性": "背包整理完成"})
+        self.assertIn("进入#摘星楼", queries)
+        self.assertIsNone(self.state.data["zhaixing_tower"].get("safe_floor"))
+
+
+class TestWorldbossIndependentSkillCd(unittest.TestCase):
+    """用户 2026-11-23：世界boss 独立冷却池 + 按游戏面板 cd:HH:MM:SS 定时。
+
+    真实样本（20261121 00:26:24 的 worldboss_attack raw）：
+    =====我的技能=====【神威斩】cd:00:26:44【天帝之怒】cd:00:26:50
+    【神恩浩荡】cd:00:27:06【天道裁决】cd:00:27:12【回血】可用
+    cd 是墙钟到点时刻（当时只差 20~90 秒），旧逻辑却一律再压 600 秒。
+    """
+
+    REAL_CD_BLOB = (
+        "=====我的技能=====【神威斩】cd:00:26:44【天帝之怒】cd:00:26:50"
+        "【神恩浩荡】cd:00:27:06【天道裁决】cd:00:27:12【回血】可用"
+    )
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="wb_cd_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_real_ledger_cd_is_wallclock_not_600s(self):
+        now = datetime(2026, 11, 21, 0, 26, 24).timestamp()
+        board = scheduler.parse_worldboss_skill_board_cd(self.REAL_CD_BLOB, now=now)
+        self.assertFalse(board["q"][0])
+        self.assertAlmostEqual(board["q"][1] - now, 26, delta=1)
+        self.assertFalse(board["e"][0])
+        self.assertAlmostEqual(board["e"][1] - now, 48, delta=1)
+        self.assertFalse(board["a"][0])   # 面板有 CD，但 a 是 free 技能，池里不拦
+
+    def test_available_and_numeric_board_clears_pool(self):
+        now = time.time()
+        scheduler._mark_worldboss_skill_cd(
+            self.state, self.cfg, ["e", "w", "q"], now=now)
+        scheduler._apply_worldboss_skill_board(
+            self.state, self.cfg, SKILL_BOARD_BLOB, now=now)
+        self.assertEqual(scheduler._shared_skill_pool(self.cfg), {})
+        ready, cooling = scheduler._worldboss_skills_ready(
+            self.state, self.cfg, ["e", "w", "q"], now=now)
+        self.assertEqual(ready, ["e", "w", "q"])
+        self.assertEqual(cooling, [])
+
+    def test_real_cd_overwrites_local_600s_fallback(self):
+        now = datetime(2026, 11, 21, 0, 26, 24).timestamp()
+        scheduler._mark_worldboss_skill_cd(
+            self.state, self.cfg, ["e", "w", "q"], now=now)
+        scheduler._apply_worldboss_skill_board(
+            self.state, self.cfg, self.REAL_CD_BLOB, now=now)
+        pool = scheduler._shared_skill_pool(self.cfg)
+        self.assertLess(pool["q"], now + 60)       # 26 秒，不是兜底的分钟级
+        self.assertLess(pool["e"], now + 60)
+        ready, _ = scheduler._worldboss_skills_ready(
+            self.state, self.cfg, ["e", "w", "q"], now=now + 50)
+        self.assertEqual(ready, ["e", "w", "q"])
+
+    def test_shared_pool_never_written_by_worldboss(self):
+        # 2026-11-25：世界boss 写的是共用文件，乱斗的 state.json skill_cd 不动
+        keep = time.time() + 999
+        self.state.data["skill_cd"] = {"q": keep}
+        scheduler._mark_worldboss_skill_cd(self.state, self.cfg, ["e", "w", "q"])
+        scheduler._apply_worldboss_skill_board(
+            self.state, self.cfg, SKILL_BOARD_BLOB)
+        self.assertEqual(self.state.data["skill_cd"], {"q": keep})
+
+    def test_shared_pool_cooling_does_not_block_worldboss(self):
+        self.state.data["skill_cd"] = {"e": time.time() + 600,
+                                       "w": time.time() + 600,
+                                       "q": time.time() + 600}
+        ready, cooling = scheduler._worldboss_skills_ready(
+            self.state, self.cfg, ["e", "w", "q"])
+        self.assertEqual(ready, ["e", "w", "q"])
+        self.assertEqual(cooling, [])
+
+    def test_missing_skill_in_board_keeps_fallback(self):
+        now = time.time()
+        scheduler._mark_worldboss_skill_cd(
+            self.state, self.cfg, ["e", "w", "q"], now=now)
+        scheduler._apply_worldboss_skill_board(
+            self.state, self.cfg, "【天帝之怒】可用", now=now)
+        pool = scheduler._shared_skill_pool(self.cfg)
+        self.assertNotIn("q", pool)                 # 面板明确的清掉
+        self.assertGreater(pool["e"], now)          # 没读到的保持兜底
+        self.assertGreater(pool["w"], now)
+
+    def test_no_board_keeps_fallback(self):
+        now = time.time()
+        scheduler._mark_worldboss_skill_cd(
+            self.state, self.cfg, ["e", "w", "q"], now=now)
+        scheduler._apply_worldboss_skill_board(self.state, self.cfg, "", now=now)
+        self.assertEqual(len(scheduler._shared_skill_pool(self.cfg)), 3)
+
+    def test_cross_midnight_cd(self):
+        now = datetime(2026, 11, 23, 23, 59, 50).timestamp()
+        board = scheduler.parse_worldboss_skill_board_cd(
+            "【天帝之怒】cd:00:00:30", now=now)
+        self.assertFalse(board["q"][0])
+        self.assertAlmostEqual(board["q"][1] - now, 40, delta=1)
+
+    def test_cd_already_passed_is_ready(self):
+        now = datetime(2026, 11, 23, 0, 30, 0).timestamp()
+        blob = "【天帝之怒】cd:00:26:44"
+        board = scheduler.parse_worldboss_skill_board_cd(blob, now=now)
+        self.assertTrue(board["q"][0])
+        scheduler._mark_worldboss_skill_cd(self.state, self.cfg, ["q"], now=now)
+        scheduler._apply_worldboss_skill_board(self.state, self.cfg, blob, now=now)
+        self.assertNotIn("q", scheduler._shared_skill_pool(self.cfg))
+
+
+class TestEquipRoutine(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="equip_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies=()):
+        task = next(t for t in self.cfg.tasks if t["name"] == "equip_upgrade")
+        sent = []
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            sent.append(text)
+            return {"command": text, "ok": True, "verified": "ocr"}
+
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, sent
+
+    def test_first_run_sends_batch(self):
+        out, sent = self._run(query_replies=(ROLE_BLOB,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["char_level"], 105)
+        self.assertEqual(sent, ["批量免费一键升级#1#2#3#4#5#6#7#8#9#10"])
+        self.assertEqual(self.state.data["equip_level"]["level"], 105)
+
+    def test_same_level_second_run_skipped(self):
+        self._run(query_replies=(ROLE_BLOB,))
+        out, sent = self._run(query_replies=(ROLE_BLOB,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+
+    def test_char_leveled_sends_batch(self):
+        role106 = ROLE_BLOB.replace("等级：105", "等级：106")
+        out, sent = self._run(query_replies=(role106,))
+        self.assertEqual(out["char_level"], 106)
+        self.assertEqual(sent, ["批量免费一键升级#1#2#3#4#5#6#7#8#9#10"])
+        self.assertEqual(self.state.data["equip_level"]["level"], 106)
+
+    def test_role_unreadable_fails(self):
+        out, sent = self._run(query_replies=("",))
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(sent, [])
+
+    def test_role_unreadable_with_cache_skips(self):
+        # 先成功跑一次缓存等级 105；下次角色被刷屏读不出 → 按缓存跳过，不发升级
+        self._run(query_replies=(ROLE_BLOB,))
+        out, sent = self._run(query_replies=("",))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("按上次等级", out["why"])
+        self.assertEqual(sent, [])
+
+    def test_no_config_skips(self):
+        cfg = Config.load(self.cfg_path)
+        cfg.equip = {}
+        with mock.patch.object(scheduler, "_query_reply", return_value=ROLE_BLOB):
+            out = scheduler._run_routine(cfg, None, None, "equip", None)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("batch_command", out["why"])
+
+
+class TestZhenlingRoutine(unittest.TestCase):
+    """阵灵进度快照：觉醒由用户本人决定，脚本绝不 roll，只记台账。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhenling_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies):
+        task = next(t for t in self.cfg.tasks if t["name"] == "zhenling_awaken")
+        sent = []
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            sent.append(text)
+            return {"command": text, "ok": True, "verified": "ocr"}
+
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, sent
+
+    def test_logs_progress_without_rolling(self):
+        # 只发「装备」查询，绝不发觉醒指令；10 槽进度全量入台账
+        out, sent = self._run([
+            equip_blob([(1, "攻击", 53), (8, "命中", 61), (5, "闪避", 73), (10, "生命", 78)]),
+        ])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("本人决定", out["why"])
+        self.assertEqual(sent, [])
+        slots = {p["slot"]: p["progress"] for p in out["pieces"]}
+        self.assertEqual(slots, {1: 53, 8: 61, 5: 73, 10: 78})
+
+    def test_unreadable_fails(self):
+        out, sent = self._run([""])
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("读不出", out["why"])
+        self.assertEqual(sent, [])
+
+    def test_ledger_event_progress(self):
+        import json as _json
+
+        self._run([equip_blob([(1, "攻击", 53), (8, "命中", 61)])])
+        path = os.path.join(self.cfg.state_dir, "zhenling.jsonl")
+        self.assertTrue(os.path.exists(path))
+        with open(path, encoding="utf-8") as fh:
+            row = _json.loads(fh.readline())
+        self.assertEqual(row["event"], "progress")
+        self.assertEqual([(p["slot"], p["progress"]) for p in row["pieces"]], [(1, 53), (8, 61)])
+
+
+class TestZhenlingAutoRoutine(unittest.TestCase):
+    """一键觉醒阵灵：背包数量 + 装备进度双闸门（用户 2026-11-28）。"""
+
+    BAG = ("@sky========[113]天罡阵灵(25)[114]泽海阵灵×21[115]万象阵灵(19)"
+           "[116]破界阵灵(30)========⚠️背包已使用100/210")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhenling_auto_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+        self.task = next(t for t in self.cfg.tasks if t["name"] == "zhenling_auto")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, bag, equip, overrides=None):
+        if overrides:
+            self.state.set_task_cfg("zhenling_auto", overrides)
+        task = scheduler.find_effective(self.cfg, self.state, "zhenling_auto")
+        sent, queries = [], []
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            sent.append(text)
+            return {"command": text, "ok": True, "verified": "ocr"}
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            queries.append(text)
+            return bag if "背包" in text else equip
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, sent, queries
+
+    @staticmethod
+    def _equip(entries):
+        parts = ["======当前装备======"]
+        for slot, spirit, prog in entries:
+            parts.append("【%d】【装备名】等级lv.105(攻击)lv.2强化lv.10%s%d%%"
+                         % (slot, spirit, prog))
+        parts.append("======指令提示======升级#序号强化#序号")
+        return "".join(parts)
+
+    def test_awakens_only_under_threshold_and_above_stock(self):
+        equip = self._equip([(1, "天罡阵灵", 53), (2, "泽海阵灵", 58),
+                             (3, "天罡阵灵", 65), (5, "万象阵灵", 30),
+                             (9, "万象阵灵", 67), (10, "破界阵灵", 78)])
+        out, sent, queries = self._run(
+            self.BAG, equip, {"awaken_slots": [1, 2, 3, 5, 9, 10]})
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(queries[:2], ["背包 阵灵", "装备"])
+        self.assertEqual(sent, ["一键觉醒阵灵#1#10", "一键觉醒阵灵#2#10"])
+        why = {x["slot"]: x["why"] for x in out["skipped"]}
+        self.assertIn("65", why[3])          # 65% 整不自动觉醒
+        self.assertIn("保留", why[5])        # 19≤20 保留
+        self.assertIn("本人手动", why[9])
+        self.assertIn("本人手动", why[10])
+
+        path = os.path.join(self.cfg.state_dir, "zhenling.jsonl")
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual([r["event"] for r in rows], ["progress", "awaken"])
+        self.assertEqual(len(rows[1]["items"]), 2)
+
+    def test_page_overrides_count_and_stock(self):
+        equip = self._equip([(1, "天罡阵灵", 53), (2, "泽海阵灵", 58)])
+        out, sent, _ = self._run(self.BAG, equip, {
+            "awaken_slots": [1, 2], "awaken_count": 5, "awaken_min_stock": 30})
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertTrue(all("保留" in x["why"] for x in out["skipped"]))
+
+    def test_unreadable_bag_never_guesses(self):
+        equip = self._equip([(1, "天罡阵灵", 53)])
+        out, sent, _ = self._run("背包整理完成", equip, {"awaken_slots": [1]})
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("读不出", out["why"])
+        self.assertEqual(sent, [])
+
+
+class TestZhenfaUpgradeRoutine(unittest.TestCase):
+    """阵法逐件升级：按 9/10/1 顺序发 升级阵法#N，回复记台账。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhenfa_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies):
+        task = scheduler.find_effective(self.cfg, self.state, "zhenfa_upgrade")
+        sent = []
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            sent.append(text)
+            return {"command": text, "ok": True, "verified": "ocr"}
+
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, sent
+
+    def test_sends_priority_order_and_logs(self):
+        import json as _json
+
+        out, sent = self._run(["已升级", "材料不足：缺百炼玄铁×10", ""])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, [])
+        self.assertEqual([i["slot"] for i in out["items"]], [9, 10, 1])
+        self.assertIn("不足", out["items"][1]["reply"])
+        path = os.path.join(self.cfg.state_dir, "zhenfa.jsonl")
+        with open(path, encoding="utf-8") as fh:
+            row = _json.loads(fh.readline())
+        self.assertEqual(row["event"], "upgrade")
+        self.assertEqual(len(row["items"]), 3)
+
+    def test_slots_override_from_page(self):
+        # 页面覆盖的升级顺序优先于 config（用户 2026-11-21：阵灵优先 10、3）
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": [10, 3]})
+        out, sent = self._run(["已升级", "已升级"])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual([i["slot"] for i in out["items"]], [10, 3])
+
+    def test_slots_override_cleared_falls_back(self):
+        # 页面覆盖清空（slots=None）→ 回退 config 顺序
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": None})
+        out, sent = self._run(["已升级", "已升级", "已升级"])
+        self.assertEqual([i["slot"] for i in out["items"]], [9, 10, 1])
+
+    def test_no_config_skips(self):
+        cfg = Config.load(self.cfg_path)
+        cfg.zhenfa = {}
+        with mock.patch.object(scheduler, "_query_reply", return_value="已升级"):
+            out = scheduler._run_routine(cfg, None, None, "zhenfa", None)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("upgrade_slots", out["why"])
+
+
+STATUS_XP_ACTIVE = "我的状态 当前血量:42685/157770 打怪冷19分58秒 双倍经验卡生效中(剩余113小时21分钟)"
+STATUS_XP_LOW = "我的状态 当前血量:42685/157770 双倍经验卡生效中(剩余10小时30分钟)"
+STATUS_XP_EXPIRED = "我的状态 当前血量:42685/157770 双倍经验卡已过期"
+STATUS_NO_XP = "我的状态 当前血量:42685/157770 打怪冷19分58秒 世界boss:今日已进攻1/24场"
+BUY_REPLY = "金币购买成功！获得双倍经验卡×10，金币-5000000"
+USE_REPLY = "使用成功！双倍经验生效，剩余2400小时"
+
+
+def zhengba_board(delta_a=0, delta_q=0, delta_w=0, delta_e=0, avail=()):
+    """按实测格式拼「争霸技能」回复：delta 秒为 cd 相对现在的时间，avail 里的是「可用」。"""
+
+    def slot(key, delta):
+        if key in avail:
+            return "可用"
+        return "cd:%s" % time.strftime("%H:%M:%S", time.localtime(time.time() + delta))
+
+    return (
+        "=====争霸技能=====【神威斩】%s【天帝之怒】%s【神恩浩荡】%s【天道裁决】%s "
+        "伤害:固定6666666,出手立即获得等额经验 冷却:各技能独立5分钟 "
+        "出击:争霸#a/争霸#q/争霸#w/争霸#e" % (slot("a", delta_a), slot("q", delta_q),
+                                             slot("w", delta_w), slot("e", delta_e))
+    )
+
+
+class TestXpCardRoutine(unittest.TestCase):
+    """双倍经验卡补货（用户 2026-11-27）：剩余<24h/没卡→买10张+用10张；读不出绝不买；每天一次。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="xpcard_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies=()):
+        task = next(t for t in self.cfg.tasks if t["name"] == "xp_card")
+        queries = []
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            queries.append(text)
+            try:
+                blob = next(replies)
+            except StopIteration:
+                return ""
+            return blob if accept(blob) else ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, queries
+
+    def test_active_card_skips_no_buy(self):
+        # 剩余113h 远超 24h 阈值 → 不补
+        out, queries = self._run([STATUS_XP_ACTIVE])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("无需补货", out["why"])
+        self.assertEqual(queries, ["状态"])
+
+    def test_low_remaining_buys_ten_and_uses(self):
+        # 剩余10h30m < 24h 阈值 → 买10张 + 用10张
+        out, queries = self._run([STATUS_XP_LOW, BUY_REPLY, USE_REPLY])
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(out["bought"])
+        self.assertTrue(out["used"])
+        self.assertEqual(queries, ["状态", "金币购买#22*10", "使用#双倍经验卡*10"])
+
+    def test_no_card_line_buys_ten_and_uses(self):
+        out, queries = self._run([STATUS_NO_XP, BUY_REPLY, USE_REPLY])
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(out["bought"])
+        self.assertEqual(queries, ["状态", "金币购买#22*10", "使用#双倍经验卡*10"])
+
+    def test_explicit_expired_buys(self):
+        out, queries = self._run([STATUS_XP_EXPIRED, BUY_REPLY, USE_REPLY])
+        self.assertTrue(out["bought"])
+        self.assertEqual(queries, ["状态", "金币购买#22*10", "使用#双倍经验卡*10"])
+
+    def test_zero_left_buys(self):
+        out, _ = self._run(["当前血量:1/2 双倍经验卡生效中(剩余0小时0分钟)", BUY_REPLY, USE_REPLY])
+        self.assertTrue(out["bought"])
+
+    def test_custom_cmds_and_threshold(self):
+        # 自定义指令/阈值走 xp_card 配置段
+        import yaml as _yaml
+        self.cfg.raw["xp_card"] = {"buy_cmd": "金币购买#99*5", "use_cmd": "卡牌*5",
+                                   "threshold_hours": 200}
+        out, queries = self._run([STATUS_XP_ACTIVE, BUY_REPLY, USE_REPLY])
+        self.assertTrue(out["bought"])   # 113h < 200h 阈值
+        self.assertEqual(queries, ["状态", "金币购买#99*5", "卡牌*5"])
+
+    def test_status_unreadable_never_buys(self):
+        # 2026-12-01：读不出返回 failed（不占 at 时点），宽限期内下一 tick 重试
+        out, queries = self._run(["", BUY_REPLY, USE_REPLY])
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("不买", out["why"])
+        self.assertEqual(queries, ["状态"])
+
+    def test_boss_message_does_not_trigger_buy(self):
+        # boss 战回复含「你：157770/157770」但没有当前血量/双倍，绝不能误买
+        out, queries = self._run(["你:157770/157770 你对BOSS累计伤害:274970", BUY_REPLY, USE_REPLY])
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(queries, ["状态"])
+
+    def test_xp_field_unparseable_conservative_skip(self):
+        out, queries = self._run(["当前血量:1/2 双倍经验卡生效中", BUY_REPLY, USE_REPLY])
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("读不出", out["why"])
+        self.assertEqual(queries, ["状态"])
+
+    def test_buy_reply_unreadable_still_records_bought(self):
+        out, queries = self._run([STATUS_NO_XP, "", ""])
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(out["bought"])
+        self.assertIn("无法确认", out["why"])
+        self.assertEqual(queries, ["状态", "金币购买#22*10", "使用#双倍经验卡*10"])
+
+    def test_second_run_same_day_no_rebuy(self):
+        self._run([STATUS_NO_XP, BUY_REPLY, USE_REPLY])
+        out, queries = self._run([STATUS_NO_XP, BUY_REPLY, USE_REPLY])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("已买过", out["why"])
+        self.assertEqual(queries, [])
+
+    def test_buy_writes_ledger(self):
+        import json as _json
+
+        self._run([STATUS_NO_XP, BUY_REPLY, USE_REPLY])
+        path = os.path.join(self.cfg.state_dir, "xpcard.jsonl")
+        with open(path, encoding="utf-8") as fh:
+            row = _json.loads(fh.readline())
+        self.assertEqual(row["event"], "buy_and_use")
+        self.assertEqual(row["buy_cmd"], "金币购买#22*10")
+        self.assertEqual(row["use_cmd"], "使用#双倍经验卡*10")
+        self.assertTrue(row["confirmed"])
+        self.assertTrue(row["used"])
+
+
+class TestGardenRoutine(unittest.TestCase):
+    """2026-11-29 用户：灵植园开发——查探偷菜、查园收获/补种、每日升级+炼丹。
+    11:21 真实回执教训：页脚「指令：…」是常驻帮助文本（含一键种植#灵植#阶、
+    开垦#土地序号 等占位符），绝不能当提示执行；查园动作按正文结构化判定。"""
+
+    SPY_STEAL = ("你查探了【张三】的灵植园，发现成熟且还能偷的灵植！"
+                 "【偷菜】【查探灵植园】")
+    SPY_EMPTY = ("你查探了【李四】的灵植园，没有可偷的灵植，"
+                 "进入 30 分钟冷却")
+
+    @staticmethod
+    def _page(plot_seg, lands=6, cap=6, pest=False):
+        plots = "\n\n".join(
+            "%s 普通土地\n   【聚灵草】%s" % (chr(0x2460 + i), plot_seg)
+            for i in range(6))
+        return ("🌱【我的灵植园】\n灵植园等级：Lv.1\n灵植园经验：780/1000\n"
+                "土地：%d/24\n可开垦上限：%d\n\n%s\n\n"
+                "🐉 出战神兽：无%s\n第 1/4 页\n"
+                "指令：种植#土地#灵植#阶　一键种植#灵植#阶　收获\n"
+                "开垦#土地序号　土地升级#土地序号　灵植园升级　除虫"
+                % (lands, cap, plots,
+                   "\n ⚠️发现虫害，请及时除虫" if pest else ""))
+    @classmethod
+    def setUpClass(cls):
+        cls.PAGE_GROWING = cls._page("生长中 25%")
+        cls.PAGE_MATURE = cls._page("已成熟，可收获")
+        cls.PAGE_CAPGAP = cls._page("生长中 25%", lands=3, cap=6)
+        cls.PAGE_PEST = cls._page("生长中 25%", pest=True)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="garden_routine_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)  # 模板自带 garden_care（routine: garden）
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+        self.plains = []
+        self.queries = []
+        self.replies = {}
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self):
+        task = next(t for t in self.cfg.tasks if t["name"] == "garden_care")
+
+        def fake_query(cfg, win, scale, text, accept, timeout=30, **kw):
+            self.queries.append(text)
+            for needle, blob in self.replies.items():
+                if needle in text:
+                    return blob
+            return ""
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            self.plains.append(text)
+            return {"command": text, "ok": True, "verified": True}
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "g", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_guard_chat"), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            return scheduler.execute_task(self.cfg, self.state, task, True)
+
+    def test_spy_steal_hint_executed(self):
+        self.replies = {"查探灵植园": self.SPY_STEAL, "我的灵植园": self.PAGE_GROWING}
+        out = self._run()
+        # 偷菜（查探提示）执行一次；【查探灵植园】等非偷前缀不执行
+        self.assertIn("偷菜", self.plains)
+        self.assertEqual(self.plains.count("偷菜"), 1)
+        self.assertEqual(self.plains.count("查探灵植园"), 0)  # 查探由 query 发，不重复
+        self.assertTrue(out["status"] == "sent")
+
+    def test_growing_page_never_fires_footer_placeholders(self):
+        # 全部生长中：不发任何动作；页脚占位符（一键种植#灵植#阶、开垦#土地序号）
+        # 和常驻【收获】【灵植园升级】【除虫】绝不误发
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_GROWING}
+        self._run()
+        for bad in ("一键种植#灵植#阶", "开垦#土地序号", "土地升级#土地序号",
+                    "收获", "除虫", "种植#土地#灵植#阶"):
+            self.assertNotIn(bad, self.plains)
+        # 每日灵植园升级走 query（查回执），不是 plains 盲发
+        self.assertNotIn("灵植园升级", self.plains)
+        self.assertIn("灵植园升级", self.queries)
+
+    def test_mature_page_harvest_replant_once(self):
+        # 有成熟灵植：收获 + 一键种植#聚灵草#1 补种。
+        # 2026-11-29 起一键种植走 _query_reply 读回执（在 queries 不在 plains）；
+        # 回执正常 → 不买种子（4 页同指令去重，只读/发一次）。
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_MATURE}
+        self._run()
+        self.assertEqual(self.plains.count("收获"), 1)
+        self.assertNotIn("下一页", self.plains)
+        self.assertNotIn("购买灵植#1#1#6", self.plains)
+
+    def test_seed_short_buys_from_shop(self):
+        # 2026-11-29 用户：一键种植回执提示缺种子 → 去灵植商店买 6 颗聚灵草。
+        # 指令「购买灵植#阶#序号#数量」，序号聚灵草=1，数量 garden.seed_qty=6。
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_MATURE,
+                        "一键种植": "种植失败，聚灵草种子不足，无法种植"}
+        self._run()
+        self.assertEqual(self.plains.count("购买灵植#1#1#6"), 1)
+
+    def test_seed_short_other_plant_uses_own_seq(self):
+        # 非聚灵草按 GARDEN_PLANT_SEQ 取序号（血灵花=2）
+        self.cfg.raw.setdefault("garden", {})["plant"] = "血灵花"
+        self.cfg.raw["garden"]["tier"] = 2
+        self.cfg.raw["garden"]["seed_qty"] = 10
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_MATURE,
+                        "一键种植": "种子不足"}
+        self._run()
+        self.assertEqual(self.plains.count("购买灵植#2#2#10"), 1)
+
+    def test_seed_ok_never_buys(self):
+        # 回执正常（种植成功/读不出）绝不买种子——自动花金币只在明确缺种子时。
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_MATURE,
+                        "一键种植": "一键种植成功，消耗聚灵草种子 24"}
+        self._run()
+        for cmd in self.plains:
+            self.assertFalse(cmd.startswith("购买灵植#"), cmd)
+
+    def test_land_gap_opens_next_plot(self):
+        # 已开垦 3 < 可开垦上限 6 → 开垦#4；生长中不触发收获
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_CAPGAP}
+        self._run()
+        self.assertEqual(self.plains.count("开垦#4"), 1)
+        self.assertNotIn("收获", self.plains)
+
+    def test_cap_over_24_is_misread_never_opens(self):
+        # 12:31 实测：跨行吞数字把 可开垦上限：6 读成 67/613，误发 开垦#7。
+        # 园子总共 24 块地，cap>24 一律当误读，绝不发开垦
+        page = self._page("生长中 25%", lands=6, cap=67)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": page}
+        self._run()
+        self.assertNotIn("开垦#7", self.plains)
+        for c in self.plains:
+            self.assertFalse(c.startswith("开垦#"), c)
+
+    def test_pest_triggers_chuchong(self):
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_PEST}
+        self._run()
+        self.assertEqual(self.plains.count("除虫"), 1)
+
+    def test_pest_real_word_lingchong_laii(self):
+        # 2026-11-29 22:39 真实回执：虫害文案是「🐛灵虫来袭，请【除虫】」，
+        # 此前 pest 只认「虫害/害虫/生虫/长虫」→ 真实页面有虫不除虫，已修。
+        real = self._page("生长中 0%\n   成熟：2小时后", pest=True).replace(
+            "⚠️发现虫害，请及时除虫", "🐛灵虫来袭，请【除虫】")
+        st = scheduler._garden_page_state(real)
+        self.assertTrue(st["pest"])
+        self.assertEqual(st["growing"], 6)
+        self.assertEqual((st["lands"], st["cap"]), (6, 6))
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": real}
+        self._run()
+        self.assertEqual(self.plains.count("除虫"), 1)
+
+    def test_no_money_mode_single_page_no_upgrade_reclaim_pill(self):
+        # 用户 2026-11-29 21:47：只查「我的灵植园#1」；没钱升级——开垦/
+        # 灵植园升级/炼丹全停，收获/除虫/种植保留。
+        self.cfg.raw.setdefault("garden", {}).update(
+            pages=1, reclaim=False, land_upgrade=False, pill=False)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_CAPGAP}
+        self._run()
+        # 只查第 1 页，不翻页
+        self.assertEqual(self.queries.count("我的灵植园#1"), 1)
+        for q in self.queries:
+            self.assertTrue(not q.startswith("我的灵植园#2"), q)
+        # 花钱动作全停
+        self.assertNotIn("开垦#4", self.plains)
+        self.assertNotIn("灵植园升级", self.queries)
+        self.assertNotIn("炼丹#破界丹", self.queries)
+        # 收获/除虫仍按第 1 页状态正常发（PAGE_CAPGAP 全生长中→无收获无除虫）
+
+    def test_no_money_mode_keeps_harvest_and_replant(self):
+        # 只查第 1 页的模式下，成熟页的 收获→一键种植 照常执行
+        self.cfg.raw.setdefault("garden", {}).update(
+            pages=1, reclaim=False, land_upgrade=False, pill=False)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_MATURE}
+        self._run()
+        self.assertEqual(self.plains.count("收获"), 1)
+        # 一键种植走 query 读回执（判缺种子），不在 plains
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+
+    def test_daily_upgrade_and_pill_once(self):
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_GROWING}
+        self._run()
+        self.assertEqual(self.queries.count("灵植园升级"), 1)
+        self.assertEqual(self.queries.count("炼丹#破界丹"), 1)
+        self.plains.clear()
+        self.queries.clear()
+        self._run()  # 同日第二轮
+        self.assertNotIn("灵植园升级", self.queries)
+        self.assertNotIn("炼丹#破界丹", self.queries)
+        # 查园/查探每轮照常（query 发出）
+        self.assertIn("我的灵植园#1", self.queries)
+        self.assertIn("查探灵植园", self.queries)
+
+    def test_unreadable_replies_no_blind_sends(self):
+        self.replies = {}  # 全部读不出
+        out = self._run()
+        # 查园/查探的提示指令一条不发；每日升级/炼丹仍查（当日记账）
+        self.assertNotIn("收获", self.plains)
+        self.assertNotIn("偷菜", self.plains)
+        self.assertIn("炼丹#破界丹", self.queries)
+
+
+class _FakeClock:
+    """替换 scheduler.datetime：固定当前时刻，并可在面板查询时推进时间。"""
+
+    def __init__(self, t):
+        self.t = t
+        self.advance = None
+
+    def now(self, tz=None):
+        return self.t
+
+
+class TestZhengbaRoutine(unittest.TestCase):
+    """争霸交战（用户 2026-11-28）：单数点窗口内每 5 分钟把 a/q/w/e 四个技能各发一遍。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhengba_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies=(), burst_blob="阵营积分+6666666"):
+        task = next(t for t in self.cfg.tasks if t["name"] == "zhengba_a")
+        queries = []
+        self.bursts = []
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            queries.append(text)
+            try:
+                blob = next(replies)
+            except StopIteration:
+                return ""
+            return blob if accept(blob) else ""
+
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            self.bursts.append(list(commands))
+            return [{"command": c, "ok": True, "verified": True} for c in commands]
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               return_value=burst_blob), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, queries
+
+    def test_all_cooling_still_fires_all_four(self):
+        # 2026-11-28：不再按面板 cd 挑技能——每 5 分钟一轮，四个技能照发
+        out, queries = self._run([zhengba_board(delta_a=120, delta_q=180, delta_w=240, delta_e=300)])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual([f["skill"] for f in out["fired"]], ["a", "q", "w", "e"])
+        self.assertEqual(queries, ["争霸技能"])
+        self.assertEqual(self.bursts, [["争霸#a", "争霸#q", "争霸#w", "争霸#e"]])
+
+    def test_five_minute_gate_skips_requery(self):
+        self._run([zhengba_board()])
+        # 第二轮还没到 5 分钟：不再查面板（省钱省时间），直接跳过
+        out, queries = self._run()
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("本轮已发", out["why"])
+        self.assertEqual(queries, [])
+
+    def test_next_round_after_interval_fires_again(self):
+        self._run([zhengba_board()])
+        nxt = self.state.data.get("zhengba_next")
+        self.assertIsNotNone(nxt)
+        # 下一轮的时间点就压在「上一轮 + interval_sec(300)」上
+        self.assertAlmostEqual(nxt - time.time(), 300, delta=5)
+        self.state.data["zhengba_next"] = time.time() - 1   # 模拟 5 分钟过去
+        out, _ = self._run([zhengba_board()])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(len(out["fired"]), 4)
+
+    def test_ready_fires_only_ready_skills(self):
+        board = zhengba_board(delta_a=-60, delta_q=120, delta_w=240, delta_e=300)
+        out, queries = self._run([board])
+        self.assertEqual(out["status"], "sent")
+        # 面板里只有 a 就绪，但节奏是「四个一起发」：全部照发
+        self.assertEqual([f["skill"] for f in out["fired"]], ["a", "q", "w", "e"])
+        self.assertEqual(queries, ["争霸技能"])
+        self.assertEqual(self.bursts, [["争霸#a", "争霸#q", "争霸#w", "争霸#e"]])
+
+    def _run_at(self, clock, query_replies=(), burst_blob="阵营积分+6666666"):
+        """在指定时钟下直接跑 zhengba 分支（绕开 execute_task 的真实时间窗口门禁）。"""
+        task = {"name": "zhengba_a", "interval_sec": 300,
+                "window": ["13:00-13:50"]}
+        queries = []
+        self.bursts = []
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            queries.append(text)
+            # 模拟面板查询本身的耗时（最长 20s）
+            if clock.advance:
+                clock.t = clock.t + clock.advance
+                clock.advance = None
+            try:
+                blob = next(replies)
+            except StopIteration:
+                return ""
+            return blob if accept(blob) else ""
+
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            self.bursts.append(list(commands))
+            return [{"command": c, "ok": True, "verified": True} for c in commands]
+
+        with mock.patch.object(scheduler, "datetime", clock), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               return_value=burst_blob), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler._run_routine(self.cfg, object(), 2.0, "zhengba",
+                                         self.state, task)
+        return out, queries
+
+    def test_near_close_does_not_query_or_fire(self):
+        # 2026-12-02 用户：:50 之后还被「当前不在进攻阶段」拒。入场只剩 20 秒时
+        # 面板查询+连发必然拖过 :50，直接不查不发。
+        clock = _FakeClock(datetime(2026, 12, 2, 13, 49, 40))
+        out, queries = self._run_at(clock, [zhengba_board()])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("临近", out["why"])
+        self.assertEqual(queries, [])
+        self.assertEqual(self.bursts, [])
+
+    def test_panel_query_crossing_close_stops_before_firing(self):
+        # 入场还剩 35 秒（够入场），但面板查询耗掉 27 秒后只剩 8 秒 → 不连发。
+        clock = _FakeClock(datetime(2026, 12, 2, 13, 49, 25))
+        clock.advance = timedelta(seconds=27)
+        out, queries = self._run_at(clock, [zhengba_board()])
+        self.assertEqual(queries, ["争霸技能"])
+        self.assertEqual(self.bursts, [])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("查完面板", out["why"])
+
+    def test_outside_window_never_queries(self):
+        # 双数点（13:55）不在窗口：连「争霸技能」都不查
+        clock = _FakeClock(datetime(2026, 12, 2, 13, 55, 0))
+        out, queries = self._run_at(clock, [zhengba_board()])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("不在争霸进攻窗口", out["why"])
+        self.assertEqual(queries, [])
+
+    def test_past_window_reply_stops_round(self):
+        # 游戏回「当前不在进攻阶段」→ 记 past_window 并停止本轮回执处理
+        clock = _FakeClock(datetime(2026, 12, 2, 13, 44, 0))
+        out, _ = self._run_at(clock, [zhengba_board()],
+                              burst_blob="❌ 当前不在进攻阶段，静待开战！")
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("静待开战", out["why"])
+
+    def test_panel_says_unsupported_halts_without_firing(self):
+        # 面板自己写着未应援：先熔断，别白发四条
+        board = zhengba_board(delta_a=-60) + "你尚未应援归属任意阵营,无法发起进攻!"
+        out, _ = self._run([board])
+        self.assertEqual(out["status"], "halted")
+        self.assertEqual(self.bursts, [])
+        self.assertEqual(self.state.data.get("zhengba_halt"),
+                         datetime.now().strftime("%Y-%m-%d"))
+
+    def test_cast_writes_shared_pool(self):
+        # 2026-11-25：争霸只用自己面板判冷却，不写任何共用池——
+        # 既不动 state.json 的 skill_cd（乱斗），也不动 skill_cd_shared.json（秘境/世界boss）
+        board = zhengba_board(delta_a=-60, delta_q=-30, delta_w=120, delta_e=240)
+        self._run([board])
+        self.assertNotIn("skill_cd", self.state.data)
+        self.assertEqual(scheduler._shared_skill_pool(self.cfg), {})
+
+    def test_unreadable_skips(self):
+        out, queries = self._run([""])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("读不出", out["why"])
+        self.assertEqual(queries, ["争霸技能"])
+
+    def test_unsupported_reply_halts_day(self):
+        board = zhengba_board(delta_a=-60, delta_q=120, delta_w=240, delta_e=300)
+        out, _ = self._run([board], burst_blob="你尚未应援归属任意阵营,无法发起进攻!")
+        self.assertEqual(out["status"], "halted")
+        self.assertIn("未应援", out["why"])
+        self.assertEqual(self.state.data.get("zhengba_halt"), datetime.now().strftime("%Y-%m-%d"))
+        out2, queries2 = self._run([zhengba_board(delta_a=-60)])
+        self.assertEqual(out2["status"], "skipped")
+        self.assertIn("未应援", out2["why"])
+        self.assertEqual(queries2, [])
+
+    def test_watch_only_when_not_in_fire_on(self):
+        """用户 2026-11-28：非主号只发「争霸技能」看冷却，不发 争霸#x。"""
+        self.cfg.zhengba = dict(self.cfg.zhengba or {}, fire_on=[])
+        out, queries = self._run([zhengba_board()])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("只查冷却", out["why"])
+        self.assertEqual(queries, ["争霸技能"])      # 面板照查
+        self.assertEqual(self.bursts, [])             # 一条技能都不发
+        self.assertEqual(out["ready"], ["a", "q", "w", "e"])
+
+    def test_fire_on_hostname_allows_main_account(self):
+        self.cfg.zhengba = dict(self.cfg.zhengba or {}, fire_on=["mac"])
+        with mock.patch.object(scheduler.ledgerdb, "instance_name", return_value="mac"):
+            out, _ = self._run([zhengba_board()])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(len(out["fired"]), 4)
+
+    def test_fire_on_nickname_allows_main_account(self):
+        self.cfg.zhengba = dict(self.cfg.zhengba or {}, fire_on=["龙霸天"])
+        with mock.patch.object(scheduler, "counter_instance", return_value="龙霸天"):
+            out, _ = self._run([zhengba_board()])
+        self.assertEqual(out["status"], "sent")
+
+    def test_fire_on_other_machine_is_watch_only(self):
+        self.cfg.zhengba = dict(self.cfg.zhengba or {}, fire_on=["mac"])
+        with mock.patch.object(scheduler.ledgerdb, "instance_name",
+                               return_value="DESKTOP-5DT5Q4O"), \
+             mock.patch.object(scheduler, "counter_instance", return_value="好运气"):
+            out, _ = self._run([zhengba_board()])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("只查冷却", out["why"])
+        self.assertEqual(self.bursts, [])
+
+    def test_fire_on_unset_keeps_firing(self):
+        # 没配 fire_on（老配置/测试 YAML）→ 保持老行为，四个技能照发
+        self.cfg.zhengba = dict(self.cfg.zhengba or {})
+        self.cfg.zhengba.pop("fire_on", None)
+        out, _ = self._run([zhengba_board()])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(len(out["fired"]), 4)
+
+    def test_no_config_defaults_to_a(self):
+        self.cfg.zhengba = {}
+        board = zhengba_board(delta_a=-60, delta_q=-30, delta_w=-30, delta_e=-30)
+        out, queries = self._run([board])
+        self.assertEqual([f["skill"] for f in out["fired"]], ["a"])
+
+    def test_burst_reply_filter_drops_other_players(self):
+        # 2026-11-22：_sky_blocks 只按 @ 切块，别人的秘境战斗回复也进候选。
+        # 争霸必须按内容过滤，否则 reply 记错、真实「未应援」还可能被 want 条数挤掉。
+        blocks = [
+            "@蓝可乐 秘境战斗胜利 遭遇守关凶物 发送秘境#a",
+            "@sky 争霸奋勇出击 阵营积分+10",
+            "@sky 你本轮尚未应援归属任意阵营,无法发起进攻!",
+        ]
+        with mock.patch.object(scheduler, "_capture_lines", return_value=[]), \
+             mock.patch.object(scheduler, "_sky_blocks", return_value=blocks):
+            blob = scheduler._collect_burst_replies(
+                None, None, "", want=2, settle=0, timeout=0,
+                accept=scheduler._is_zhengba_reply)
+        self.assertIn("未应援", blob)
+        self.assertNotIn("守关凶物", blob)
+        self.assertNotIn("蓝可乐", blob)
+
+
+class TestPaiweiRoutine(unittest.TestCase):
+    """排位挑战：只挑战战力低于我的；定榜/读不出战力时不动；每场最多5刀、每天最多5人。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="paiwei_exec_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies=(), pre_state=None):
+        task = next(t for t in self.cfg.tasks if t["name"] == "paiwei_challenge")
+        if pre_state:
+            self.state.data.update(pre_state)
+            self.state.save()
+        queries = []
+        replies = iter(query_replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            queries.append(text)
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, queries
+
+    def test_skips_when_settled(self):
+        out, queries = self._run([ROLE_BLOB, PAIWEI_SETTLED_BLOB])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("定榜", out["why"])
+        self.assertEqual(queries, ["角色", "排位"])
+
+    def test_skips_when_no_weaker_targets(self):
+        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB.replace("战力445000", "战力600000").replace("战力430000", "战力610000")])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("本轮不挑战", out["why"])
+        self.assertEqual(queries, ["角色", "排位"])
+
+    def test_skips_when_board_has_no_power(self):
+        out, queries = self._run([ROLE_BLOB, "当前名次:第187名可挑战#167【张三丰】#168【李四】"])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("本轮不挑战", out["why"])
+
+    def test_challenges_weakest_first_and_wins(self):
+        out, queries = self._run([
+            ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
+            "你击败了【王五】，排名上升至第169名",
+            "你击败了【李四】，排名上升至第168名",
+        ])
+        self.assertEqual(queries, ["角色", "排位", "排位#169#a", "排位#168#a"])
+        results = out["results"]
+        self.assertEqual([r["verdict"] for r in results], ["win", "win"])
+        self.assertEqual(self.state.data["paiwei_today"]["people"], 2)
+
+    def test_lose_stops_round(self):
+        out, queries = self._run([
+            ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
+            "你被反击击败，阵亡",
+        ])
+        self.assertEqual(queries, ["角色", "排位", "排位#169#a"])
+        self.assertEqual(out["results"][0]["verdict"], "lose")
+        self.assertEqual(self.state.data["paiwei_today"]["people"], 1)
+
+    def test_max_blows_then_switch_target(self):
+        replies = [ROLE_BLOB, PAIWEI_CHALLENGE_BLOB]
+        replies += ["双方难分胜负"] * 5   # 第一目标 5 刀未分胜负
+        replies += ["你击败了【李四】，排名上升至第168名"]
+        out, queries = self._run(replies)
+        self.assertEqual(queries.count("排位#169#a"), 5)
+        self.assertEqual(queries[-1], "排位#168#a")
+        self.assertEqual(out["results"][0]["verdict"], "undecided")
+        self.assertEqual(out["results"][0]["blows"], 5)
+        self.assertEqual(out["results"][1]["verdict"], "win")
+        self.assertEqual(self.state.data["paiwei_today"]["people"], 2)
+
+    def test_daily_people_cap(self):
+        today = time.strftime("%Y-%m-%d")
+        out, queries = self._run(
+            [ROLE_BLOB, PAIWEI_CHALLENGE_BLOB],
+            pre_state={"paiwei_today": {"date": today, "people": 5}},
+        )
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("上限", out["why"])
+        self.assertEqual(queries, ["角色", "排位"])
+
+    def test_role_without_power_fails(self):
+        out, queries = self._run(["等级：105 金币：123", PAIWEI_CHALLENGE_BLOB])
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("战力", out["why"])
+
+    def test_ledger_logs_board_and_blows(self):
+        import json as _json
+
+        self._run([
+            ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
+            "你击败了【王五】，排名上升至第169名",
+            "你击败了【李四】，排名上升至第168名",
+        ])
+        path = os.path.join(self.cfg.state_dir, "paiwei.jsonl")
+        with open(path, encoding="utf-8") as fh:
+            rows = [_json.loads(l) for l in fh if l.strip()]
+        self.assertEqual([r["event"] for r in rows], ["board", "blow", "blow"])
+        self.assertEqual(rows[0]["my_power"], 445497)
+        self.assertEqual(rows[1]["target_rank"], 169)
+        self.assertEqual(rows[1]["verdict"], "win")
+        self.assertEqual(rows[2]["target_rank"], 168)
+
+
+class TestLedger(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ledger_test_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_record_ledger_appends(self):
+        scheduler.record_ledger(self.cfg, "heishi", event="scan", offers=[{"id": "1", "item": "混沌魂"}])
+        scheduler.record_ledger(self.cfg, "heishi", event="scan", offers=[])
+        path = os.path.join(self.cfg.state_dir, "heishi.jsonl")
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(l) for l in fh if l.strip()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["event"], "scan")
+        self.assertEqual(rows[0]["offers"][0]["item"], "混沌魂")
+
+    def test_reply_branch_logs_to_ledger(self):
+        import json as _json
+
+        yaml_with_scan = YAML + "  - {name: heishi_scan, command: 黑市, interval_sec: 3600, " \
+            "record_reply: true, reply_wait_sec: 0, parse_reply: heishi, log_to: heishi}\n"
+        cfg_path = os.path.join(self.dir, "cfg2.yaml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(yaml_with_scan)
+        cfg = Config.load(cfg_path)
+        state = safety.State(cfg)
+        task = next(t for t in cfg.tasks if t["name"] == "heishi_scan")
+
+        class FakeLine:
+            def __init__(self, text, x=0.1, w=100):
+                self.text, self.x, self.w = text, x, w
+
+        def fake_recognize(img):
+            return [FakeLine("@sky"), FakeLine(HEISHI_BLOB)]
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "x", "title_text": "x"}), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler.act, "type_into_composer",
+                               return_value={"verified": "ocr"}), \
+             mock.patch.object(scheduler.act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", side_effect=fake_recognize), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            out = scheduler.execute_task(cfg, state, task, True)
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["reply"]["parsed"][0]["item"], "混沌魂")
+        path = os.path.join(cfg.state_dir, "heishi.jsonl")
+        self.assertTrue(os.path.exists(path))
+        with open(path, encoding="utf-8") as fh:
+            row = _json.loads(fh.readline())
+        self.assertEqual(row["event"], "reply")
+        self.assertEqual(row["parsed"][0]["price_wan"], 322)
+
+
+class TestQueryReplyNoChange(unittest.TestCase):
+    """重复查询回复与上一条完全相同时：changed=False 直接读最后一块，changed=True 超时空串。"""
+
+    class _L:
+        def __init__(self, text, x=0, w=10):
+            self.text, self.x, self.w = text, x, w
+
+    SKY = [_L("@sky"), _L("等级：105"), _L("金币：297425013")]
+
+    def _run(self, changed, timeout=2):
+        cfg = type("C", (), {"region": staticmethod(lambda name: (0, 0, 1.0, 1.0))})()
+        with mock.patch.object(scheduler.capture, "capture", return_value=object()), \
+             mock.patch.object(scheduler.capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.safety.verify_target", return_value={}), \
+             mock.patch.object(scheduler.ocr, "recognize", return_value=self.SKY), \
+             mock.patch.object(scheduler.act, "type_into_composer"), \
+             mock.patch.object(scheduler.act, "confirm_sent"), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            return scheduler._query_reply(
+                cfg, None, None, "角色", accept=lambda b: "等级" in b, timeout=timeout, changed=changed)
+
+    def test_changed_false_reads_identical_block(self):
+        self.assertIn("等级:105", self._run(False))
+
+    def test_changed_true_times_out_on_identical(self):
+        self.assertEqual(self._run(True), "")
+
+    def test_stop_event_aborts_query_immediately(self):
+        # 页面点「停止定时循环」后，查询等待立即中断返回空串，不再等超时
+        import threading
+
+        ev = threading.Event()
+        ev.set()
+        token = scheduler._stop_ctx.set(ev)
+        try:
+            self.assertEqual(self._run(False), "")
+        finally:
+            scheduler._stop_ctx.reset(token)
+
+    def test_stop_event_not_set_query_runs_normally(self):
+        self.assertIn("等级:105", self._run(False))
+
+    def test_last_sky_block_accepts_ocr_misread_anchor(self):
+        # 实测 OCR 会把回复头「@sky」读成「@8」：锚点只认 @ 开头短行
+        lines = [self._L("黑神话 星辰"), self._L("@8"), self._L("等级：105")]
+        self.assertIn("等级:105", scheduler._last_sky_block(lines))
+
+
+class TestQueryReplyScansAllNewBlocks(unittest.TestCase):
+    """2026-11-25 摘星连查失败：目标回复被后续 @ 播报挤成非最后一块。
+
+    群里所有消息都以 @龙霸天 开头（含打怪/BOSS 伤害播报），旧逻辑只取最后
+    一块 → accept 永远不匹配 → 判「属性查询无回复」。新逻辑扫描所有新增块。
+    """
+
+    class _L:
+        def __init__(self, text, x=0, w=10):
+            self.text, self.x, self.w = text, x, w
+
+    def _run(self, pre_lines, post_lines, accept, changed=True, timeout=2):
+        cfg = type("C", (), {"region": staticmethod(lambda name: (0, 0, 1.0, 1.0))})()
+        sequence = iter([pre_lines, post_lines])
+        with mock.patch.object(scheduler.capture, "capture", return_value=object()), \
+             mock.patch.object(scheduler.capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.safety.verify_target", return_value={}), \
+             mock.patch.object(scheduler.ocr, "recognize", side_effect=lambda img: next(sequence, post_lines)), \
+             mock.patch.object(scheduler.act, "type_into_composer"), \
+             mock.patch.object(scheduler.act, "confirm_sent"), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            return scheduler._query_reply(
+                cfg, None, None, "属性", accept=accept, timeout=timeout, changed=changed)
+
+    def test_target_block_not_last_still_matched(self):
+        # 发送前只有一条旧播报；发送后属性面板出现，但后面又刷了两条伤害播报
+        pre = [self._L("@龙霸天"), self._L("x【神威斩】造成311250点伤害!")]
+        post = [
+            self._L("@龙霸天"), self._L("【龙霸天】属性"),
+            self._L("生命：157770/157770"), self._L("钻石：6,292"), self._L("闪避：40895"),
+            self._L("@龙霸天"), self._L("x【天帝之怒】造成289100点伤害!"),
+            self._L("@龙霸天"), self._L("x【神恩浩荡】造成120000点伤害!"),
+        ]
+        out = self._run(pre, post, accept=lambda b: "钻石" in b and "闪避" in b)
+        self.assertIn("钻石:6,292", out)
+        self.assertIn("闪避:40895", out)
+
+    def test_old_blocks_not_mistaken_for_new_reply(self):
+        # 属性面板在发送前就存在（上一轮留下的），changed=True 不该把它当成新回复
+        pre = [self._L("@龙霸天"), self._L("【龙霸天】属性"),
+               self._L("钻石：6,292"), self._L("闪避：40895")]
+        post = pre + [self._L("@龙霸天"), self._L("x【神威斩】造成311250点伤害!")]
+        out = self._run(pre, post, accept=lambda b: "钻石" in b and "闪避" in b, timeout=1)
+        self.assertEqual(out, "")
+
+
+class TestGuardChat(unittest.TestCase):
+    """routine 中途用户切走会话：每次发送前重验标题，防指令发错群。"""
+
+    def test_passes_when_title_ok(self):
+        cfg = mock.Mock()
+        win = mock.Mock()
+        with mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", return_value=object()), \
+             mock.patch("wxmacro.scheduler.safety.verify_target", return_value={}):
+            scheduler._guard_chat(cfg, win)
+
+    def test_raises_acterror_on_wrong_chat(self):
+        from wxmacro import act
+
+        with mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", return_value=object()), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        side_effect=safety.GuardError("切群了")):
+            with self.assertRaises(act.ActError):
+                scheduler._guard_chat(mock.Mock(), mock.Mock())
+
+    def test_query_reply_guard_blocks_wrong_chat(self):
+        from wxmacro import act
+
+        cfg = type("C", (), {"region": staticmethod(lambda name: (0, 0, 1.0, 1.0))})()
+        with mock.patch.object(scheduler.capture, "capture", return_value=object()), \
+             mock.patch.object(scheduler.capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler.ocr, "recognize", return_value=[]), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        side_effect=safety.GuardError("标题不是目标群")):
+            with self.assertRaises(act.ActError):
+                scheduler._query_reply(cfg, None, None, "装备", accept=lambda b: True)
+
+
+class TestAutoSwitchChat(unittest.TestCase):
+    """2026-11-23：不在目标群时自动切到默认群，切完必须重新校验通过。"""
+
+    def setUp(self):
+        self._patchers = [
+            mock.patch.object(capture, "capture", return_value=object()),
+            mock.patch.object(capture, "title_crops", return_value=[object()]),
+            mock.patch("wxmacro.scheduler.record"),
+            mock.patch("wxmacro.scheduler.snapshot", return_value=None),
+        ]
+        for p in self._patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patchers:
+            p.stop()
+        mock.patch.stopall()
+
+    def test_switch_then_verify_passes(self):
+        calls = []
+
+        def fake_switch(cfg, win, name):
+            calls.append(name)
+
+        with mock.patch("wxmacro.scheduler.safety.auto_switch_enabled", return_value=True), \
+             mock.patch("wxmacro.scheduler.safety.default_target", return_value="部落4~15本2群"), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        side_effect=[safety.GuardError("当前不是目标群"),
+                                     {"title_text": "部落4~15本2群(47)"}]), \
+             mock.patch("wxmacro.scheduler.act.switch_chat", side_effect=fake_switch):
+            info, _img = scheduler._ensure_chat(mock.Mock(), mock.Mock(), "boss_a")
+        self.assertEqual(calls, ["部落4~15本2群"])
+        self.assertEqual(info["title_text"], "部落4~15本2群(47)")
+
+    def test_switch_disabled_keeps_refusal(self):
+        with mock.patch("wxmacro.scheduler.safety.auto_switch_enabled", return_value=False), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        side_effect=safety.GuardError("当前不是目标群")), \
+             mock.patch("wxmacro.scheduler.act.switch_chat") as sw:
+            with self.assertRaises(safety.GuardError):
+                scheduler._ensure_chat(mock.Mock(), mock.Mock())
+        sw.assert_not_called()
+
+    def test_switch_failure_keeps_refusal(self):
+        from wxmacro import act
+
+        with mock.patch("wxmacro.scheduler.safety.auto_switch_enabled", return_value=True), \
+             mock.patch("wxmacro.scheduler.safety.default_target", return_value="部落4~15本2群"), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        side_effect=safety.GuardError("当前不是目标群")), \
+             mock.patch("wxmacro.scheduler.act.switch_chat",
+                        side_effect=act.ActError("切群失败：列表里没有")):
+            with self.assertRaises(safety.GuardError):
+                scheduler._ensure_chat(mock.Mock(), mock.Mock())
+
+    def test_switch_but_still_wrong_raises_guard(self):
+        with mock.patch("wxmacro.scheduler.safety.auto_switch_enabled", return_value=True), \
+             mock.patch("wxmacro.scheduler.safety.default_target", return_value="部落4~15本2群"), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        side_effect=safety.GuardError("切过去还是错的")), \
+             mock.patch("wxmacro.scheduler.act.switch_chat", return_value=True):
+            with self.assertRaises(safety.GuardError):
+                scheduler._ensure_chat(mock.Mock(), mock.Mock())
+
+
+class TestWindowAutoRestore(unittest.TestCase):
+    """2026-12-04：微信主窗口被关掉时自动 Dock 还原，不能只每 10 秒空转。"""
+
+    def setUp(self):
+        self.cfg = mock.Mock()
+        self.cfg.window = {"restore_if_minimized": True}
+        scheduler._REOPEN_STATE["at"] = 0.0
+
+    def tearDown(self):
+        scheduler._REOPEN_STATE["at"] = 0.0
+
+    def _patches(self, find_window, restore=(True, "ok")):
+        return [
+            mock.patch.object(capture, "find_window", side_effect=find_window),
+            mock.patch.object(capture, "owner_aliases", return_value=["微信"]),
+            mock.patch.object(capture, "find_offscreen_twin", return_value=None),
+            mock.patch.object(capture, "restore_via_dock", return_value=restore),
+            mock.patch.object(capture, "capture", return_value=object()),
+            mock.patch.object(capture, "pixel_scale", return_value=2.0),
+            mock.patch.object(scheduler, "record"),
+            mock.patch("wxmacro.scheduler.time.sleep"),
+        ]
+
+    def test_no_window_triggers_dock_restore(self):
+        win = object()
+        ps = self._patches([capture.WindowNotFound("没了"), win])
+        for p in ps:
+            p.start()
+        try:
+            got, img, scale = scheduler.prepare(self.cfg, mock.Mock(), pin=False)
+            self.assertIs(got, win)
+            capture.restore_via_dock.assert_called_once()
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_restore_throttled_to_once_per_minute(self):
+        scheduler._REOPEN_STATE["at"] = time.time()
+        ps = self._patches([capture.WindowNotFound("没了")])
+        for p in ps:
+            p.start()
+        try:
+            with self.assertRaises(capture.WindowNotFound):
+                scheduler.prepare(self.cfg, mock.Mock(), pin=False)
+            capture.restore_via_dock.assert_not_called()
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_restore_failure_keeps_raising(self):
+        ps = self._patches([capture.WindowNotFound("没了")], restore=(False, "Dock 没有图标"))
+        for p in ps:
+            p.start()
+        try:
+            with self.assertRaises(capture.WindowNotFound):
+                scheduler.prepare(self.cfg, mock.Mock(), pin=False)
+        finally:
+            for p in ps:
+                p.stop()
+
+
+class TestGroupSilentSwitch(unittest.TestCase):
+    """2026-12-04 用户：同一群连续 180 秒没有任何合格回复，自动切下一个群。
+
+    所有任务共享同一份计时：任意一条合格回复立即重置；切群成功后重新计时；
+    切群不重发原指令；任务锁定群 / auto_switch 关闭 / 单群白名单都不切。
+    """
+
+    NAMES = ["部落4~15本①群", "部落4~15本2群", "星辰备用群"]
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="group_silent_")
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(path)
+        self.cfg.target = {"title_contains": list(self.NAMES), "auto_switch": True,
+                           "silent_switch_after_sec": 180,
+                           "default": self.NAMES[0]}
+        scheduler._GROUP_STATE.update(name=self.NAMES[0], silent_since=time.time(),
+                                      last_switch_at=0.0, last_to="")
+        self._patchers = [
+            mock.patch("wxmacro.scheduler.record"),
+            mock.patch.object(capture, "capture", return_value=object()),
+            mock.patch.object(capture, "title_crops", return_value=[object()]),
+        ]
+        for p in self._patchers:
+            p.start()
+
+    def tearDown(self):
+        for p in self._patchers:
+            p.stop()
+        mock.patch.stopall()
+        scheduler._GROUP_STATE.update(name="", silent_since=0.0,
+                                      last_switch_at=0.0, last_to="")
+        scheduler._task_group_ctx.set(None)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _age(self, sec):
+        """把当前群的沉默起点往前拨 sec 秒。"""
+        scheduler._GROUP_STATE["silent_since"] = time.time() - sec
+
+    def _silent(self, what="我的西行路"):
+        return scheduler._note_group_silent(self.cfg, mock.Mock(), 2.0, what=what)
+
+    def _switch_mocks(self, calls):
+        def fake_switch(cfg, win, name):
+            calls.append(name)
+
+        return [
+            mock.patch("wxmacro.scheduler.act.switch_chat", side_effect=fake_switch),
+            mock.patch("wxmacro.scheduler.safety.verify_target",
+                       return_value={"matched": "", "title_text": "x"}),
+        ]
+
+    def test_next_group_rotates_and_wraps(self):
+        self.assertEqual(scheduler.next_group(self.cfg, self.NAMES[0]), self.NAMES[1])
+        self.assertEqual(scheduler.next_group(self.cfg, self.NAMES[2]), self.NAMES[0])
+        # 认不出当前群就从第一个开始
+        self.assertEqual(scheduler.next_group(self.cfg, "不认识的群"), self.NAMES[0])
+
+    def test_silent_sec_reads_config_with_default(self):
+        self.assertEqual(scheduler.group_silent_sec(self.cfg), 180)
+        self.cfg.target.pop("silent_switch_after_sec")
+        self.assertEqual(scheduler.group_silent_sec(self.cfg), 180)   # 默认值兜底
+        self.cfg.target["silent_switch_after_sec"] = "不是数字"
+        self.assertEqual(scheduler.group_silent_sec(self.cfg), 180)
+        self.cfg.target["silent_switch_after_sec"] = -5
+        self.assertEqual(scheduler.group_silent_sec(self.cfg), 1)
+
+    def test_no_switch_before_180_seconds(self):
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self._age(179)
+            self.assertFalse(self._silent())
+            self.assertEqual(calls, [])
+            self.assertEqual(scheduler._GROUP_STATE["name"], self.NAMES[0])
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_switch_at_180_seconds_and_restart_timer(self):
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self._age(180)
+            self.assertTrue(self._silent())
+            self.assertEqual(calls, [self.NAMES[1]])
+            self.assertEqual(scheduler._GROUP_STATE["name"], self.NAMES[1])
+            # 切换成功后重新计时，不会立刻再切
+            self.assertLess(time.time() - scheduler._GROUP_STATE["silent_since"], 5)
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_any_reply_resets_timer(self):
+        self._age(179)
+        scheduler._note_group_reply(self.cfg)
+        self.assertLess(time.time() - scheduler._GROUP_STATE["silent_since"], 5)
+        # 重置后再满 180 秒才允许切换
+        self._age(179)
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self.assertFalse(self._silent())
+            self.assertEqual(calls, [])
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_group_change_restarts_timer(self):
+        # 用户手动切到别的群：旧群的沉默时长不能算到新群头上
+        self._age(170)
+        with mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": self.NAMES[1], "title_text": "x"}):
+            scheduler._ensure_chat(self.cfg, mock.Mock())
+        self.assertEqual(scheduler._GROUP_STATE["name"], self.NAMES[1])
+        self.assertLess(time.time() - scheduler._GROUP_STATE["silent_since"], 5)
+
+    def test_restart_first_seen_does_not_switch(self):
+        # 重启后 silent_since=0：首次识别当前群只开始计时，不立即切群
+        scheduler._GROUP_STATE.update(name="", silent_since=0.0)
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self.assertFalse(self._silent())
+            self.assertEqual(calls, [])
+            self.assertGreater(scheduler._GROUP_STATE["silent_since"], 0)
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_new_group_switches_again_after_180_seconds(self):
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self._age(180)
+            self._silent()
+            self._age(60)
+            self.assertFalse(self._silent())          # 新群还没满 180 秒
+            self._age(180)
+            self.assertTrue(self._silent())
+            self.assertEqual(calls, [self.NAMES[1], self.NAMES[2]])
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_task_pinned_group_never_switched(self):
+        # 乱斗必须留在百级群：任务锁了群就不许换（换走也会被下次校验拽回）
+        scheduler._task_group_ctx.set({"name": "luandou", "group": "百级群"})
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self._age(600)
+            self.assertFalse(self._silent())
+            self.assertEqual(calls, [])
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_auto_switch_off_never_switches(self):
+        self.cfg.target["auto_switch"] = False
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self._age(600)
+            self.assertFalse(self._silent())
+            self.assertEqual(calls, [])
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_single_group_never_switches(self):
+        self.cfg.target["title_contains"] = [self.NAMES[0]]
+        calls = []
+        ps = self._switch_mocks(calls)
+        for p in ps:
+            p.start()
+        try:
+            self._age(600)
+            self.assertFalse(self._silent())
+            self.assertEqual(calls, [])
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_switch_failure_keeps_original_group(self):
+        from wxmacro import act
+
+        self._age(180)
+        with mock.patch("wxmacro.scheduler.act.switch_chat",
+                        side_effect=act.ActError("列表里没有这个群")) as sw:
+            self.assertFalse(self._silent())
+        self.assertTrue(sw.called)
+        # 切失败不抛异常、不改当前群，下一轮满 180 秒仍可再试
+        self.assertEqual(scheduler._GROUP_STATE["name"], self.NAMES[0])
+
+    def test_query_reply_miss_switches_without_resend(self):
+        """端到端：180 秒无合格回复 → 切下一个群，且不重发那条指令。"""
+        calls = []
+        sent = []
+
+        def fake_type(cfg, win, scale, text):
+            sent.append(text)
+
+        self._age(200)
+        with mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": self.NAMES[0], "title_text": "x"}), \
+             mock.patch.object(scheduler.ocr, "recognize", return_value=[]), \
+             mock.patch.object(scheduler.act, "type_into_composer", side_effect=fake_type), \
+             mock.patch.object(scheduler.act, "confirm_sent"), \
+             mock.patch("wxmacro.scheduler.act.switch_chat",
+                        side_effect=lambda cfg, win, name: calls.append(name)), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            out = scheduler._query_reply(self.cfg, None, 2.0, "我的西行路",
+                                         accept=lambda b: True, timeout=0.1, attempts=1)
+        self.assertEqual(out, "")
+        self.assertEqual(calls, [self.NAMES[1]])
+        # 换群后不重发原指令（避免消耗指令在另一个群再打一遍）
+        self.assertEqual(sent, ["我的西行路"])
+
+
+class TestJiuzhouRoutine(unittest.TestCase):
+    """九州战场（2026-11-22）：先查「我的九州」判攻/守，回复提示守方要能自动改防守。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="jiuzhou_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + "\njiuzhou: {mode: auto}\n")
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, replies, mode="auto", chat=""):
+        self.cfg.jiuzhou["mode"] = mode
+        sent = []
+        queue = list(replies)
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, **kw):
+            sent.append(text)
+            return queue.pop(0) if queue else ""
+
+        def fake_send_plain(cfg, win, scale, text, wait=1.5):
+            sent.append(text)
+            return {"ok": True}
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+                mock.patch.object(scheduler, "_visible_chat_text", return_value=chat), \
+                mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
+                mock.patch.object(scheduler.time, "sleep"):
+            out = scheduler._run_jiuzhou(self.cfg, None, None, self.state)
+        return out, sent
+
+    def test_parse_defend_when_garrisoned(self):
+        self.assertEqual(scheduler.parse_jiuzhou_mode("你正在雍州驻守，本宗已占领雍州"), "defend")
+        self.assertEqual(scheduler.parse_jiuzhou_mode("本宗请用【九州防守#a】"), "defend")
+        self.assertEqual(scheduler.parse_jiuzhou_mode("防守中，气血 88%"), "defend")
+
+    def test_parse_attack_by_default(self):
+        self.assertEqual(scheduler.parse_jiuzhou_mode("你在青州，可前往雍州攻城"), "attack")
+        # 「本宗尚未占领」不能被「本宗…占」误判成防守
+        self.assertEqual(scheduler.parse_jiuzhou_mode("本宗尚未占领雍州"), "attack")
+        # 说明文字里的「防守」二字不算强信号
+        self.assertEqual(
+            scheduler.parse_jiuzhou_mode("进攻外宗，守军清空后再打城防；本宗占州时请改用防守"),
+            "attack")
+        self.assertEqual(scheduler.parse_jiuzhou_mode(""), "attack")
+
+    def test_first_round_probes_then_reuses_mode(self):
+        out, sent = self._run(["你在雍州，杀敌 0，攻城 0，气血 100%", "你发起进攻"])
+        self.assertEqual(sent, ["我的九州", "九州进攻#a"])
+        self.assertEqual(out["mode"], "attack")
+        self.assertEqual(self.state.data["jiuzhou"]["mode"], "attack")
+        out, sent = self._run(["攻城伤害 1200"])
+        self.assertEqual(sent, ["九州进攻#a"], "当日已判定，第二轮不该再发我的九州")
+
+    def test_probe_detects_defend(self):
+        out, sent = self._run(["你正在雍州驻守，本宗已占领雍州", "守军反击"])
+        self.assertEqual(sent, ["我的九州", "九州防守#a"])
+        self.assertEqual(out["mode"], "defend")
+
+    def test_reply_hint_switches_to_defend(self):
+        out, sent = self._run(["你在雍州，未占领", "本宗请用【九州防守】", "守军反击"])
+        self.assertEqual(sent, ["我的九州", "九州进攻#a", "九州防守#a"])
+        self.assertTrue(out["switched"])
+        self.assertEqual(out["mode"], "defend")
+        self.assertEqual(self.state.data["jiuzhou"]["mode"], "defend")
+
+    def test_forced_mode_skips_probe(self):
+        out, sent = self._run(["进攻中"], mode="attack")
+        self.assertEqual(sent, ["九州进攻#a"])
+        self.assertEqual(out["mode"], "attack")
+
+    def test_parse_siege_needs_explicit_hint(self):
+        # 指令大全 2026-11-22：九州攻城#a 外宗优先扣城防
+        self.assertEqual(scheduler.parse_jiuzhou_mode("本宗请用【九州攻城#a】"), "siege")
+        self.assertEqual(scheduler.parse_jiuzhou_mode("守军已清空，请用九州攻城"), "siege")
+        # 「可前往雍州攻城」只是说明文字，不改判
+        self.assertEqual(scheduler.parse_jiuzhou_mode("你在青州，可前往雍州攻城"), "attack")
+        self.assertEqual(
+            scheduler.parse_jiuzhou_mode("进攻外宗，守军清空后再打城防；本宗占州时请改用防守"),
+            "attack")
+
+    def test_forced_siege_mode(self):
+        out, sent = self._run(["城防 -1200"], mode="siege")
+        self.assertEqual(sent, ["九州攻城#a"])
+        self.assertEqual(out["mode"], "siege")
+
+    def test_reply_hint_switches_to_siege(self):
+        out, sent = self._run(["你在雍州，未占领", "守军已清空，请用【九州攻城】", "城防 -300"])
+        self.assertEqual(sent, ["我的九州", "九州进攻#a", "九州攻城#a"])
+        self.assertTrue(out["switched"])
+        self.assertEqual(out["mode"], "siege")
+        self.assertEqual(self.state.data["jiuzhou"]["mode"], "siege")
+
+    def test_plain_attack_reply_does_not_switch(self):
+        out, sent = self._run(["你在雍州，未占领", "你发起进攻，守军 3 人"])
+        self.assertEqual(sent, ["我的九州", "九州进攻#a"])
+        self.assertNotIn("switched", out)
+
+    def test_ledger_written(self):
+        self._run(["你在雍州，未占领", "进攻中"])
+        path = os.path.join(self.cfg.state_dir, "jiuzhou.jsonl")
+        self.assertTrue(os.path.exists(path))
+        rows = []
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(x) for x in fh]
+        self.assertEqual([r["event"] for r in rows], ["probe", "attack"])
+
+    def test_not_open_halts_for_the_day(self):
+        # 2026-11-27 实测：周五 20:48 在窗口内发「九州进攻#a」仍回
+        # 「❌ 九州进攻仅 周五 20:00~21:00 开放」= 该号本周没参战资格。
+        # 改发别的指令也救不了，必须当日停手，否则每 150 秒刷一条无效指令。
+        out, sent = self._run(["你在兖州，杀敌 0，攻城伤害 1853848",
+                               "❌ 九州进攻仅 周五 20:00~21:00 开放"])
+        self.assertEqual(sent, ["我的九州", "九州进攻#a"])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("未开放", out["why"])
+        # 下一轮直接跳过：连「我的九州」都不再发
+        out2, sent2 = self._run([])
+        self.assertEqual(sent2, [])
+        self.assertEqual(out2["status"], "skipped")
+        self.assertIn("今日九州已停", out2["why"])
+        with open(os.path.join(self.cfg.state_dir, "jiuzhou.jsonl"), encoding="utf-8") as fh:
+            events = [json.loads(x).get("event") for x in fh]
+        self.assertIn("closed", events)
+
+    # ---- 群里指路（用户 2026-12-04：群里说去哪就去哪，如「九州#5」）----
+
+    def test_parse_jiuzhou_target_maps_number_to_state(self):
+        self.assertEqual(scheduler.parse_jiuzhou_target("大家九州#5 集合"), "冀州")
+        self.assertEqual(scheduler.parse_jiuzhou_target("九州#1"), "雍州")
+        self.assertEqual(scheduler.parse_jiuzhou_target("九州#9"), "扬州")
+        # 越界序号不算（九州共 9 州）
+        self.assertIsNone(scheduler.parse_jiuzhou_target("九州#10"))
+        self.assertIsNone(scheduler.parse_jiuzhou_target("九州#0"))
+        # 州名形式
+        self.assertEqual(scheduler.parse_jiuzhou_target("打冀州"), "冀州")
+        self.assertEqual(scheduler.parse_jiuzhou_target("去雍州"), "雍州")
+        self.assertEqual(scheduler.parse_jiuzhou_target("目标#兖州"), "兖州")
+
+    def test_parse_jiuzhou_target_ignores_game_broadcast(self):
+        # 全服榜单里的「5冀州」没有 # 前缀也没动词，不能当成指令
+        self.assertIsNone(scheduler.parse_jiuzhou_target(
+            "全服九州战场 1雍州 2徐州 5冀州 6兖州"))
+        # 状态面板「赶往【兖州】」不含动词前缀
+        self.assertIsNone(scheduler.parse_jiuzhou_target("位置:赶往【兖州】"))
+        # 说明文字「可前往雍州攻城」——前往不在动词前缀里，不误判
+        self.assertIsNone(scheduler.parse_jiuzhou_target("你在青州，可前往雍州攻城"))
+        self.assertIsNone(scheduler.parse_jiuzhou_target(""))
+
+    def test_parse_jiuzhou_target_latest_wins(self):
+        # 可视区旧→新，后发的「九州#5」覆盖先发的「九州#2」
+        self.assertEqual(scheduler.parse_jiuzhou_target("九州#2 九州#5"), "冀州")
+
+    def test_parse_jiuzhou_location(self):
+        self.assertEqual(
+            scheduler.parse_jiuzhou_location("位置:赶往【兖州】(预计到达)"),
+            ("兖州", True))
+        self.assertEqual(
+            scheduler.parse_jiuzhou_location("你在冀州，杀敌 0"), ("冀州", False))
+        self.assertEqual(
+            scheduler.parse_jiuzhou_location("位置:【雍州】"), ("雍州", False))
+        self.assertEqual(scheduler.parse_jiuzhou_location(""), (None, False))
+
+    def test_directive_travels_to_target_then_attacks(self):
+        # 群里说「九州#5」→ 冀州；当前在兖州 → 应先「前往#冀州」再进攻
+        seen = []
+
+        def fake_travel(cfg, win, scale, state, data, target, why=""):
+            seen.append("前往#" + target)
+            return True
+
+        with mock.patch.object(scheduler, "_jiuzhou_travel_to", side_effect=fake_travel):
+            out, sent = self._run(["你在兖州，杀敌 0", "攻城伤害 493499"], chat="九州#5")
+        self.assertEqual(seen, ["前往#冀州"])
+        # 探位置 → 赶路 → 进攻
+        self.assertEqual(sent, ["我的九州", "九州进攻#a"])
+        self.assertEqual(self.state.data["jiuzhou"]["target"], "冀州")
+        self.assertEqual(out["status"], "sent")
+
+    def test_travel_in_progress_skips_attack(self):
+        # 正在赶往目标州（还没到）→ 这轮不发进攻，返回 traveling 等下一轮
+        out, sent = self._run(["位置:赶往【冀州】(预计20:03到达)"], chat="九州#5")
+        self.assertEqual(out["status"], "traveling")
+        self.assertNotIn("九州进攻#a", sent)
+
+    def test_no_directive_keeps_old_behavior(self):
+        # 没指令时不赶路：只探 + 进攻
+        out, sent = self._run(["你在兖州，杀敌 0", "攻城伤害 1200"], chat="")
+        self.assertEqual(sent, ["我的九州", "九州进攻#a"])
+        self.assertNotIn("前往", " ".join(sent))
+
+    def test_down_reply_triggers_revive_travel(self):
+        # 进攻回执重伤，且群里没指令 → 用默认雍州赶路复活
+        seen = []
+
+        def fake_travel(cfg, win, scale, state, data, target, why=""):
+            seen.append("前往#" + target)
+            return True
+
+        with mock.patch.object(scheduler, "_jiuzhou_travel_to", side_effect=fake_travel):
+            out, sent = self._run(
+                ["你在兖州，杀敌 0", "@龙霸天 你已重伤，请前往其他州复活"], chat="")
+        self.assertEqual(out["status"], "revived")
+        self.assertEqual(seen, ["前往#雍州"])
+        self.assertIn("九州进攻#a", sent)
+
+    def test_directive_persists_after_chat_scrolls(self):
+        # 第一轮读到指令存 target；第二轮指令滚出可视区（chat=""）仍沿用目标，
+        # 且已在目标州就不再赶路、直接打
+        with mock.patch.object(scheduler, "_jiuzhou_travel_to", return_value=True):
+            self._run(["你在兖州，杀敌 0", "攻城伤害 1"], chat="九州#5")
+        self.assertEqual(self.state.data["jiuzhou"]["target"], "冀州")
+        with mock.patch.object(scheduler, "_jiuzhou_travel_to", return_value=True):
+            out, sent = self._run(["你在冀州，杀敌 0", "攻城伤害 2"], chat="")
+        self.assertNotIn("前往#冀州", sent)
+        self.assertIn("九州进攻#a", sent)
+
+
+class TestLuandouRoutine(unittest.TestCase):
+    """乱斗（2026-11-22）：19:00 开打，冷却好的技能连发，散场立即停机。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="luandou_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + "\nluandou: {skills: [a, q, w, e]}\n")
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, burst_blob="你击中对手"):
+        sent = []
+
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            sent.extend(commands)
+            return [{"command": c, "ok": True, "verified": True} for c in commands]
+
+        with mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               return_value=burst_blob):
+            out = scheduler._run_luandou(self.cfg, None, None, self.state)
+        return out, sent
+
+    def test_fires_ready_skills_in_order(self):
+        out, sent = self._run()
+        self.assertEqual(sent, ["乱斗#a", "乱斗#q", "乱斗#w", "乱斗#e"])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual([f["skill"] for f in out["fired"]], ["a", "q", "w", "e"])
+        self.assertEqual(self.state.data["luandou"]["rounds"], 1)
+
+    def test_cast_marks_shared_pool_and_next_round_skips(self):
+        # 发过的 q/w/e 写进共用池（300 秒），a 无 CD 不写；下一轮只剩 a
+        self._run()
+        pool = self.state.data["skill_cd"]
+        self.assertNotIn("a", pool)
+        for key in ("q", "w", "e"):
+            self.assertGreater(pool[key], time.time() + 200)
+        out2, sent2 = self._run()
+        self.assertEqual(sent2, ["乱斗#a"])
+        self.assertEqual(out2["status"], "sent")
+
+    def test_pool_cooling_skips_without_sending(self):
+        # 有冷却的技能都在共用池里 → 一条都不发，等冷却好了再来（a 无 CD 除外）
+        self.cfg.luandou["skills"] = ["q", "w", "e"]
+        self.state.data["skill_cd"] = {k: time.time() + 120 for k in "qwe"}
+        out, sent = self._run()
+        self.assertEqual(sent, [])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("共用冷却", out["why"])
+
+    def test_free_skill_a_never_blocked(self):
+        # a（神威斩）无 CD：池子里写着也照发
+        self.state.data["skill_cd"] = {k: time.time() + 120 for k in "aqwe"}
+        out, sent = self._run()
+        self.assertEqual(sent, ["乱斗#a"])
+
+    def test_pool_cooling_only_blocks_cooling_skill(self):
+        self.state.data["skill_cd"] = {"q": time.time() + 120}
+        out, sent = self._run()
+        self.assertEqual(sent, ["乱斗#a", "乱斗#w", "乱斗#e"])
+        self.assertEqual(out["cooling"], ["q"])
+
+    def test_halt_on_no_match(self):
+        out, sent = self._run("当前没有进行中的乱斗")
+        self.assertEqual(out["status"], "halted")
+        self.assertTrue(self.state.data["luandou"]["halt"])
+        out2, sent2 = self._run()
+        self.assertEqual(sent2, [], "当天已停机，再跑不该发指令")
+        self.assertEqual(out2["status"], "skipped")
+
+    def test_halt_on_not_signed(self):
+        out, _ = self._run("你未报名本群乱斗，请先报名#乱斗")
+        self.assertEqual(out["status"], "halted")
+        self.assertIn("未报名", out["why"])
+
+    def test_custom_skills(self):
+        self.cfg.luandou["skills"] = ["a", "e"]
+        out, sent = self._run()
+        self.assertEqual(sent, ["乱斗#a", "乱斗#e"])
+        self.assertEqual([f["skill"] for f in out["fired"]], ["a", "e"])
+
+
+class TestLetaiRoutine(unittest.TestCase):
+    """擂台赛（2026-11-29）：报名 + 进攻（技能 CD 独立）+ 战况查询。"""
+
+    PANEL = ("=====擂台技能=====【神威斩】可用【天帝之怒】可用"
+             "【神恩】可用【天道】可用")
+    PANEL_CD = ("=====擂台技能=====【神威斩】可用【天帝之怒】cd:20:15:00"
+                "【神恩】cd:20:15:00【天道】cd:20:15:00")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="letai_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + "\nletai: {skills: [a, q, w, e]}\n")
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+        self.task = {"name": "letai_a", "interval_sec": 60}
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run_attack(self, panel=None, burst_blob="你击中对手"):
+        panel = self.PANEL if panel is None else panel
+        sent, queries = [], []
+
+        def fake_query(cfg, win, scale, text, accept, timeout=30, **kw):
+            queries.append(text)
+            return panel if text == "擂台技能" else ""
+
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            sent.extend(commands)
+            return [{"command": c, "ok": True, "verified": True} for c in commands]
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "_collect_burst_replies", return_value=burst_blob):
+            out = scheduler._run_letai(self.cfg, None, None, self.state, self.task)
+        return out, sent, queries
+
+    def test_attack_fires_all_four_skills(self):
+        out, sent, queries = self._run_attack()
+        self.assertIn("擂台技能", queries)
+        self.assertEqual(sent, ["擂台#a", "擂台#q", "擂台#w", "擂台#e"])
+        self.assertEqual(out["status"], "sent")
+        # 擂台独立池：不写共用 skill_cd，不碰争霸
+        self.assertNotIn("skill_cd", self.state.data)
+        self.assertEqual(self.state.data["letai"]["rounds"], 1)
+
+    def test_attack_uses_panel_cd_ready_only(self):
+        # 面板显示 q/w/e 还在 CD（cd:20:15:00），只有 a 就绪。
+        # cd 是墙钟时间，固定 now=10:00 避免晚上跑测试时 20:15 已过被当成就绪。
+        fixed = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0).timestamp()
+        with mock.patch.object(scheduler.time, "time", return_value=fixed):
+            out, sent, _ = self._run_attack(panel=self.PANEL_CD)
+        self.assertEqual(sent, ["擂台#a"])
+        self.assertEqual(out["ready"], ["a"])
+
+    def test_attack_panel_unreadable_skips(self):
+        out, sent, _ = self._run_attack(panel="")
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("读不出", out["why"])
+
+    def test_attack_halt_on_not_signed(self):
+        out, sent, _ = self._run_attack(panel="你尚未报名擂台赛，请先报名#擂台赛")
+        self.assertEqual(out["status"], "halted")
+        self.assertEqual(sent, [])
+        self.assertTrue(self.state.data["letai"]["halt"])
+        out2, sent2, _ = self._run_attack()  # 当日已停，再跑不发
+        self.assertEqual(sent2, [])
+        self.assertEqual(out2["status"], "skipped")
+
+    def test_attack_halt_on_burst_stop(self):
+        out, sent, _ = self._run_attack(burst_blob="你已被淘汰，擂台赛结束")
+        self.assertEqual(out["status"], "halted")
+        self.assertEqual(len(sent), 4)  # 技能已连发，之后才判散场
+
+    def test_custom_skills(self):
+        self.cfg.letai["skills"] = ["a", "e"]
+        out, sent, _ = self._run_attack()
+        self.assertEqual(sent, ["擂台#a", "擂台#e"])
+
+    def test_signup_once_then_skip(self):
+        def fake_query(cfg, win, scale, text, accept, timeout=30, **kw):
+            return "报名成功，擂台赛报名人数 24"
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query):
+            out = scheduler._run_letai_signup(self.cfg, None, None, self.state)
+            self.assertEqual(out["status"], "sent")
+            self.assertTrue(self.state.data["letai"]["signed"])
+            out2 = scheduler._run_letai_signup(self.cfg, None, None, self.state)
+            self.assertEqual(out2["status"], "skipped")
+            self.assertIn("已报名", out2["why"])
+
+    def test_status_queries_both_with_cd_wait(self):
+        replies = {"擂台战况": "你的队伍：张三 血量 80%，对手 李四",
+                   "擂台赛": "擂台赛报名 24 人，1/8 决赛"}
+
+        def fake_query(cfg, win, scale, text, accept, timeout=30, **kw):
+            return replies.get(text, "")
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler.time, "sleep") as sleeper:
+            out = scheduler._run_letai_status(self.cfg, None, None, self.state)
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual([q["cmd"] for q in out["queries"]], ["擂台战况", "擂台赛"])
+        self.assertTrue(all(q["reply"] != "读不出" for q in out["queries"]))
+        self.assertIn(mock.call(11), sleeper.call_args_list)  # 官方同群查询 CD 10 秒
+
+
+class TestSharedSkillCd(unittest.TestCase):
+    """技能共用冷却池（用户 2026-11-22）：非争霸活动共用一份，争霸仍看自己的面板。
+
+    池子落在 state.data["skill_cd"] = {a/q/w/e: 可再发时间戳}；a（神威斩）
+    无 CD 不受限；时长按活动自己的 skill_cd_sec，没配走 skills.cd_sec。
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="skillcd_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + "\nskills: {cd_sec: 300, free_skills: [a]}\n"
+                             "luandou: {skills: [a, q, w, e]}\n")
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_cd_sec_prefers_activity_override(self):
+        # 世界boss 自己的 600 秒优先，乱斗没配 → 走 skills.cd_sec=300
+        self.assertEqual(scheduler._skill_cd_sec(self.cfg, "worldboss"), 600)
+        self.assertEqual(scheduler._skill_cd_sec(self.cfg, "luandou"), 300)
+        self.assertEqual(scheduler._skill_cd_sec(self.cfg), 300)
+
+    def test_cd_sec_without_skills_section_defaults_300(self):
+        cfg = Config.load(self.cfg_path)
+        cfg.raw.pop("skills", None)
+        cfg.raw["worldboss"] = {}
+        self.assertEqual(scheduler._skill_cd_sec(cfg, "worldboss"), 300)
+        self.assertEqual(scheduler._free_skills(cfg), {"a"})
+
+    def test_mark_then_ready_roundtrip(self):
+        now = time.time()
+        scheduler._mark_skill_cd(self.state, self.cfg, ["q", "w", "a"], kind="luandou", now=now)
+        ready, cooling = scheduler._skills_ready(self.state, self.cfg, ["a", "q", "w", "e"],
+                                                 now=now + 10)
+        self.assertEqual(ready, ["a", "e"])          # a 无 CD、e 没发过
+        self.assertEqual([k for k, _ in cooling], ["q", "w"])
+        self.assertAlmostEqual(cooling[0][1], 290, delta=2)
+        # 冷却到点再问就都就绪了
+        ready2, cooling2 = scheduler._skills_ready(self.state, self.cfg, ["q", "w"],
+                                                   now=now + 301)
+        self.assertEqual(ready2, ["q", "w"])
+        self.assertEqual(cooling2, [])
+
+    def test_pool_shared_across_activities(self):
+        # 乱斗发过 q → 世界boss 这一轮就不再发 q（用户要的「其他活动共用冷却」）
+        now = time.time()
+        scheduler._mark_skill_cd(self.state, self.cfg, ["q"], kind="luandou", now=now)
+        ready, cooling = scheduler._skills_ready(self.state, self.cfg, ["e", "w", "q"],
+                                                 now=now + 30)
+        self.assertEqual(ready, ["e", "w"])
+        self.assertEqual([k for k, _ in cooling], ["q"])
+
+    def test_worldboss_marks_longer_cd_than_luandou(self):
+        now = time.time()
+        scheduler._mark_skill_cd(self.state, self.cfg, ["w"], kind="luandou", now=now)
+        self.assertAlmostEqual(self.state.data["skill_cd"]["w"], now + 300, delta=1)
+        scheduler._mark_skill_cd(self.state, self.cfg, ["w"], kind="worldboss", now=now)
+        self.assertAlmostEqual(self.state.data["skill_cd"]["w"], now + 600, delta=1)
+
+    def test_free_skills_never_pooled(self):
+        scheduler._mark_skill_cd(self.state, self.cfg, ["a"], kind="luandou")
+        self.assertNotIn("a", self.state.data.get("skill_cd") or {})
+
+    def test_state_without_pool_is_all_ready(self):
+        ready, cooling = scheduler._skills_ready(self.state, self.cfg, ["a", "q", "w", "e"])
+        self.assertEqual(ready, ["a", "q", "w", "e"])
+        self.assertEqual(cooling, [])
+
+
+class TestRealActivityCadence(unittest.TestCase):
+    """真实 config.yaml：三项活动半小时一次、次数 24/8/5（用户 2026-11-23）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cls.cfg = Config.load(os.path.join(root, "config.yaml"))
+
+    def _task(self, name):
+        return next(t for t in self.cfg.tasks if t["name"] == name)
+
+    def test_daguai_half_hour_cooldown_eight_times(self):
+        # 2026-11-27 用户更正：游戏冷却就是半小时，按实际发送时间计时，
+        # 每 30 分钟一次、满 8 次当天自动停（不再用固定 8 时点）。
+        t = self._task("daguai")
+        self.assertEqual(int(t["interval_sec"]), 1800)
+        self.assertEqual(int(t["daily_max"]), 8)
+        self.assertNotIn("at", t)
+        self.assertNotIn("at_grace_sec", t)
+        # 凌晨静默时段照打，否则 01:00-08:00 会拦掉两次导致额度打不满。
+        self.assertIs(t.get("ignore_quiet"), True)
+
+    def test_letai_one_minute_cadence_full_window(self):
+        # 2026-11-29 用户据官方玩法加密：窗口 19:50-20:30 共 40 分钟，
+        # 60 秒一轮 → 至多 40 轮，daily_max 42 留边界余量，避免配额提前烧完空窗。
+        t = self._task("letai_a")
+        self.assertEqual(int(t["interval_sec"]), 60)
+        self.assertEqual(int(t["daily_max"]), 42)
+        self.assertEqual(t["window"], ["19:50-20:30"])
+        self.assertEqual(t["weekdays"], [6])
+
+    def test_hehuan_half_hour_five_times_enabled(self):
+        t = self._task("hehuan_mozhu")
+        self.assertEqual(t["interval_sec"], 1800)
+        # 2026-11-26：daily_max 是「任务触发次数」（含收尾补打），真实召唤上限看 max_summons
+        self.assertEqual(t["daily_max"], 8)
+        self.assertEqual(int(t.get("max_summons") or 5), 5)
+        self.assertIs(t.get("enabled"), True)
+
+    def test_zhaixing_tower_only_runs_before_dawn(self):
+        # 2026-11-27 用户：摘星任务白天不做，只在凌晨 00:10-06:00 开爬。
+        # 2026-11-30 用户：摘星 5 点收工 → 窗口改 00:10-05:00。
+        # 00:10 起跳是给 00:02 的轮回boss+兑换令让路，换到令再爬。
+        t = self._task("zhaixing_tower")
+        self.assertEqual(t.get("window"), ["00:10-05:00"])
+        for hour in (5, 9, 12, 18, 22, 23):
+            self.assertIsNone(
+                scheduler.in_time_spans(t["window"], datetime(2026, 11, 27, hour, 10)),
+                "%02d:10 不该开爬" % hour)
+        for hour in (0, 3, 4):
+            self.assertTrue(
+                scheduler.in_time_spans(t["window"], datetime(2026, 11, 27, hour, 10)),
+                "凌晨 %02d:10 应在窗口内" % hour)
+        # 0 点前几分钟也不能开爬：一轮最长 40 分钟，跨 0 点会被重置截断
+        self.assertIsNone(
+            scheduler.in_time_spans(t["window"], datetime(2026, 11, 27, 0, 5)))
+
+    def test_worldboss_summon_half_hour_24(self):
+        sec = self.cfg.raw.get("worldboss") or {}
+        self.assertEqual(int(sec.get("summon_min_sec")), 1800)
+        self.assertEqual(int(sec.get("summon_max")), 24)
+
+    def test_worldboss_skill_cd_fallback_is_120(self):
+        # 2026-11-23：读不到面板时的兜底改成 120 秒（实测游戏 CD 20~90 秒），
+        # 避免 5 分钟一轮里明明 CD 已过却只发得出 a
+        sec = self.cfg.raw.get("worldboss") or {}
+        self.assertEqual(int(sec.get("skill_cd_sec")), 120)
+        self.assertEqual(scheduler._skill_cd_sec(self.cfg, "worldboss"), 120)
+
+    def test_input_mode_default_inject(self):
+        # 2026-11-23：默认不占用剪贴板
+        self.assertEqual((self.cfg.raw.get("send") or {}).get("input_mode"), "inject")
+
+    def test_webui_autostart_scheduler_enabled(self):
+        # 2026-11-23：服务启动即自动拉起定时循环（不用手动点网页按钮）
+        self.assertIs((self.cfg.raw.get("webui") or {}).get("autostart_scheduler"), True)
+
+
+class TestDaguaiCooldownSchedule(unittest.TestCase):
+    """2026-11-27：按实际发送时间冷却 30 分钟，满 8 次当天停。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="wx-daguai-cooldown-")
+        yaml = YAML.replace(
+            "- {name: daguai, command: 打怪, interval_sec: 1860, daily_max: 8}",
+            "- {name: daguai, command: 打怪, interval_sec: 1800, daily_max: 8, "
+            "ignore_quiet: true}")
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(yaml)
+        self.cfg = Config.load(path)
+        self.state = safety.State(self.cfg)
+        self.task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    @staticmethod
+    def _ts(hour, minute):
+        return datetime(2026, 11, 25, hour, minute).timestamp()
+
+    def test_cooldown_between_sends(self):
+        t0 = self._ts(3, 0)
+        ok, why = self.state.due(self.task, self.cfg, t0)
+        self.assertTrue(ok, why)
+        self.state.mark_fired("daguai", when=t0)
+
+        ok, why = self.state.due(self.task, self.cfg, self._ts(3, 20))  # 20 分钟
+        self.assertFalse(ok, why)
+        self.assertIn("需 1800s", why)
+
+        ok, why = self.state.due(self.task, self.cfg, self._ts(3, 30))  # 满 30 分钟
+        self.assertTrue(ok, why)
+
+    def test_eight_sends_then_stop(self):
+        base = self._ts(0, 0)
+        fired = 0
+        for step in range(40):  # 4 小时，每步 10 分钟
+            now = base + step * 600
+            ok, why = self.state.due(self.task, self.cfg, now)
+            if ok:
+                self.state.mark_fired("daguai", when=now)
+                fired += 1
+        self.assertEqual(fired, 8)
+        ok, why = self.state.due(self.task, self.cfg, base + 40 * 600)
+        self.assertFalse(ok)
+        self.assertIn("今日已达任务上限 8 次", why)
+
+
+class TestTaskCounterSync(unittest.TestCase):
+    """所有带上限的当日次数都写共享库，按微信号昵称区分实例（2026-11-28 用户）。"""
+
+    TASK_CAPS = {
+        "luandou_a": 15, "hehuan_mozhu": 8, "daguai": 8, "xixing_nan": 26,
+        "xiezu_a": 6, "feisheng_signup": 1, "feisheng_a": 13, "jiuzhou_battle": 20,
+    }
+
+    def _cfg(self, mentions=("@默认昵称",)):
+        """轻量 cfg：只需 tasks / raw / state_dir，不读任何文件。"""
+        cfg = mock.Mock()
+        cfg.tasks = []
+        for n, c in self.TASK_CAPS.items():
+            t = {"name": n, "daily_max": c}
+            if n == "hehuan_mozhu":
+                t["max_summons"] = 5   # 合欢真实召唤上限 5，不同于任务轮次上限 8
+            cfg.tasks.append(t)
+        cfg.raw = {
+            "mission": {"reply_mentions": list(mentions)},
+            "worldboss": {"summon_max": 24},
+            "zhaixing_tower": {"exchange_daily_max": 1},
+        }
+        cfg.state_dir = tempfile.mkdtemp(prefix="counter_sync_")
+        self.addCleanup(shutil.rmtree, cfg.state_dir, ignore_errors=True)
+        return cfg
+
+    def _state(self, counts=None):
+        state = mock.Mock()
+        counts = dict(counts or {})
+        state.task_sent_today.side_effect = lambda name: int(counts.get(name) or 0)
+        state.data = {}
+        return state
+
+    def test_all_capped_tasks_written_with_caps(self):
+        cfg = self._cfg()
+        state = self._state({n: 2 for n in ("luandou_a", "daguai", "xixing_nan",
+                                            "xiezu_a", "feisheng_signup",
+                                            "feisheng_a", "jiuzhou_battle")})
+        today = time.strftime("%Y-%m-%d")
+        state.data["hehuan_day"] = {"date": today, "summons": 3}
+        rows = {k: (v, cap) for k, v, cap in scheduler._counter_rows(cfg, state)}
+        # hehuan_mozhu 按真实召唤写 hehuan（cap=5），不按任务轮次
+        for name, cap in (("luandou_a", 15), ("daguai", 8), ("xixing_nan", 26),
+                          ("xiezu_a", 6), ("feisheng_signup", 1),
+                          ("feisheng_a", 13), ("jiuzhou_battle", 20)):
+            self.assertEqual(rows[name], (2, cap), name)
+        self.assertEqual(rows["hehuan"], (3, 5))
+        self.assertNotIn("hehuan_mozhu", rows)
+
+    def test_worldboss_and_exchange_counters(self):
+        cfg = self._cfg()
+        state = self._state()
+        today = time.strftime("%Y-%m-%d")
+        state.data["worldboss"] = {"day": today, "quota_used": 7, "quota_total": 24}
+        state.data["zhaixing_tower"] = {"day": today, "exchange_day_count": 1}
+        rows = {k: (v, cap) for k, v, cap in scheduler._counter_rows(cfg, state)}
+        self.assertEqual(rows["worldboss_summon"], (7, 24))
+        self.assertEqual(rows["zhaixing_exchange"], (1, 1))
+
+    def test_sync_uses_nickname_instance_and_writes_all(self):
+        # 默认读 config 昵称；控制台 mission.json 覆盖优先；instance 全是昵称
+        cfg = self._cfg()
+        state = self._state({"daguai": 4})
+        with mock.patch.object(scheduler.ledgerdb, "set_counter") as sc:
+            scheduler._sync_counter(cfg, state)
+        self.assertGreater(sc.call_count, 1)  # 全量刷，不止一行
+        for call in sc.call_args_list:
+            self.assertEqual(call[1]["instance"], "默认昵称")
+            self.assertEqual(call[1]["day"], time.strftime("%Y-%m-%d"))
+        # 控制台覆盖：mission.json 的 reply_mentions 优先
+        with open(os.path.join(cfg.state_dir, "mission.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cfg_override": {"reply_mentions": ["@测试昵称"]}}, fh)
+        with mock.patch.object(scheduler.ledgerdb, "set_counter") as sc:
+            scheduler._sync_counter(cfg, state)
+        for call in sc.call_args_list:
+            self.assertEqual(call[1]["instance"], "测试昵称")
+
+    def test_nickname_strips_at_and_falls_back(self):
+        cfg = self._cfg(mentions=["@龙霸天"])
+        self.assertEqual(scheduler.counter_instance(cfg), "龙霸天")
+        # 没配昵称 → 回退 ledgerdb.instance_name（用 mock 固定返回值验证链路）
+        cfg2 = self._cfg(mentions=[])
+        with mock.patch.object(scheduler.ledgerdb, "instance_name", return_value="mac"):
+            self.assertEqual(scheduler.counter_instance(cfg2), "mac")
+
+    def test_db_error_never_raises(self):
+        # 台账写库失败不能影响发送主流程
+        cfg = self._cfg()
+        state = self._state({"daguai": 1})
+        with mock.patch.object(scheduler.ledgerdb, "set_counter",
+                               side_effect=RuntimeError("db down")):
+            scheduler._sync_counter(cfg, state)  # 不抛
+
+
+class TestTaskNoteHeartbeat(unittest.TestCase):
+    """每轮任务结论写共享库（2026-11-28）：远端才能分清「没跑」和「跑了被拦」。"""
+
+    def setUp(self):
+        self._saved = dict(scheduler._TASK_NOTE)
+        scheduler._TASK_NOTE.clear()
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        scheduler._TASK_NOTE.clear()
+        scheduler._TASK_NOTE.update(self._saved)
+
+    def _cfg(self):
+        cfg = mock.Mock()
+        cfg.state_dir = tempfile.mkdtemp(prefix="tasknote_")
+        self.addCleanup(shutil.rmtree, cfg.state_dir, ignore_errors=True)
+        return cfg
+
+    def test_writes_status_and_reason(self):
+        cfg = self._cfg()
+        task = {"name": "zhengba_a"}
+        with mock.patch.object(scheduler.ledgerdb, "append", return_value=True) as ap:
+            scheduler._note_task_result(cfg, task, {"status": "skipped",
+                                                    "why": "争霸技能回复读不出，跳过本轮"})
+        ap.assert_called_once()
+        ledger, row = ap.call_args[0][1], ap.call_args[0][2]
+        self.assertEqual(ledger, "task")
+        self.assertEqual(row["task"], "zhengba_a")
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["why"], "争霸技能回复读不出，跳过本轮")
+
+    def test_same_result_throttled_for_ten_minutes(self):
+        cfg = self._cfg()
+        task = {"name": "zhengba_a"}
+        res = {"status": "skipped", "why": "技能全在冷却，120 秒后再查"}
+        with mock.patch.object(scheduler.ledgerdb, "append", return_value=True) as ap:
+            for _ in range(3):
+                scheduler._note_task_result(cfg, task, res)
+        self.assertEqual(ap.call_count, 1)
+        # 结论一变（例如真的发出去了）立刻再记一条
+        with mock.patch.object(scheduler.ledgerdb, "append", return_value=True) as ap:
+            scheduler._note_task_result(cfg, task, {"status": "sent", "why": "已连发 争霸#a"})
+        self.assertEqual(ap.call_count, 1)
+        # 各任务各自节流，互不影响
+        with mock.patch.object(scheduler.ledgerdb, "append", return_value=True) as ap:
+            scheduler._note_task_result(cfg, {"name": "daguai"}, res)
+        self.assertEqual(ap.call_count, 1)
+
+    def test_ignores_empty_result(self):
+        cfg = self._cfg()
+        with mock.patch.object(scheduler.ledgerdb, "append", return_value=True) as ap:
+            scheduler._note_task_result(cfg, {"name": "x"}, None)
+            scheduler._note_task_result(cfg, {"name": "x"}, "sent")
+            scheduler._note_task_result(cfg, {"name": "x"}, {"why": "没 status"})
+            scheduler._note_task_result(cfg, None, {"status": "sent"})
+        ap.assert_not_called()
+
+    def test_db_error_never_raises(self):
+        cfg = self._cfg()
+        with mock.patch.object(scheduler.ledgerdb, "append",
+                               side_effect=RuntimeError("db down")):
+            scheduler._note_task_result(cfg, {"name": "zhengba_a"}, {"status": "sent"})
+
+
+LEVEL10_YAML = """
+window: {owner: 微信}
+target: {title_contains: ["部落4~15本①群", "百级群"]}
+regions:
+  title: {x0: 0.19, y0: 0.0, x1: 0.8, y1: 0.06}
+  messages: {x0: 0.19, y0: 0.06, x1: 1.0, y1: 0.81}
+  composer: {x0: 0.2, y0: 0.82, x1: 0.97, y1: 0.95}
+limits: {per_day_max: 200, min_interval_sec: 1, jitter_pct: 0.0, quiet_hours: []}
+forbidden: [寻宝boss]
+tasks:
+  - {name: daily_level10, command: 领取10级奖励, routine: level10, at: ["08:00"]}
+  - {name: luandou_a, command: "乱斗#a", interval_sec: 120, window: ["19:00-19:30"], routine: luandou, daily_max: 15,
+     group: {name: 百级群, match: 百级群}}
+"""
+
+
+class TestLevel10Routine(unittest.TestCase):
+    """每满 10 级领一次（用户 2026-11-28）：读台账等级 → 到档才发，100 已领、下次 110。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="level10_")
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(LEVEL10_YAML)
+        self.cfg = Config.load(path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _seed_level(self, level, day=None):
+        day = day or time.strftime("%Y-%m-%d")
+        path = os.path.join(self.cfg.state_dir, "level.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": day + "T08:00:00", "event": "level", "level": level},
+                                ensure_ascii=False) + "\n")
+
+    def _run(self, replies=()):
+        sent = []
+        queue = list(replies)
+
+        def fake(cfg, win, scale, text, accept=None, timeout=30, changed=True, **kw):
+            sent.append(text)
+            return queue.pop(0) if queue else ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake):
+            out = scheduler._run_level10(self.cfg, None, None, self.state)
+        return out, sent
+
+    def test_skip_below_next_tier(self):
+        self._seed_level(105)
+        out, sent = self._run()
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])                     # 没到档，一条都不发
+        self.assertIn("110", out["why"])
+
+    def test_claim_when_reached(self):
+        self._seed_level(110)
+        out, sent = self._run(["恭喜获得 10 级奖励"])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["领取10级奖励"])
+        self.assertEqual(self.state.data["level10"]["claimed"], 110)
+        self.assertIn("120", out["why"])
+
+    def test_query_role_when_ledger_missing_today(self):
+        # 台账里只有前天的等级 → 发「角色」查一次，并写进台账
+        self._seed_level(108, day="2026-01-01")
+        out, sent = self._run(["等级：112 金币：1,000 战力：2,000", "领取成功"])
+        self.assertEqual(sent[0], "角色")
+        self.assertEqual(out["status"], "sent")
+        with open(os.path.join(self.cfg.state_dir, "level.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(x) for x in fh if x.strip()]
+        self.assertEqual(rows[-1]["level"], 112)
+
+    def test_role_reply_unreadable_fails(self):
+        out, sent = self._run(["啊这什么也不是"])
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("等级读不出", out["why"])
+
+    def test_only_once_per_day(self):
+        self._seed_level(115)
+        self._run(["领取成功"])
+        before = self.state.data["level10"]["claimed"]
+        out, sent = self._run([])
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("今天已经领过", out["why"])
+        self.assertEqual(self.state.data["level10"]["claimed"], before)
+
+    def test_game_refusal_does_not_mark_claimed(self):
+        self._seed_level(110)
+        out, sent = self._run(["该等级奖励已领取"])
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(self.state.data["level10"].get("claimed", 100), 100)
+        self.assertNotIn("claim_day", self.state.data["level10"])
+
+    def test_ledger_level_reads_latest(self):
+        self._seed_level(101)
+        self._seed_level(107)
+        level, ts = scheduler._ledger_level(self.cfg)
+        self.assertEqual(level, 107)
+        self.assertTrue(ts.startswith(time.strftime("%Y-%m-%d")))
+
+    def _seed_claim(self, claimed, day=None):
+        day = day or time.strftime("%Y-%m-%d")
+        path = os.path.join(self.cfg.state_dir, "level.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": day + "T08:00:05", "event": "claim",
+                                 "level": claimed, "claimed": claimed},
+                                ensure_ascii=False) + "\n")
+
+    def test_ledger_claim_blocks_duplicate_today(self):
+        # state 被别的线程旧快照覆盖丢了 level10 字段，台账里今天领过 → 不重复领
+        self._seed_level(110)
+        self._seed_claim(110)
+        out, sent = self._run()
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("今天已经领过", out["why"])
+
+    def test_claimed_tier_recovered_from_ledger(self):
+        # 台账说已领到 110（昨天领的），现在 112 级 → 下次 120，今天不发
+        self._seed_level(112)
+        self._seed_claim(110, day="2026-01-01")
+        out, sent = self._run()
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("120", out["why"])
+
+
+class TestTaskGroup(unittest.TestCase):
+    """任务级目标群：乱斗必须在「百级群」里（用户 2026-11-28）。"""
+
+    def test_string_and_dict_forms(self):
+        self.assertEqual(scheduler._task_group(None, {"group": "百级群"}),
+                         (["百级群"], "百级群"))
+        self.assertEqual(scheduler._task_group(None, {"group": {"name": "百级群", "match": "百级"}}),
+                         (["百级"], "百级群"))
+        self.assertEqual(scheduler._task_group(None, {"name": "x"}), ([], ""))
+        self.assertEqual(scheduler._task_group(None, None), ([], ""))
+
+    def test_group_task_verifies_that_group_and_switches(self):
+        d = tempfile.mkdtemp(prefix="grp_")
+        try:
+            path = os.path.join(d, "config.yaml")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(LEVEL10_YAML)
+            cfg = Config.load(path)
+            task = next(t for t in cfg.tasks if t["name"] == "luandou_a")
+            seen = []
+
+            def fake_verify(cfg_, crops, needles=None):
+                seen.append(needles)
+                if len(seen) == 1:
+                    raise safety.GuardError("不在百级群")
+                return {"matched": "百级群", "title_text": "部落常驻百级群"}
+
+            with mock.patch.object(scheduler.capture, "capture", return_value=object()), \
+                 mock.patch.object(scheduler.capture, "title_crops", return_value=[object()]), \
+                 mock.patch("wxmacro.scheduler.safety.verify_target", side_effect=fake_verify), \
+                 mock.patch.object(scheduler.act, "switch_chat") as sw, \
+                 mock.patch.object(scheduler, "_record_switch"):
+                token = scheduler._task_group_ctx.set(task)
+                try:
+                    info, _ = scheduler._ensure_chat(cfg, object())
+                finally:
+                    scheduler._task_group_ctx.reset(token)
+            self.assertEqual(seen, [["百级群"], ["百级群"]])
+            sw.assert_called_once()
+            self.assertEqual(sw.call_args[0][2], "百级群")   # 按百级群切，不是默认群
+            self.assertEqual(info["matched"], "百级群")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_no_group_keeps_whitelist(self):
+        # 没配 group 的任务：needles 为空，_ensure_chat 仍走白名单（行为不变）
+        self.assertEqual(scheduler._task_group(None, None), ([], ""))
+        self.assertEqual(scheduler._task_group(None, {"name": "daguai"}), ([], ""))
+
+
+class TestLuandouPriority(unittest.TestCase):
+    """19:00 起乱斗优先，其他任务让路；散场（halt）后自动恢复（用户 2026-11-28）。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ldpri_")
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(LEVEL10_YAML)
+        self.cfg = Config.load(path)
+        self.state = safety.State(self.cfg)
+        now = datetime.now()
+        self.window = "%s-%s" % ((now - timedelta(minutes=1)).strftime("%H:%M"),
+                                (now + timedelta(minutes=30)).strftime("%H:%M"))
+        for t in self.cfg.tasks:
+            if t["name"] == "luandou_a":
+                t["window"] = [self.window]
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_other_tasks_blocked_in_window(self):
+        why = scheduler._luandou_priority_block(self.cfg, self.state, "daguai")
+        self.assertTrue(why and "乱斗优先" in why)
+
+    def test_luandou_tasks_not_blocked(self):
+        self.assertIsNone(scheduler._luandou_priority_block(self.cfg, self.state, "luandou_a"))
+        self.assertIsNone(scheduler._luandou_priority_block(self.cfg, self.state, "luandou_signup"))
+
+    def test_halt_resumes_other_tasks(self):
+        self.state.data["luandou"] = {"day": time.strftime("%Y-%m-%d"), "halt": "没有进行中的乱斗"}
+        self.assertIsNone(scheduler._luandou_priority_block(self.cfg, self.state, "daguai"))
+
+
+class TestLevel10AndLuandouConfig(unittest.TestCase):
+    """真实 config.yaml：十级奖励 08:00 读台账，乱斗报名 13:00 且限百级群。"""
+
+    @classmethod
+    def setUpClass(cls):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cls.cfg = Config.load(os.path.join(root, "config.yaml"))
+
+    def _task(self, name):
+        return next(t for t in self.cfg.tasks if t["name"] == name)
+
+    def test_level10_daily_0800_with_routine(self):
+        t = self._task("daily_level10")
+        self.assertIs(t.get("enabled"), True)
+        # 2026-12-01：让开 08:00 的六界应援，错到 08:03（仍在该任务宽限内）
+        self.assertEqual(t["at"], ["08:03"])
+        self.assertEqual(t.get("routine"), "level10")
+
+    def test_luandou_signup_1300_in_baiji_group(self):
+        t = self._task("luandou_signup")
+        self.assertEqual(t["at"], ["13:00"])
+        self.assertEqual(scheduler._task_group(self.cfg, t)[0], ["百级群"])
+
+    def test_luandou_skills_group_and_window(self):
+        t = self._task("luandou_a")
+        self.assertEqual(t["window"], ["19:00-19:30"])
+        self.assertEqual(scheduler._task_group(self.cfg, t)[0], ["百级群"])
+
+    def test_zhengba_five_minute_rhythm(self):
+        """用户 2026-11-28：单数点每 5 分钟发四个技能，到 :50 停。"""
+        t = self._task("zhengba_a")
+        self.assertEqual(int(t["interval_sec"]), 300)   # 5 分钟一轮（技能 cd 长度）
+        self.assertEqual(self.cfg.zhengba.get("skills"), ["a", "q", "w", "e"])
+        # 2026-11-29 用户放开：fire_on 不配置 = 不设白名单，三台都真发技能
+        self.assertIsNone(self.cfg.zhengba.get("fire_on"))
+        spans = t["window"]
+        self.assertEqual(len(spans), 7, "09/11/13/15/17/19/21 七个单数点窗口")
+        for span in spans:
+            start, end = span.split("-")
+            h0, m0 = [int(x) for x in start.split(":")]
+            h1, m1 = [int(x) for x in end.split(":")]
+            self.assertEqual(h0, h1, "窗口不跨小时：%s" % span)
+            self.assertEqual(m0, 0, "整点开打：%s" % span)
+            self.assertEqual(m1, 50, "单数点 50 分结束：%s" % span)
+            self.assertEqual(h0 % 2, 1, "只在单数点开打：%s" % span)
+            # 09:00 / 09:05 / … / 09:45 共 10 轮，:50 已出窗（窗口左闭右开）
+            self.assertEqual((m1 - m0) * 60 // int(t["interval_sec"]), 10)
+
+
+class TestWindowsConfigZhengbaWatchOnly(unittest.TestCase):
+    """windows/config.yaml 争霸策略。2026-11-29 用户放开：VM 也真发技能
+    （不配 fire_on = 不设白名单），保留间隔与技能断言防误改。"""
+
+    def test_windows_fire_on_unset_means_firing(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cfg = Config.load(os.path.join(root, "windows", "config.yaml"))
+        self.assertIsNone(cfg.zhengba.get("fire_on"))  # 没配 = 全员进攻
+        t = next(x for x in cfg.tasks if x["name"] == "zhengba_a")
+        self.assertEqual(int(t["interval_sec"]), 300)
+        self.assertEqual(cfg.zhengba.get("skills"), ["a", "q", "w", "e"])
+
+
+class TestQueryFallbackBlocks(unittest.TestCase):
+    """只读查询无 @ 锚点兜底（2026-11-30 灵植园读不出修复）。"""
+
+    def _line(self, text, x, w=0.2):
+        return scheduler.ocr.Line(text, 0.9, x, 0.0, w, 0.02)
+
+    def test_long_panel_without_anchor_is_recovered(self):
+        # 长面板把自己的 @龙霸天 顶出可视区：_sky_blocks 切出 0 块
+        lines = [
+            self._line("灵植园等级：Lv.2", 0.10),
+            self._line("土地：6/24", 0.10),
+            self._line("【聚灵草】已成熟，可收获", 0.11),
+            self._line("【聚灵草】已成熟，可收获", 0.11),
+        ]
+        self.assertEqual(scheduler._sky_blocks(lines), [])
+        blocks = scheduler._fallback_query_blocks(lines, lines)
+        self.assertEqual(len(blocks), 1)
+        blob = blocks[0]
+        self.assertIn("土地:6/24", blob)   # ocr.normalize 统一半角冒号
+        st = scheduler._garden_page_state(blob)
+        self.assertEqual(st["mature"], 2)
+
+    def test_right_side_bubble_splits_blocks(self):
+        # 右侧自己发的气泡隔断，不能把前后两块面板拼成一块
+        lines = [
+            self._line("【聚灵草】已成熟，可收获", 0.10),
+            self._line("我的灵植园#2", 0.75),
+            self._line("灵植园经验：100/2000", 0.10),
+        ]
+        blocks = scheduler._fallback_query_blocks(lines, lines)
+        self.assertEqual(len(blocks), 2)
+        self.assertIn("已成熟", blocks[0])
+        self.assertNotIn("已成熟", blocks[1])
+
+    def test_empty_tail_returns_no_blocks(self):
+        self.assertEqual(scheduler._fallback_query_blocks([], []), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

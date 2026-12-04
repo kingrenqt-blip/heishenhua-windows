@@ -5268,6 +5268,31 @@ JIUZHOU_CMD = {
     "siege": "九州攻城#a",
 }
 
+# 九州州郡顺序，与游戏「全服九州战场」里的序号 1~9 一一对应（2026-12-04 实测）。
+# 群里指挥/用户发「九州#5」时按这张表映射成州名，再发「前往#冀州」赶路。
+JIUZHOU_STATES = ("雍州", "徐州", "青州", "豫州", "冀州", "兖州",
+                  "梁州", "荆州", "扬州")
+_JIUZHOU_STATE_RE = "|".join(JIUZHOU_STATES)
+
+# 群里指路指令：只认非常明确的写法，避免把游戏播报误当成指令——
+#   · 数字形式必须带「九州#」/「打#」/「攻#」等前缀（「全服九州战场」榜单里的
+#     「5冀州」没有 # 前缀，不会命中）；
+#   · 州名形式必须带「打/攻/去/集火/集合/目标」前缀（状态里的「赶往【兖州】」、
+#     说明文字「可前往雍州攻城」都不含这些动词前缀，不会命中）；
+#   · 机器人自己发的是「九州进攻#a」「前往#雍州」，不含上述模式，不会把自己的
+#     指令又读回来覆盖目标。
+RE_JIUZHOU_TARGET_NO = re.compile(r"(?:九州|打|攻|去|集火|集合|目标)\s*#\s*(\d{1,2})")
+RE_JIUZHOU_TARGET_NAME = re.compile(
+    r"(?:打|攻|去|集火|集合|目标)\s*#?\s*(%s)" % _JIUZHOU_STATE_RE)
+
+# 「我的九州」回复里的当前位置：赶往【X】/ 你在X / 位置:【X】。
+RE_JIUZHOU_LOC = re.compile(r"[雍徐青豫冀兖梁荆扬]州")
+
+# 重伤/阵亡：游戏回「你已重伤，请【前往#州名】前往其他州复活」，原地再发
+# 「九州进攻」只会一直空刷，必须换州赶路才能复活。
+RE_JIUZHOU_DOWN = re.compile(
+    r"你已重伤|你已阵亡|前往其他州复活|状态[:：]\s*(?:阵亡|重伤)")
+
 # 乱斗（用户 2026-11-22）：技能跟世界boss/争霸同一套 a/q/w/e，每轮轮流各打一次。
 LUANDOU_SKILLS = ("a", "q", "w", "e")
 RE_LUANDOU_STOP = re.compile(
@@ -5532,6 +5557,96 @@ def parse_jiuzhou_mode(blob):
     return "attack"
 
 
+def parse_jiuzhou_target(text):
+    """从群聊文本里解析「九州#5」「打冀州」这类指路指令 → 州名；没有返回 None。
+
+    取文本里位置最靠后的一条匹配（OCR 可视区从上到下 = 从旧到新，最靠后即最新
+    一条指令），后发的指令覆盖先发的。详见 RE_JIUZHOU_TARGET_NO / _NAME 的注释。
+    """
+    b = ocr.normalize(text or "")
+    if not b:
+        return None
+    best = None  # (start_index, state)
+    for m in RE_JIUZHOU_TARGET_NO.finditer(b):
+        n = int(m.group(1))
+        if 1 <= n <= len(JIUZHOU_STATES):
+            best = (m.start(), JIUZHOU_STATES[n - 1])
+    for m in RE_JIUZHOU_TARGET_NAME.finditer(b):
+        best = (m.start(), m.group(1))
+    return best[1] if best else None
+
+
+def parse_jiuzhou_location(blob):
+    """「我的九州」回复 → (当前所在/赶往的州名, 是否仍在赶路)。读不到州返回 None。"""
+    b = ocr.normalize(blob or "")
+    traveling = ("赶往" in b) or ("预计到达" in b) or ("正在路上" in b)
+    m = RE_JIUZHOU_LOC.search(b)
+    return (m.group(0) if m else None, traveling)
+
+
+def _visible_chat_text(cfg, win):
+    """当前群可视区的 OCR 文本（被动读，不发指令）。任何异常都返回空串。"""
+    try:
+        return ocr.recognize(
+            capture.crop_ratio(capture.capture(win), cfg.region("messages"))) or ""
+    except Exception:
+        return ""
+
+
+def _jiuzhou_travel_to(cfg, win, scale, state, data, target, why=""):
+    """发「前往#<target>」赶路，轮询「我的九州」直到抵达或超时。返回是否抵达。
+
+    节流：45 秒内不重发同方向赶路（赶路 ETA 约 2 分钟，每 150s tick 重发会刷屏）。
+    轮询最多 90 秒；没抵达就交给下一 tick 继续等，不在赶路途中发进攻。
+    """
+    now = time.time()
+    if now - float(data.get("travel_at") or 0) < 45:
+        return False
+    cmd = "前往#%s" % target
+    sent = _send_plain(cfg, win, scale, cmd)
+    data["travel_at"] = now
+    state.save()
+    record(cfg, "jiuzhou", action="travel", target=target, why=why, ok=sent.get("ok"))
+    record_ledger(cfg, "jiuzhou", event="travel", target=target, why=why, ok=sent.get("ok"))
+    deadline = now + 90
+    while time.time() < deadline:
+        time.sleep(12)
+        blob = _query_reply(
+            cfg, win, scale, "我的九州",
+            accept=_jiuzhou_accept(cfg, probe=True), timeout=15, changed=False)
+        loc, traveling = parse_jiuzhou_location(blob)
+        if loc == target and not traveling:
+            return True
+        # 赶往目标中 / 还没读到位置 → 继续等；读到别的州说明被拒或路线没改，
+        # 也再等一轮看会不会刷新，超过 deadline 交给下一 tick。
+    return False
+
+
+def _jiuzhou_accept(cfg, probe=False):
+    """九州回执 accept：必须 @ 到我，或出现九州战斗的强信号词。
+
+    收紧前 accept 放过「气血」→ 把秘境遭遇战播报当成九州回复；放过「九州」→ 把
+    别人的「全服九州战场」榜单当成自己的回复。现在只认 @<本机昵称> 或 攻城伤害/
+    杀敌人数/阵亡次数/你已重伤/你已阵亡/九州进攻仅 这些强信号，秘境播报与他人
+    榜单一律拒收。
+    """
+    mention = "@" + counter_instance(cfg)
+    strong = ("攻城伤害", "杀敌人数", "阵亡次数", "你已重伤", "你已阵亡",
+              "九州进攻仅", "九州防守仅", "九州攻城仅")
+    if probe:
+        def _acc(b):
+            if mention and mention in b:
+                return True
+            return any(k in b for k in ("位置", "赶往", "九州战场", "个人今九州"))
+        return _acc
+
+    def _acc(b):
+        if mention and mention in b:
+            return True
+        return any(k in b for k in strong)
+    return _acc
+
+
 def _run_jiuzhou(cfg, win, scale, state, task=None):
     """九州战场（用户 2026-11-22：先查「我的九州」再决定攻/守）。
 
@@ -5539,6 +5654,11 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
     已占州郡的驻扎守军。当日首轮发「我的九州」判定 mode 存 state，之后复用；
     发送后若游戏回「本宗请用【九州防守】」，立刻切防守重发一次（误判自纠正，
     防整晚白打）。jiuzhou.mode 写死 attack / defend 可跳过探测。
+
+    2026-12-04 用户：群里指挥说去哪就去哪（如「九州#5」）。每轮先被动扫一遍群里
+    可见消息，解析到指路指令就改去那个州——发「前往#<州>」赶路，等「我的九州」
+    显示抵达后才发进攻；没抵达就这轮先不打，下轮继续。重伤/阵亡时游戏回「请前往
+    其他州复活」，也按目标州（没指令则用 jiuzhou.revive_state，默认雍州）赶路复活。
     """
     if state is None:
         return {"status": "failed", "why": "缺状态"}
@@ -5548,18 +5668,31 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
     data = state.data.setdefault("jiuzhou", {})
     if data.get("day") != day:
         data.update(day=day, mode=None, halt=None, probes=0,
-                    halt_day=None, halt_why=None)
+                    halt_day=None, halt_why=None, target=None, travel_at=0)
         state.save()
 
     if data.get("halt_day") == day:
         return {"status": "skipped",
                 "why": "今日九州已停：%s" % (data.get("halt_why") or "未开放")}
 
+    # 群里指路：被动扫一遍当前群可见消息，「九州#5」「打冀州」这类指令改目标州。
+    # 没有新指令就沿用 data.target（上次的目标），读不到也不强行赶路，保持原行为。
+    directive = parse_jiuzhou_target(_visible_chat_text(cfg, win))
+    if directive and directive != data.get("target"):
+        data["target"] = directive
+        data["travel_at"] = 0          # 换目标立即允许重发赶路
+        state.save()
+        record(cfg, "jiuzhou", action="target", target=directive)
+        record_ledger(cfg, "jiuzhou", event="target", target=directive)
+    target = data.get("target")
+    revive_state = sec.get("revive_state") or "雍州"
+
     mode = forced if forced in JIUZHOU_CMD else data.get("mode")
+    blob = None
     if mode not in JIUZHOU_CMD:
         blob = _query_reply(
             cfg, win, scale, "我的九州",
-            accept=lambda b: any(k in b for k in ("九州", "州", "气血", "杀敌", "攻城", "阵亡")),
+            accept=_jiuzhou_accept(cfg, probe=True),
             timeout=20, changed=False,
         )
         mode = parse_jiuzhou_mode(blob)
@@ -5571,14 +5704,36 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
                       blob=(blob or "")[:300])
 
     cmd = JIUZHOU_CMD[mode]
+
+    # 目标州：不在目标州就先「前往#<目标>」赶路，轮询到抵达才进攻；正在赶往目标
+    # 途中这轮先不打。读不到位置（OCR 失败）不贸然赶路，交给下面进攻回执判断。
+    if target:
+        if blob is None:
+            blob = _query_reply(
+                cfg, win, scale, "我的九州",
+                accept=_jiuzhou_accept(cfg, probe=True), timeout=15, changed=False)
+        loc, traveling = parse_jiuzhou_location(blob)
+        down = bool(blob) and RE_JIUZHOU_DOWN.search(ocr.normalize(blob))
+        if down:
+            if not _jiuzhou_travel_to(cfg, win, scale, state, data, target,
+                                      why="重伤复活"):
+                return {"status": "traveling", "target": target,
+                        "why": "你已重伤，正在前往#%s复活" % target}
+        elif loc and loc != target:
+            if not _jiuzhou_travel_to(cfg, win, scale, state, data, target,
+                                      why="转场至目标州"):
+                return {"status": "traveling", "target": target,
+                        "why": "正在前往#%s，抵达后再进攻" % target}
+        elif traveling and loc == target:
+            return {"status": "traveling", "target": target,
+                    "why": "正在赶往#%s，抵达后再进攻" % target}
+
     # 只认真正属于九州的回执：秘境镇魂之战/技能面板会同时刷屏，accept 放宽成
     # True 会把别人的战斗播报当成九州回复（2026-11-27 实测读到「我的技能」「镇魂
     # 之战胜利」），后面既判不了未开放，也把假回复记进台账。
     reply = _query_reply(
         cfg, win, scale, cmd,
-        accept=lambda b: ("九州" in b or "开放" in b
-                          or any(k in b for k in ("杀敌", "攻城", "阵亡", "气血"))),
-        timeout=15, attempts=1)
+        accept=_jiuzhou_accept(cfg), timeout=15, attempts=1)
 
     # 窗口内也回「仅周五 20:00~21:00 开放」→ 该号本周没资格，当日停手
     if reply and RE_JIUZHOU_CLOSED.search(ocr.normalize(reply)):
@@ -5590,6 +5745,18 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
                       reply=(reply or "")[:200])
         return {"status": "skipped", "command": cmd,
                 "why": "九州未开放（%s），今日不再发" % data["halt_why"]}
+
+    # 进攻回执显示重伤/阵亡 → 原地再发进攻只会空刷，按目标州（没指令则用
+    # jiuzhou.revive_state，默认雍州）赶路换州复活，下一轮再进攻。
+    if reply and RE_JIUZHOU_DOWN.search(ocr.normalize(reply)):
+        dst = target or revive_state
+        _jiuzhou_travel_to(cfg, win, scale, state, data, dst,
+                           why="进攻回执重伤，换州复活")
+        record_ledger(cfg, "jiuzhou", event="revive", target=dst,
+                      reply=(reply or "")[:200])
+        return {"status": "revived", "target": dst, "command": cmd,
+                "reply": (reply or "")[:120],
+                "why": "你已重伤/阵亡，已前往#%s复活" % dst}
 
     # 误判自纠正：游戏明确提示「请用【九州防守】/【九州攻城】」就立刻改发一次
     hinted = None
