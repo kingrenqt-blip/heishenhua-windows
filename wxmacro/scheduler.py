@@ -5585,10 +5585,15 @@ def parse_jiuzhou_location(blob):
 
 
 def _visible_chat_text(cfg, win):
-    """当前群可视区的 OCR 文本（被动读，不发指令）。任何异常都返回空串。"""
+    """当前群可视区的 OCR 文本（被动读，不发指令）。任何异常都返回空串。
+
+    注意 ocr.recognize 返回的是 Line 列表，不是字符串；必须逐行取 .text 再拼接，
+    否则把列表丢给 ocr.normalize 会在 unicodedata.normalize 处崩（2026-12-04 实测）。
+    """
     try:
-        return ocr.recognize(
-            capture.crop_ratio(capture.capture(win), cfg.region("messages"))) or ""
+        lines = ocr.recognize(
+            capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+        return "".join(getattr(l, "text", "") or "" for l in (lines or []))
     except Exception:
         return ""
 

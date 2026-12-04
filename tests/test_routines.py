@@ -4215,6 +4215,19 @@ class TestJiuzhouRoutine(unittest.TestCase):
             scheduler.parse_jiuzhou_location("位置:【雍州】"), ("雍州", False))
         self.assertEqual(scheduler.parse_jiuzhou_location(""), (None, False))
 
+    def test_visible_chat_text_joins_ocr_lines(self):
+        # ocr.recognize 返回的是 Line 列表，_visible_chat_text 必须拼成字符串；
+        # 旧实现直接返回列表，丢给 ocr.normalize 会在 unicodedata.normalize 崩。
+        lines = [scheduler.ocr.Line("九州#5", 0.9, 0, 0, 1, 1),
+                 scheduler.ocr.Line("打冀州", 0.9, 0, 0, 1, 1)]
+        with mock.patch.object(scheduler.ocr, "recognize", return_value=lines), \
+                mock.patch.object(scheduler.capture, "capture", return_value="img"), \
+                mock.patch.object(scheduler.capture, "crop_ratio", return_value="crop"):
+            text = scheduler._visible_chat_text(self.cfg, None)
+        self.assertIsInstance(text, str)
+        # 两条指令拼在一起，最新一条（打冀州）覆盖九州#5
+        self.assertEqual(scheduler.parse_jiuzhou_target(text), "冀州")
+
     def test_directive_travels_to_target_then_attacks(self):
         # 群里说「九州#5」→ 冀州；当前在兖州 → 应先「前往#冀州」再进攻
         seen = []
