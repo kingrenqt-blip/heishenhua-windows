@@ -2162,10 +2162,26 @@ class Mission:
         # 交差，不可再挑战」，没有「任务已完成」字样，单独识别；这是刚完成的
         # 新鲜信号，强制开闸交一次（否则之前因「没有可提交」闭着就漏交了）。
         trial_done = "试炼已过" in b
-        if trial_done or "任务已完成" in b or parse_task_progress(b):
+        # 采集类任务完成（如「采集阴阳阵砂×10（10/10）所需已采齐」）也要强制开闸，
+        # 否则之前因「没有可提交」闭闸后，采集完成永远交不了（2026-12-04 用户）。
+        prog = parse_task_progress(b)
+        if trial_done or "任务已完成" in b or prog:
             rs = self.realm_state()
-            if trial_done and time.time() > float(rs.get("trial_cooldown_until") or 0):
-                rs["no_pending_task"] = False  # 新鲜完成信号，强制开闸交一次
+            now = time.time()
+            fresh = False
+            if trial_done and now > float(rs.get("trial_cooldown_until") or 0):
+                fresh = True  # 新鲜完成信号，强制开闸交一次
+            if prog:
+                # 同一 (界域,地点,进度) 10 分钟内只强制开闸一次，防状态页常驻刷屏
+                loc = parse_location(b)
+                key = "%s|%s|%s/%s" % (self.current_realm(),
+                                       loc[1] if loc else "?", prog[0], prog[1])
+                prev = rs.get("gather_done") or {}
+                if prev.get("key") != key or now - float(prev.get("at", 0)) > 600:
+                    fresh = True
+                    rs["gather_done"] = {"key": key, "at": now}
+            if fresh:
+                rs["no_pending_task"] = False
             if not rs.get("no_pending_task"):
                 self._phase = "提交任务"
                 reply = self.send_wait("提交任务", accept=_accept_submit)
