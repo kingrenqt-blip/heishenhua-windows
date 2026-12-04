@@ -1326,43 +1326,35 @@ class TestGatherTaskHint(unittest.TestCase):
         self.assertIsNone(mission_mod.parse_task_travel_hint(
             N("地点:【妖神遗迹】(19)本地探索:3/3")))
 
-    def test_step_travels_along_route_not_direct_to_hint(self):
-        # 2026-12-04：采集任务也不能偏离攻略路线；19 的下一站是 20，
-        # 不能为了靠近 02 反向走 17，更不能直发目标 02。
+    def test_step_gather_hint_does_not_drive_travel(self):
+        # 2026-12-05 用户：采集提示不能抢跑赶路。未抵达目的地时交还主流程，
+        # 由攻略路线带着走（19 的下一站 20 由 _move 决定），不能直发目标 02。
         m = _mk_mission2()
         m._loc = ("妖神遗迹", 19)
         calls = []
+        m._move = lambda: calls.append("MOVE")
         m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or _gather_status()
         m._step()
-        self.assertIn("前往#20", calls)
-        self.assertNotIn("前往#17", calls)
-        self.assertNotIn("前往#02", calls)
-        self.assertNotIn("探索地点", calls)
+        self.assertIn("MOVE", calls)
+        self.assertFalse(any(c.startswith("前往#") for c in calls))
 
-    def test_gather_next_hop_along_route(self):
+    def test_hint_unexplored_location_still_explores(self):
+        # 2026-12-05 实测事故：青丘山 2/3 时接了采集任务，之后每轮都在赶路，
+        # 剩余 1 次探索永远补不上。现在提示未抵达时必须照常探索当前点。
         m = _mk_mission2()
-        m.route = [5, 6, 7, 8, 9]
-        self.assertEqual(m._gather_next_hop(8, 5), 9)     # 目标在身后也只走路线下一站
-        self.assertEqual(m._gather_next_hop(5, 8), 6)
-        self.assertEqual(m._gather_next_hop(7, 8), 8)     # 相邻就是目标本身
-        self.assertIsNone(m._gather_next_hop(9, 5))       # 路线走完，不交予采集直跳
-        self.assertIsNone(m._gather_next_hop(None, 8))
-        self.assertIsNone(m._gather_next_hop(8, 8))
-
-    def test_gather_next_hop_ignores_bfs_when_route_exists(self):
-        m = _mk_mission2()
-        m.route = [5, 6, 7, 8, 9]
-        rs = m.realm_state()
-        rs["edges"] = {5: [8], 8: [9]}
-        self.assertEqual(m._gather_next_hop(5, 8), 6)
-
-    def test_gather_next_hop_bfs_on_learned_map(self):
-        m = _mk_mission2()
-        m.route = []                                      # 没有攻略路线时用已学地图
-        rs = m.realm_state()
-        rs["edges"] = {8: [7], 7: [6], 6: [5]}
-        self.assertEqual(m._gather_next_hop(8, 5), 7)
-        self.assertIsNone(m._gather_next_hop(8, 99))
+        m._loc = ("青丘山", 1)
+        calls = []
+        m._explore = lambda: calls.append("EXPLORE")
+        m._move = lambda: calls.append("MOVE")
+        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or N(
+            "界域:九尾妖界 地点:【青丘山】(01)本地探索:2/3"
+            "【太白星君】采集天金砂×20（2/20）"
+            "提示：前往【九尾湖】（02），抵达后【搜索资源】"
+            "【提交任务】【放弃任务】【前往#编号】【探索地点】【秘境地图】【离开秘境】")
+        m._step()
+        self.assertIn("EXPLORE", calls)
+        self.assertNotIn("MOVE", calls)
+        self.assertFalse(any(c.startswith("前往#") for c in calls))
 
     def test_route_end_falls_back_to_main_flow_not_gather_target(self):
         m = _mk_mission2()
@@ -1375,35 +1367,30 @@ class TestGatherTaskHint(unittest.TestCase):
         self.assertIn("MOVE", calls)
         self.assertFalse(any(c.startswith("前往#") for c in calls))
 
-    def test_route_refusal_learns_map(self):
-        # 直发目标被「只能沿路线」拒 → 自动发「秘境地图」学相邻点，不再死撞同一编号
+    def test_no_route_hop_never_falls_back_to_direct_target(self):
+        # 2026-12-05 实测：月影谷04→千妖集09 无可用路线时必须交还主流程，
+        # 不能把 hop=None 回退成直发目标 09。
         m = _mk_mission2()
-        m.route = []
-        m._loc = ("七星台", 8)
+        m._route_degraded = True
+        m._loc = ("月影谷", 4)
         calls = []
-
-        def fake(text, timeout=15, accept=None, **kw):
-            calls.append(text)
-            if text.startswith("前往#"):
-                return N("❌ 只能沿路线前往下一站。当前【七星台】（08）")
-            if text == "秘境地图":
-                return N("秘境地图 当前 08【七星台】 可前往：07【紫微垣】 09【天枢台】")
-            return _gather_status("七星台", 8)
-
-        m.send_wait = fake
-        m._step()
-        self.assertIn("前往#02", calls)
-        self.assertIn("秘境地图", calls)
-        self.assertEqual(m.realm_state()["edges"].get(8), [7, 9])
+        m.send_wait = lambda text, **kw: calls.append(text) or ""
+        blob = N("界域:神界·九天神域 地点:【月影谷】(04)本地探索:3/3 "
+                 "【太白星君】采集阴阳阵砂×20（2/20） "
+                 "提示：前往【千妖集】（09），抵达后【搜索资源】 "
+                 "【提交任务】【放弃任务】【前往#编号】【探索地点】【秘境地图】【离开秘境】")
+        self.assertFalse(m._gather_task_step(blob))
+        self.assertEqual(calls, [])
 
     def test_hint_not_spammed_within_45s(self):
+        # 已在采集目的地时「搜索资源」45 秒内只发一次，提示常驻不刷屏。
         m = _mk_mission2()
-        m._loc = ("妖神遗迹", 19)
+        m._loc = ("九尾湖", 2)
         calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or _gather_status()
+        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or _gather_status("九尾湖", 2)
         m._step()
         m._step()
-        self.assertEqual(len([c for c in calls if c.startswith("前往#")]), 1)
+        self.assertEqual(len([c for c in calls if c == "搜索资源"]), 1)
 
     def test_step_searches_when_already_at_hint_place(self):
         m = _mk_mission2()

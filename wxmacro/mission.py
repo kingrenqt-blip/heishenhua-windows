@@ -2204,8 +2204,9 @@ class Mission:
         if "没有可提交" in b:
             self.realm_state()["no_pending_task"] = True
             return
-        # 采集任务的目的地提示（前往【X】（NN）后【搜索资源】）优先于普通探索换点，
-        # 否则任务材料永远采不到、提示一直挂在状态页上（2026-12-02）。
+        # 采集任务目的地提示：只在已抵达时发「搜索资源」；未抵达交还主流程，
+        # 由攻略路线带着走、每站照常探索（2026-12-05：旧版每轮抢跑赶路，
+        # 提示常驻期间沿途站点全不探索，一天跑不完一界）。
         if self._gather_task_step(b):
             return
         # 状态回复里也会常驻「发现超远距传送阵，【进入传送阵】」，
@@ -2362,19 +2363,25 @@ class Mission:
         return True
 
     def _gather_task_step(self, blob):
-        """按「提示：前往【X】（NN），抵达后【搜索资源】」完成采集任务。
+        """采集任务顺路完成：只在已抵达目的地时发「搜索资源」。
 
-        - 不在目的地：路线有效时发路线下一站，无路线时才朝目的地寻路；
-        - 已在目的地：发「搜索资源」；
-        - 45 秒内不重复发指令（提示在状态页常驻）；连续 4 次提示仍在就先放一边，
-          10 分钟内回正常探索/换点，避免在提示上死循环。
+        2026-12-05 用户：旧实现每轮抢跑发「前往#下一站」，主流程的探索/换点被
+        永久挤掉——沿途站点只赶路不探索（青丘山停在 2/3、18/19 一整天 0 次），
+        一天连一界都跑不完。现在不在目的地时直接交还主流程：按攻略路线走、
+        每站照常探索补满，端点折返，顺路就会经过采集目的地。
+        - 已在目的地：发「搜索资源」，45 秒内不重复（提示在状态页常驻）；
+          连续 4 次提示仍在就先放一边，10 分钟内回正常探索/换点。
         """
         hint = parse_task_travel_hint(blob)
         if not hint or "搜索资源" not in blob:
             return False
-        rs = self.realm_state()
         loc = parse_location(blob)
         here = loc[1] if loc else None
+        if here != hint["no"]:
+            # 还没抵达：不额外发「前往#N」，交还主流程按路线探索前进，
+            # 否则采集提示常驻期间沿途所有点都不会再探索。
+            return False
+        rs = self.realm_state()
         key = "%s|%s|%02d" % (self.current_realm(), hint["place"], hint["no"])
         st = rs.get("gather_hint") or {}
         if st.get("key") != key:
@@ -2393,40 +2400,9 @@ class Mission:
         st["tries"] = int(st.get("tries") or 0) + 1
         st["at"] = now
         self._save()
-        if here != hint["no"]:
-            # 2026-12-04：采集任务与普通探索使用同一条攻略路线，只取顺序下一站；
-            # 不为靠近目标反向走或走 BFS 捷径。路线走完/当前点不在路线时交还主流程，
-            # 禁止在这里直发目标编号。
-            hop = self._gather_next_hop(here, hint["no"])
-            if hop is None and self.route and not self._route_degraded:
-                return False
-            dest = hop if hop is not None else hint["no"]
-            self._phase = "采集任务：前往#%02d" % dest
-            self.log("采集任务提示：前往【%s】（%02d）后搜索资源，本跳前往#%02d"
-                     % (hint["place"], hint["no"], dest))
-            self._sleep(3)
-            b2 = self.send_wait("前往#%02d" % dest, accept=_accept_travel)
-            scheduler.request_worldboss_from_mission("采集任务前往#%02d 赶路" % dest)
-            if b2 and "只能沿路线" in b2:
-                # 被拒说明这一跳不相邻：补一次「秘境地图」把相邻点学进来；
-                # 攻略路线仍优先，后续路线降级时可用这些地图边寻路。
-                self.log("前往#%02d 被拒（只能沿路线走），查地图学路线" % dest, "warn")
-                bmap = self.send_wait("秘境地图", timeout=35, accept=_accept_map,
-                                      allow_stale=True)
-                if bmap and here is not None:
-                    edges = rs["edges"].setdefault(here, [])
-                    for num, _, _ in (parse_map(bmap) or []):
-                        if num != here and num not in edges:
-                            edges.append(num)
-                    self._save()
-                self._sleep(20)
-                return True
-            secs = parse_travel_secs(b2) if b2 else None
-            self._sleep(secs + 15 if secs else 300)
-        else:
-            self._phase = "采集任务：搜索资源"
-            self.log("已在【%s】，发送「搜索资源」采集任务材料" % hint["place"])
-            self.send_wait("搜索资源", accept=_accept_resource)
+        self._phase = "采集任务：搜索资源"
+        self.log("已在【%s】，发送「搜索资源」采集任务材料" % hint["place"])
+        self.send_wait("搜索资源", accept=_accept_resource)
         return True
 
     def _challenge_secret_trial(self, blob):
@@ -2934,46 +2910,6 @@ class Mission:
                 rs.setdefault("targets_done", []).append(target)
             self.log("镇魂#%d 挑战成功" % target, "win")
             self._save()
-
-    def _gather_next_hop(self, cur, target):
-        """去采集目的地的下一跳：游戏只允许沿路线走，不能直接跳到任意编号。
-
-        2026-12-04：采集任务也必须遵循攻略路线。route 有效时只返回顺序下一站，
-        不再按目标方向倒走，也不再用 BFS 抄近路；route 不存在或已降级时，才用
-        已学地图寻找目的地。
-        """
-        if cur is None or cur == target:
-            return None
-        if self.route and not self._route_degraded:
-            if cur not in self.route:
-                return None
-            idx = self.route.index(cur)
-            return self.route[idx + 1] if idx + 1 < len(self.route) else None
-        path = self._bfs_to(self.realm_state(), cur, target)
-        return path[0] if path else None
-
-    @staticmethod
-    def _bfs_to(rs, start, goal):
-        """在已学到的地图边里找 start→goal 的最短路径（不含起点），找不到返回 None。"""
-        edges = rs.get("edges") or {}
-        q = deque([start])
-        parent = {start: None}
-        while q:
-            node = q.popleft()
-            if node == goal:
-                break
-            for nb in edges.get(node, []):
-                if nb not in parent:
-                    parent[nb] = node
-                    q.append(nb)
-        if goal not in parent:
-            return None
-        path = []
-        node = goal
-        while node != start:
-            path.append(node)
-            node = parent[node]
-        return path[::-1]
 
     def _route_next(self):
         """攻略路线：按当前方向去下一站；到端点就折返，保证每个点都会再经过。
