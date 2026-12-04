@@ -1193,11 +1193,25 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(scheduler._hehuan_summons(self.state, day), 1)
 
     def test_hehuan_summon_quota_exhausted_halts_day(self):
-        out, _ = self._run("hehuan_mozhu", query_replies=(
-            "今日合欢魔主召唤次数已用尽(上限5次)",
-        ))
+        # 游戏明确回今日次数用尽：先对齐共享台账，再校准到 cap 并回写共享库，
+        # 不能只写 halt 导致控制台/其他入口仍显示旧次数。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 3}
+        rows = [{"instance": "龙霸天徒弟king", "task": "hehuan", "value": 4, "cap": 5}]
+        with mock.patch.object(scheduler, "counter_instance", return_value="龙霸天徒弟king"), \
+             mock.patch.object(scheduler.ledgerdb, "counters", return_value=rows), \
+             mock.patch.object(scheduler, "_sync_counter") as sync, \
+             mock.patch.object(scheduler, "record_ledger") as ledger:
+            out, _ = self._run("hehuan_mozhu", query_replies=(
+                "@龙霸天徒弟king ❌ ⚠️今日合欢魔主召唤次数已用尽（上限5次），请明日0点重置后再来！",
+            ))
         self.assertEqual(out["status"], "skipped")
-        self.assertEqual(self.state.data.get("hehuan_halt"), datetime.now().strftime("%Y-%m-%d"))
+        self.assertIn("5/5", out["why"])
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)
+        self.assertEqual(self.state.data.get("hehuan_halt"), day)
+        sync.assert_any_call(self.cfg, self.state, name="hehuan_mozhu")
+        self.assertTrue(any(c.kwargs.get("event") == "exhausted"
+                            for c in ledger.call_args_list))
         out2, sent2 = self._run("hehuan_mozhu", query_replies=())
         self.assertEqual(out2["status"], "skipped")
         self.assertIn("用尽", out2["why"])

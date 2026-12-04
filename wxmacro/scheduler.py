@@ -4638,8 +4638,19 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                 continue  # 未满额才当场重召一次；下一轮开头会检查空回执预算
             if not alive and _hehuan_refused(blob):
                 if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
+                    # 游戏明确告知当日额度耗尽：先读本地/共享台账，再以游戏回执
+                    # 校准到 cap 并回写共享库；不能只写 halt，留下旧的 3/5、4/5。
+                    have = max(cap, _hehuan_recorded_summons(cfg, state, today))
+                    state.data["hehuan_day"] = {"date": today, "summons": have}
                     state.data["hehuan_halt"] = today
                     state.save()
+                    record_ledger(cfg, "hehuan", event="exhausted", date=today,
+                                  summons=have, cap=cap, source="game_reply",
+                                  blob=(blob or "")[:200])
+                    _sync_counter(cfg, state, name="hehuan_mozhu")
+                    return {"status": "skipped",
+                            "why": "游戏回执今日召唤次数已用尽，台账已校准 %d/%d，当天停止"
+                                   % (have, cap)}
                 return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
             if not alive and not _hehuan_summon_succeeded(blob):
                 return {"status": "skipped",
