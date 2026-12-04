@@ -1795,6 +1795,17 @@ def parse_boss_hit(blob):
     return None
 
 
+WORLDBOSS_REPLY_HINTS = ("世界boss", "boss累计伤害", "boss生命", "每日魔王", "群内boss战")
+
+
+def _is_worldboss_attack_reply(blob):
+    """只收世界 BOSS 战报/拒回；采集、称号和其他战斗播报一律排除。"""
+    compact = ocr.normalize(blob or "")
+    if not compact or "轮回boss" in compact:
+        return False
+    return parse_boss_not_in_group(compact) or any(k in compact for k in WORLDBOSS_REPLY_HINTS)
+
+
 def parse_boss_not_in_group(blob):
     """攻击 boss#a/q/w/e 的回复 → True 表示「本群没有召唤 boss」。
 
@@ -2046,13 +2057,44 @@ REPLY_PARSERS = {
 RE_SKY_ANCHOR = re.compile(r"^[@＠]\S{0,5}$")
 
 
-def _last_sky_block(lines):
+def _reply_mentions(cfg):
+    """本机账号的 @ 称呼；未配置时保持旧行为，不按归属剔除。"""
+    raw = getattr(cfg, "raw", None) or {}
+    mission = raw.get("mission", {}) or {}
+    values = mission.get("reply_mentions") or ()
+    if isinstance(values, str):
+        values = (values,)
+    return tuple(str(v).strip() for v in values if str(v).strip())
+
+
+def _anchor_owned(anchor, mentions=None):
+    """回复锚点是否属于本机账号；@8 这类 OCR 糊字按旧逻辑保留。"""
+    if not mentions:
+        return True
+    text = ocr.normalize(anchor or "").strip()
+    for name in mentions:
+        want = ocr.normalize(name)
+        if not want.startswith("@"):
+            want = "@" + want
+        if text == want:
+            return True
+        # 实测本机中文称呼后会粘 OCR 噪声（@龙霸天x / @龙霸天9），不能误判别人；
+        # 后缀仍带中文才可能是「@龙霸天徒弟」这类完整他人昵称。
+        if (text.startswith(want) and re.search(r"[\u4e00-\u9fff]", want)
+                and not re.search(r"[\u4e00-\u9fff]", text[len(want):])):
+            return True
+    # 明确写出中文姓名的才是其他玩家；@8/@8ky 等无法辨认的不误杀。
+    return not re.search(r"[\u4e00-\u9fff]", text)
+
+
+def _last_sky_block(lines, mentions=None):
     """最后一个 @ 开头短行（游戏回复头）及其后连续的左侧文本；遇到下一行 @ 或右侧气泡截断。
 
     OCR 常把「@sky」读成「@8」「@8ky」之类，所以只认 @/＠ 开头的短行做锚点，
     不锚定具体字符。玩家气泡靠右（x 大），不会被当成回复头。
     """
     idxs = [i for i, l in enumerate(lines) if RE_SKY_ANCHOR.match(ocr.normalize(l.text.strip()))]
+    idxs = [i for i in idxs if _anchor_owned(lines[i].text, mentions)]
     if not idxs:
         return ""
     i = idxs[-1]
@@ -2378,6 +2420,7 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
     """
     if _stopped():
         return ""
+    mentions = _reply_mentions(cfg)
     # 「发指令+读回复」是一个原子事务：锁住防止其他任务线程在中间插进别的指令，
     # 否则读到的回复可能是别人那条的。RLock 可重入，routine 里的连续查询各自加锁。
     with act.SEND_LOCK:
@@ -2391,7 +2434,7 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
             pre = _last_sky_block(pre_lines)
             # changed=True：记下发送前已有的全部块，之后只认「不在其中」的新块，
             # 避免上一轮迟到的回复/旧面板被当成这次查询结果。
-            pre_blocks = _sky_blocks(pre_lines) if changed else []
+            pre_blocks = _sky_blocks(pre_lines, mentions=mentions) if changed else []
             for _ in range(2):
                 try:
                     _guard_chat(cfg, win)
@@ -2415,7 +2458,8 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
                 if changed:
                     # 扫描所有新增块（刷屏时目标回复不一定是最后一块）。
                     # _sky_blocks 定义在后面，运行时解析，这里可安全调用。
-                    candidates = [b for b in _sky_blocks(lines) if b and b not in pre_blocks]
+                    candidates = [b for b in _sky_blocks(lines, mentions=mentions)
+                                  if b and b not in pre_blocks]
                 else:
                     # changed=False（我的阵营/六界应援/争霸技能/六界榜单这类只读
                     # 查询）：旧逻辑只读「最后一块」，且发完只等 1 秒。群里一刷屏
@@ -2426,7 +2470,8 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
                     # 既不会被别人后来的播报挤掉，也不会把上一条旧面板当结果。
                     cut = _own_cmd_index(lines, text)
                     tail = lines[cut + 1:] if cut is not None else lines
-                    candidates = _sky_blocks(tail) if cut is not None else [_last_sky_block(lines)]
+                    candidates = (_sky_blocks(tail, mentions=mentions) if cut is not None
+                                  else [_last_sky_block(lines, mentions=mentions)])
                     # 2026-11-30：长面板把 @ 锚点顶出可视区时 _sky_blocks 切出 0 块，
                     # 兜底见 _fallback_query_blocks；仅 changed=False 只读查询启用。
                     if not [b for b in candidates if b]:
@@ -3254,7 +3299,7 @@ def _capture_lines(cfg, win):
 def _pre_sky_block(cfg, win):
     """连发前记下最后一条回复，连发后据此只收新增的回复块。"""
     try:
-        return _last_sky_block(_capture_lines(cfg, win))
+        return _last_sky_block(_capture_lines(cfg, win), mentions=_reply_mentions(cfg))
     except Exception:
         return ""
 
@@ -3282,7 +3327,7 @@ def _own_cmd_index(lines, text):
     return fallback
 
 
-def _sky_blocks(lines):
+def _sky_blocks(lines, mentions=None):
     """把消息区切成 @ 锚点开头的回复块（_last_sky_block 的多块版本）。"""
     idxs = [i for i, l in enumerate(lines) if RE_SKY_ANCHOR.match(ocr.normalize(l.text.strip()))]
     if not idxs:
@@ -3298,7 +3343,8 @@ def _sky_blocks(lines):
             if parts and "@" in l.text:
                 break
             parts.append(l.text)
-        blocks.append("".join(ocr.normalize(t) for t in parts))
+        if _anchor_owned(lines[i].text, mentions):
+            blocks.append("".join(ocr.normalize(t) for t in parts))
     return blocks
 
 
@@ -3325,11 +3371,12 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
     """
     if settle:
         time.sleep(settle)
+    mentions = _reply_mentions(cfg)
     deadline = time.time() + max(0.0, timeout)
     want = max(1, int(want))
     while True:
         try:
-            blocks = _sky_blocks(_capture_lines(cfg, win))
+            blocks = _sky_blocks(_capture_lines(cfg, win), mentions=mentions)
         except Exception:
             return ""
         new = []
@@ -6453,6 +6500,24 @@ def _is_daguai_summon_reply(blob):
     return any(k in compact for k in ("怪物档案", "普攻", "boss#a", "凶兽", "拦住了你的去路"))
 
 
+def _is_daguai_summon_result(blob):
+    """打怪召唤只收怪物档案/副本拒回，排除采集与世界 BOSS 消息。"""
+    compact = ocr.normalize(blob or "")
+    if parse_boss_not_in_group(compact) or any(k in compact for k in WORLDBOSS_REPLY_HINTS):
+        return False
+    return (any(k in compact for k in ("怪物档案", "凶兽", "拦住了你的去路", "已有怪"))
+            or ("请先发送" in compact and "副本" in compact))
+
+
+def _is_daguai_attack_reply(blob):
+    """打怪技能只收自己的怪物战果；世界 BOSS 战报/拒回不混入台账。"""
+    compact = ocr.normalize(blob or "")
+    if parse_boss_not_in_group(compact) or any(k in compact for k in WORLDBOSS_REPLY_HINTS):
+        return False
+    return "今日打怪" in compact or (
+        "被击败" in compact and ("经验" in compact or "金币" in compact))
+
+
 def _run_daguai(cfg, win, scale, state, task=None):
     """打怪冒险：发「打怪」召唤怪 → 按共用冷却池连发 boss#a/q/w/e 打怪。
 
@@ -6561,7 +6626,8 @@ def _run_daguai(cfg, win, scale, state, task=None):
     # 1) 发「打怪」并读回复，确认怪已召唤出来
     pre = _pre_sky_block(cfg, win)
     summon = _send_plain(cfg, win, scale, "打怪", wait=1.5)
-    blob = _collect_burst_replies(cfg, win, pre, want=1, settle=1.0, timeout=6.0)
+    blob = _collect_burst_replies(cfg, win, pre, want=1, settle=1.0, timeout=6.0,
+                                  accept=_is_daguai_summon_result)
     summoned = _is_daguai_summon_reply(blob)
     record(cfg, "daguai_summon", ok=bool(summon.get("ok")), summoned=summoned,
            raw=(blob or "")[:200])
@@ -6584,7 +6650,8 @@ def _run_daguai(cfg, win, scale, state, task=None):
     cmds = ["boss#" + k for k in order]
     pre2 = _pre_sky_block(cfg, win)
     sends = _burst_send(cfg, win, scale, cmds)
-    hit_blob = _collect_burst_replies(cfg, win, pre2, want=len(cmds))
+    hit_blob = _collect_burst_replies(cfg, win, pre2, want=len(cmds),
+                                      accept=_is_daguai_attack_reply)
     _mark_worldboss_skill_cd(state, cfg, order, now=now)
     cd_board = _apply_worldboss_skill_board(state, cfg, hit_blob, now=now)
     sent_cmds = [s["command"] for s in sends if s["ok"]]
@@ -6683,7 +6750,8 @@ def _run_worldboss(cfg, win, scale, state):
         cmds = ["boss#" + k for k in order]
         pre = _pre_sky_block(cfg, win)
         sends = _burst_send(cfg, win, scale, cmds)
-        blob = _collect_burst_replies(cfg, win, pre, want=len(cmds))
+        blob = _collect_burst_replies(cfg, win, pre, want=len(cmds),
+                                      accept=_is_worldboss_attack_reply)
         not_in_group = parse_boss_not_in_group(blob or "")
         # 「需在召唤它的群内战斗」表示技能根本没放出来，不能写入共用冷却池；
         # 否则当轮召唤成功后，e/w/q 仍会被本地兜底 CD 错误锁住。
@@ -7390,9 +7458,15 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                 record_ledger(cfg, task["log_to"], event="reply", task=name, command=text,
                               blob=blob, parsed=reply.get("parsed"), shot=shot)
 
+    parsed = (reply or {}).get("parsed")
+    reply_confirmed = bool(parsed) and (
+        not isinstance(parsed, dict)
+        or any(bool(v) or isinstance(v, (int, float)) for v in parsed.values())
+    )
     return {
         "task": name,
-        "status": "sent" if result.get("ok") else "sent-unconfirmed",
+        # 输入框 OCR 可能漏读，但有效业务面板已解析成功就证明指令已执行。
+        "status": "sent" if result.get("ok") or reply_confirmed else "sent-unconfirmed",
         "command": text,
         "verified": typed["verified"],
         "confirm": result,

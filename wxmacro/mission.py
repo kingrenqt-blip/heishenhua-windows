@@ -233,6 +233,12 @@ def _accept_submit(b):
     状态页样貌的不算（页脚带【提交任务】会误命中）。"""
     if _is_status_page(b):
         return False
+    submit_hint = any(k in b for k in (
+        "任务完成", "没有可提交", "提交任务", "提交物品", "上交", "材料不足", "奖励"))
+    battle_hint = any(k in b for k in (
+        "造成", "点伤害", "敌方剩余", "战斗胜利", "你击败了", "倒下了", "镇魂之战", "反击"))
+    if battle_hint and not submit_hint:
+        return False
     return any(k in b for k in ("任务", "提交", "奖励", "获得", "不足", "物品", "上交"))
 
 
@@ -2932,11 +2938,15 @@ class Mission:
             self._travel_tries = 0
         if self._travel_tries >= 3:
             self.log("前往#%d 连续 %d 次未成行，路线降级为地图选点" % (nxt, self._travel_tries), "warn")
+            # 降级从下一轮看地图开始；本轮仍要发送，计数清零避免进程内永久自锁。
             self._route_degraded = True
-            return
+            self._travel_tries = 0
+            self._travel_target = None
         self._sleep(3)  # 机器人刚发完上一条回复，缓一下再发，避免下一条指令被吞
         self._phase = "前往 #%d" % nxt
         b = self.send_wait("前往#%02d" % nxt, accept=_accept_travel)
+        if b:
+            self._travel_tries = 0
         # 赶路一般要 3~6 分钟，路上查状态只会刷屏；按预计到达时间睡过去再回来。
         # 2026-11-23：这段空等用来插一轮世界boss（只置标志，走调度器后台线程，
         # 与秘境共用发送锁串行；若 boss 正在跑则去重跳过，不会并发两轮）。

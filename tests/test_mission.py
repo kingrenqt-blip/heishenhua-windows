@@ -484,6 +484,28 @@ class TestRouteLoop(unittest.TestCase):
         m._seed_counts()                                # 同一天不重复查
         self.assertEqual(calls, [])
 
+    def test_route_degrade_never_locks_travel(self):
+        # 2026-12-05：旧逻辑达到阈值时在发送前 return，且计数只增不减，之后永远不再前往。
+        m, calls = self._m(2)
+        for _ in range(4):
+            m._move()
+        self.assertEqual(calls.count("前往#06"), 4)
+        self.assertTrue(m._route_degraded)
+        self.assertEqual(m._travel_tries, 0)
+
+        calls.clear()
+
+        def fake(text, timeout=15, accept=None, **kw):
+            calls.append(text)
+            if text == "秘境地图":
+                return N("06【下一站】距离1 1分00秒")
+            return ""
+
+        m.send_wait = fake
+        m._move()
+        self.assertIn("秘境地图", calls)
+        self.assertIn("前往#06", calls)
+
 
 class TestFleeBigKillTask(unittest.TestCase):
     """2026-12-04 用户：超过 5 只怪的秘境任务直接秘境逃跑放弃。"""
@@ -574,6 +596,16 @@ class TestAcceptTravel(unittest.TestCase):
 
     def test_reject_unrelated(self):
         self.assertFalse(_accept_travel(N("界域:太古龙界地点:【青龙台】(06)本地探索:3/3")))
+
+
+class TestAcceptSubmit(unittest.TestCase):
+    def test_reject_battle_report_with_reward_words(self):
+        battle = N("@龙霸天x【伏魔掌】造成570375点伤害!暴击!获得经验")
+        self.assertFalse(mission_mod._accept_submit(battle))
+
+    def test_accept_real_submit_result(self):
+        self.assertTrue(mission_mod._accept_submit(N("任务完成，获得奖励：金币×1000")))
+        self.assertTrue(mission_mod._accept_submit(N("没有可提交的秘境任务")))
 
 
 def _today_blob(counts):

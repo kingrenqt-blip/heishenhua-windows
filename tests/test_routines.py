@@ -1627,6 +1627,7 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.state.save()
         replies = iter(query_replies)
         self.bursts = []
+        self.collect_accepts = []
 
         def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
                              changed=True, attempts=2, **kw):
@@ -1642,6 +1643,10 @@ class TestWorldbossRoutine(unittest.TestCase):
             self.bursts.append(list(commands))
             return [{"command": c, "ok": True, "verified": True} for c in commands]
 
+        def fake_collect(*args, **kwargs):
+            self.collect_accepts.append(kwargs.get("accept"))
+            return burst_blob
+
         with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
              mock.patch("wxmacro.scheduler.safety.verify_target",
                         return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
@@ -1649,8 +1654,7 @@ class TestWorldbossRoutine(unittest.TestCase):
              mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
              mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
              mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
-             mock.patch.object(scheduler, "_collect_burst_replies",
-                               return_value=burst_blob), \
+             mock.patch.object(scheduler, "_collect_burst_replies", side_effect=fake_collect), \
              mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
             return scheduler.execute_task(self.cfg, self.state, task, True)
 
@@ -1750,6 +1754,14 @@ class TestWorldbossRoutine(unittest.TestCase):
         out = self._run(wb=wb, burst_blob=BOSS_NOT_IN_GROUP_BLOB)
         self.assertNotEqual(out["status"], "skipped")
         self.assertIsNone(self.state.data["worldboss"].get("dead_at"))
+
+    def test_attack_uses_worldboss_specific_reply_filter(self):
+        self._run(wb=self._alive_state(ticks=1))
+        self.assertIs(self.collect_accepts[-1], scheduler._is_worldboss_attack_reply)
+        self.assertFalse(scheduler._is_worldboss_attack_reply("任务灵材已采齐，发送【提交任务】"))
+        self.assertFalse(scheduler._is_worldboss_attack_reply("已拥有称号[12]，佩戴#称号名称"))
+        self.assertTrue(scheduler._is_worldboss_attack_reply(BOSS_HIT_BLOB))
+        self.assertTrue(scheduler._is_worldboss_attack_reply(BOSS_NOT_IN_GROUP_BLOB))
 
     def test_all_skills_silent_reprobes(self):
         # 连发后一条回复都没读到（boss 可能已死/刷屏顶掉）→ 不判死，转查询重探
@@ -1937,6 +1949,7 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
                       "w", encoding="utf-8") as fh:
                 json.dump(pool, fh)
         self.plains, self.bursts = [], []
+        self.collect_accepts = []
 
         def fake_send_plain(cfg, win, scale, text, wait=1.5):
             self.plains.append(text)
@@ -1950,6 +1963,7 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
             # 第1次=结束双修回执，第2次=进副本回执；进副本被拦触发自愈时
             # 第3/4次=补指令与重进的回执；层数被拒抬层重试时第3次=仍被拒、
             # 第4次=通过；之后=召唤回复、技能回复。
+            self.collect_accepts.append(accept)
             collect_calls[0] += 1
             n = collect_calls[0]
             if n == 1:
@@ -1993,6 +2007,16 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         pool = scheduler._shared_skill_pool(self.cfg)
         for k in ("e", "w", "q"):
             self.assertGreater(pool.get(k, 0), now)
+
+    def test_summon_and_attack_use_independent_reply_filters(self):
+        self._run()
+        self.assertIs(self.collect_accepts[2], scheduler._is_daguai_summon_result)
+        self.assertIs(self.collect_accepts[3], scheduler._is_daguai_attack_reply)
+        self.assertFalse(scheduler._is_daguai_summon_result("发现一片灵材，发送【搜索资源】"))
+        self.assertFalse(scheduler._is_daguai_attack_reply(BOSS_NOT_IN_GROUP_BLOB))
+        self.assertFalse(scheduler._is_daguai_attack_reply(BOSS_HIT_BLOB))
+        self.assertTrue(scheduler._is_daguai_attack_reply(
+            "龙骨守卫被击败！经验+6136000 金币+650000 今日打怪8/8"))
 
     def test_cooling_skills_skipped_but_a_always_fired(self):
         now = time.time()
@@ -3442,6 +3466,40 @@ class TestZhengbaRoutine(unittest.TestCase):
         self.assertNotIn("蓝可乐", blob)
 
 
+class TestOwnedBurstReplies(unittest.TestCase):
+    """连发回执只收本机账号的块，再叠加任务专属关键词过滤。"""
+
+    class _L:
+        def __init__(self, text, x=0, w=10):
+            self.text, self.x, self.w = text, x, w
+
+    def test_worldboss_drops_other_players_and_unrelated_panels(self):
+        cfg = mock.Mock()
+        cfg.raw = {"mission": {"reply_mentions": ["@龙霸天"]}}
+        lines = [
+            self._L("@落琛"), self._L("任务灵材已采齐，发送【提交任务】"),
+            self._L("@丙戌黄钟"), self._L("已拥有称号[12]，发送佩戴#称号名称"),
+            self._L("@龙霸天x"), self._L(BOSS_HIT_BLOB),
+        ]
+        with mock.patch.object(scheduler, "_capture_lines", return_value=lines):
+            blob = scheduler._collect_burst_replies(
+                cfg, None, "", want=1, settle=0, timeout=0,
+                accept=scheduler._is_worldboss_attack_reply)
+        self.assertIn("boss累计伤害", blob)
+        self.assertNotIn("落琛", blob)
+        self.assertNotIn("称号", blob)
+
+    def test_ocr_unknown_anchor_keeps_legacy_acceptance(self):
+        cfg = mock.Mock()
+        cfg.raw = {"mission": {"reply_mentions": ["@龙霸天"]}}
+        lines = [self._L("@8"), self._L(BOSS_HIT_BLOB)]
+        with mock.patch.object(scheduler, "_capture_lines", return_value=lines):
+            blob = scheduler._collect_burst_replies(
+                cfg, None, "", want=1, settle=0, timeout=0,
+                accept=scheduler._is_worldboss_attack_reply)
+        self.assertIn("boss累计伤害", blob)
+
+
 class TestPaiweiRoutine(unittest.TestCase):
     """排位挑战：只挑战战力低于我的；定榜/读不出战力时不动；每场最多5刀、每天最多5人。"""
 
@@ -3624,6 +3682,37 @@ class TestLedger(unittest.TestCase):
         self.assertEqual(row["event"], "reply")
         self.assertEqual(row["parsed"][0]["price_wan"], 322)
 
+    def test_valid_parsed_reply_confirms_despite_composer_ocr_miss(self):
+        yaml_with_scan = YAML + "  - {name: wealth_confirmed, command: 财富, interval_sec: 3600, " \
+            "record_reply: true, reply_wait_sec: 0, parse_reply: wealth}\n"
+        cfg_path = os.path.join(self.dir, "cfg-wealth.yaml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(yaml_with_scan)
+        cfg = Config.load(cfg_path)
+        state = safety.State(cfg)
+        task = next(t for t in cfg.tasks if t["name"] == "wealth_confirmed")
+
+        class FakeLine:
+            def __init__(self, text, x=0.1, w=100):
+                self.text, self.x, self.w = text, x, w
+
+        lines = [FakeLine("财富"), FakeLine("======我的财富====== 金币:16,006,803 钻石:139 轮回石:0/1")]
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "x", "title_text": "x"}), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler.act, "type_into_composer",
+                               return_value={"verified": "ocr"}), \
+             mock.patch.object(scheduler.act, "confirm_sent", return_value={"ok": False}), \
+             mock.patch.object(scheduler.ocr, "recognize", return_value=lines), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            out = scheduler.execute_task(cfg, state, task, True)
+        self.assertEqual(out["status"], "sent")
+        self.assertFalse(out["confirm"]["ok"])
+        self.assertEqual(out["reply"]["parsed"]["金币"], 16006803)
+
 
 class TestQueryReplyNoChange(unittest.TestCase):
     """重复查询回复与上一条完全相同时：changed=False 直接读最后一块，changed=True 超时空串。"""
@@ -3717,6 +3806,44 @@ class TestQueryReplyScansAllNewBlocks(unittest.TestCase):
         post = pre + [self._L("@龙霸天"), self._L("x【神威斩】造成311250点伤害!")]
         out = self._run(pre, post, accept=lambda b: "钻石" in b and "闪避" in b, timeout=1)
         self.assertEqual(out, "")
+
+
+class TestQueryReplyOwnership(unittest.TestCase):
+    """明确 @ 其他玩家的块既不能吃下，也不能重置当前群的沉默计时。"""
+
+    class _L:
+        def __init__(self, text, x=0, w=10):
+            self.text, self.x, self.w = text, x, w
+
+    def _run(self, anchor):
+        cfg = type("C", (), {"region": staticmethod(lambda name: (0, 0, 1.0, 1.0))})()
+        cfg.raw = {"mission": {"reply_mentions": ["@龙霸天"]}}
+        post = [self._L(anchor), self._L("等级：105"), self._L("钻石：100")]
+        sequence = iter([[], post])
+        with mock.patch.object(scheduler.capture, "capture", return_value=object()), \
+             mock.patch.object(scheduler.capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.safety.verify_target", return_value={}), \
+             mock.patch.object(scheduler.ocr, "recognize",
+                               side_effect=lambda img: next(sequence, post)), \
+             mock.patch.object(scheduler.act, "type_into_composer"), \
+             mock.patch.object(scheduler.act, "confirm_sent"), \
+             mock.patch.object(scheduler, "_note_group_reply") as noted, \
+             mock.patch.object(scheduler, "_note_group_silent", return_value=False), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            out = scheduler._query_reply(
+                cfg, None, None, "角色", accept=lambda b: "等级" in b,
+                timeout=0.1, attempts=1)
+        return out, noted
+
+    def test_other_player_does_not_reset_group_silence(self):
+        out, noted = self._run("@好运气")
+        self.assertEqual(out, "")
+        noted.assert_not_called()
+
+    def test_own_reply_resets_group_silence(self):
+        out, noted = self._run("@龙霸天")
+        self.assertIn("等级:105", out)
+        noted.assert_called_once()
 
 
 class TestGuardChat(unittest.TestCase):
