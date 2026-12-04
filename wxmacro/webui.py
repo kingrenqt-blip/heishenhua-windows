@@ -2216,8 +2216,6 @@ class Control:
             # 新一轮记下当前停止 epoch：之前那次停止不会挡住这次启动
             stop_epoch = scheduler.current_stop_epoch(self.cfg)
             state = safety.State(self.cfg)
-            # 副本/双修状态机据此识别秘境仍在运行；仅共享内存快照，不写进 state.json。
-            state.mission = self.mission
             state.data.pop("sched_error", None)
             state.save()
             self.sched_thread = threading.Thread(
@@ -2432,7 +2430,6 @@ class Control:
 
     def run_task(self, name, execute):
         state = safety.State(self.cfg)
-        state.mission = self.mission
         task = scheduler.find_effective(self.cfg, state, name)
         if task is None:
             return None
