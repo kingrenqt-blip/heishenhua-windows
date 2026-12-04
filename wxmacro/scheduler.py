@@ -5628,27 +5628,29 @@ def _jiuzhou_travel_to(cfg, win, scale, state, data, target, why=""):
 
 
 def _jiuzhou_accept(cfg, probe=False):
-    """九州回执 accept：必须 @ 到我，或出现九州战斗的强信号词。
+    """九州回执 accept：只认真正属于九州的回执。
 
-    收紧前 accept 放过「气血」→ 把秘境遭遇战播报当成九州回复；放过「九州」→ 把
-    别人的「全服九州战场」榜单当成自己的回复。现在只认 @<本机昵称> 或 攻城伤害/
-    杀敌人数/阵亡次数/你已重伤/你已阵亡/九州进攻仅 这些强信号，秘境播报与他人
-    榜单一律拒收。
+    仅 @ 到我还不够——秘境赶路/遭遇战播报也都 @ 本机（2026-12-04 实测攻击回执被
+    「秘境移动中 万妖古域…」顶替），会让重伤检测失效。所以：
+      · probe：必须 @ 我 且 含 九州/位置/赶往/九州战场/个人今九州；
+      · attack：含 攻城伤害/杀敌人数/阵亡次数/你已重伤/你已阵亡/九州进攻仅/九州
+        防守/九州攻城 等强信号，或（@ 我 且 含「九州」）。
+    秘境播报（@ 我但无九州信号）、他人全服榜单（@ 别人，含九州但非 @ 我）一律拒收。
     """
     mention = "@" + counter_instance(cfg)
     strong = ("攻城伤害", "杀敌人数", "阵亡次数", "你已重伤", "你已阵亡",
-              "九州进攻仅", "九州防守仅", "九州攻城仅")
+              "九州进攻仅", "九州防守仅", "九州攻城仅", "九州防守", "九州攻城")
     if probe:
         def _acc(b):
-            if mention and mention in b:
-                return True
-            return any(k in b for k in ("位置", "赶往", "九州战场", "个人今九州"))
+            if not (mention and mention in b):
+                return False
+            return any(k in b for k in ("九州", "位置", "赶往", "九州战场", "个人今九州"))
         return _acc
 
     def _acc(b):
-        if mention and mention in b:
+        if any(k in b for k in strong):
             return True
-        return any(k in b for k in strong)
+        return bool(mention) and mention in b and "九州" in b
     return _acc
 
 

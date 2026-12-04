@@ -4228,6 +4228,17 @@ class TestJiuzhouRoutine(unittest.TestCase):
         # 两条指令拼在一起，最新一条（打冀州）覆盖九州#5
         self.assertEqual(scheduler.parse_jiuzhou_target(text), "冀州")
 
+    def test_accept_rejects_mijing_and_other_player(self):
+        # 攻击回执只认真正的九州回复，不收秘境播报/他人榜单（否则重伤检测失效）
+        acc = scheduler._jiuzhou_accept(self.cfg, probe=False)
+        self.assertTrue(acc("@龙霸天你对【兖州】使出伏魔掌,攻城伤害493499"))
+        self.assertTrue(acc("@龙霸天 你已重伤，请前往其他州复活"))
+        self.assertTrue(acc("九州进攻仅周五20:00~21:00开放"))
+        # 秘境赶路播报也 @ 本机，但无九州强信号 → 拒收
+        self.assertFalse(acc("@龙霸天秘境移动中万妖古域 预计到达21:00"))
+        # 他人的全服榜单（@ 别人）→ 拒收
+        self.assertFalse(acc("@日月亘 全服九州战场 1雍州 5冀州"))
+
     def test_directive_travels_to_target_then_attacks(self):
         # 群里说「九州#5」→ 冀州；当前在兖州 → 应先「前往#冀州」再进攻
         seen = []
