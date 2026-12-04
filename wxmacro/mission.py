@@ -42,7 +42,7 @@ SAFE_RE = re.compile(
     r"^(秘境|技能|状态|回血|骑乘#1|探索地点|搜索资源|进入传送阵|放弃传送阵|提交任务|提交物品|接受任务|秘境试炼"
     r"|离开秘境|秘境地图|秘境返程|今日秘境(?:收益|\s*#?\s*[神佛道巫妖龙]界)"
     r"|前往#\d{1,2}|进入秘境#[神佛道巫妖龙太古尾九]{1,6}界"
-    r"|挑战镇魂#\d{1,2}|秘境#[aqwe]|升级阵法#\d{1,2})$"
+    r"|挑战镇魂#\d{1,2}|秘境#[aqwe]|秘境逃跑|升级阵法#\d{1,2})$"
 )
 
 # 秘境战斗与世界boss同款：a=神威斩(无CD) q=天帝之怒 w=神恩浩荡 e=天道裁决，
@@ -675,6 +675,22 @@ def parse_task_progress(b):
 
 
 RE_TASK_PROGRESS = re.compile(r"任务进度[:：]\s*(\d{1,4})\s*/\s*(\d{1,4})")
+
+# 2026-12-04 用户：超过 5 只怪的秘境击杀任务不做，直接发【秘境逃跑】放弃。
+FLEE_KILL_TOTAL = 5
+RE_BATTLE_CTX = ("造成", "敌方", "战斗", "遭遇", "倒下了", "守关")
+
+
+def parse_big_kill_progress(b):
+    """战斗回执里「任务进度 a/b」且 b>5、还没打完 → (a,b)，否则 None。"""
+    s = b or ""
+    if not any(k in s for k in RE_BATTLE_CTX):
+        return None
+    m = RE_TASK_PROGRESS.search(s)
+    if not m:
+        return None
+    a, t = int(m.group(1)), int(m.group(2))
+    return (a, t) if a < t and t > FLEE_KILL_TOTAL else None
 
 
 def parse_task_progress_any(b):
@@ -2090,6 +2106,11 @@ class Mission:
                 self._switch_realm(actual, "状态回复显示实际界域")
                 return
             self.log("实际界域 %s 不在配置 %r，按用户手动游玩处理" % (actual, self.realm_order), "warn")
+        # 2026-12-04 用户：超过 5 只怪的秘境任务直接逃跑放弃，不再连战打满
+        big = parse_big_kill_progress(b)
+        if big:
+            self._flee_big_kill_task(big)
+            return
         if ("战斗进行中" in b or "秘境战斗未结束" in b
                 or ("遭遇" in b and "敌方" in b)):
             # 2026-12-02 用户：状态页明确「战斗进行中，【秘境#a/q/w/e】」时，
@@ -2572,6 +2593,20 @@ class Mission:
                     "（冷却到 %s）" % time.strftime("%H:%M", time.localtime(until))
                     if until else ""))
 
+    def _flee_big_kill_task(self, prog):
+        """击杀任务超过 5 只：按用户 2026-12-04 规则直接秘境逃跑放弃。"""
+        last = float(self.data.get("flee_kill_at") or 0)
+        self.log("任务进度 %d/%d（需击杀 %d 只，超过 %d 只），按用户规则发「秘境逃跑」"
+                 % (prog[0], prog[1], prog[1], FLEE_KILL_TOTAL), "warn")
+        if time.time() - last > 30:      # 逃生失败时别每轮刷屏
+            self.data["flee_kill_at"] = time.time()
+            self._save()
+            try:
+                self.send_wait("秘境逃跑", accept=_accept_any)
+            except Exception as exc:
+                self.log("发送「秘境逃跑」失败：%s" % exc, "warn")
+        self._sleep(5)
+
     def fight(self, max_hits=12):
         # 用户 2026-11-26：摘星楼进行中，秘境不发技能（摘星/秘境/世界boss 同一组
         # 技能共用冷却），等摘星收工（阵亡回血打完本层）再打，避免抢冷却白等。
@@ -2642,6 +2677,10 @@ class Mission:
             # 2026-12-01 用户：「秘境战斗未结束。发送【秘境#a/q/w/e】出手」= 战斗还在
             # 继续，要接着放技能：不计 miss、不静默、不退出，直接进入下一击。
             # 仍在 for range(max_hits) 内，不会无限刷。
+            big = parse_big_kill_progress(b)
+            if big:
+                self._flee_big_kill_task(big)
+                return "fled"
             if "秘境战斗未结束" in b or "请先完成秘境" in b:
                 continue
             if _battle_dead(b):
