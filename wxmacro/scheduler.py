@@ -4778,14 +4778,14 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
     if kind == "xp_card":
         # 双倍经验卡补货（用户 2026-11-27 改）：查「状态」剩余时长，低于阈值
         # （默认 24h）或没卡时，一次买 10 张（金币购买#22*10，50万/张共500万），
-        # 买完立刻发「双倍经验卡*10」把 10 张用掉。剩余充足不动；状态读不出
+        # 买完立刻发「使用#双倍经验卡*10」把 10 张用掉。剩余充足不动；状态读不出
         # 绝不买（防误花金币）；每天最多补一次，买过记 state 防重复。
         # 指令/阈值都可配：xp_card.buy_cmd / use_cmd / threshold_hours。
         if state is None:
             return {"status": "failed", "why": "缺状态"}
         sec = cfg.raw.get("xp_card") or {}
         buy_cmd = str(sec.get("buy_cmd") or "金币购买#22*10")
-        use_cmd = str(sec.get("use_cmd") or "双倍经验卡*10")
+        use_cmd = str(sec.get("use_cmd") or "使用#双倍经验卡*10")
         try:
             threshold_min = max(0, int(float(sec.get("threshold_hours", 24))) * 60)
         except (TypeError, ValueError):
