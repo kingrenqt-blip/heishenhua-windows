@@ -2526,6 +2526,14 @@ class Mission:
         scheduler._apply_shared_skill_board(self.cfg, b)
         return scheduler.parse_skill_board(b)
 
+    def _skill_ready_or_all(self):
+        """「技能」面板读不出时四个技能都按可尝试处理。
+
+        用户 2026-12-04：面板 OCR 残缺/「技能」无回复时不能只剩 a 能发，
+        q/w/e 也要能出手；真在冷却的由共用池挡住，放空的会写回池子。
+        """
+        return self._skill_ready() or {k: True for k in SKILL_ORDER}
+
     def _hp_now(self):
         """查一次「状态」拿 (当前血量, 上限)；读不出返回 None。"""
         b = self.send_wait("状态", accept=_accept_hp)
@@ -2588,7 +2596,7 @@ class Mission:
         # 血量低先回血（回血有冷却，一场战斗最多试一次）
         self._maybe_heal()
         # 面板是静态数值，开局查一次即可；放空的技能本场不再放
-        ready = self._skill_ready()
+        ready = self._skill_ready_or_all()
         # 跨战斗冷却走秘境+世界boss共用池（用户 2026-11-25）：技能放空
         # （CD 中不回复）后写进共用池，下一场战斗与世界boss都避开它。
         for _ in range(max_hits):
@@ -2600,7 +2608,7 @@ class Mission:
             # 2026-12-02 用户：打完四个技能就发「技能」看冷却，好了继续放；
             # 不要用过一次 q/w/e 就整场再也不放。
             if skill_uses >= 4:
-                ready = self._skill_ready()
+                ready = self._skill_ready_or_all()
                 skill_uses = 0
             now = time.time()
             shared_ready, _ = scheduler._shared_skills_ready(
@@ -2648,7 +2656,7 @@ class Mission:
                 if prog and prog[0] < prog[1] and ("遭遇" in b or "敌方气血" in b):
                     self.log("任务进度 %d/%d 未完成，立刻继续打下一只" % prog)
                     misses = 0
-                    ready = self._skill_ready()   # 打下一只前先刷新冷却
+                    ready = self._skill_ready_or_all()   # 打下一只前先刷新冷却
                     skill_uses = 0
                     continue
                 return "won"
