@@ -27,7 +27,6 @@ from wxmacro.mission import (
     gain_summary,
     has_win,
     parse_explores,
-    parse_explores_cap,
     parse_gain,
     parse_location,
     parse_map,
@@ -66,7 +65,7 @@ class TestParseExplores(unittest.TestCase):
         self.assertEqual(parse_explores(N("本地探索：1/3")), 1)
 
     def test_four_per_location(self):
-        # 2026-11-22 用户：每个地点最多探索 4 次，分母不能被写死成 /3
+        # 分母仅表示游戏面板显示；2026-12-05 起换点门槛固定为 3 次。
         self.assertEqual(parse_explores(N("本地探索：3/4")), 3)
         self.assertEqual(parse_explores(N("本地探索：4/4")), 4)
 
@@ -322,6 +321,7 @@ def _mk_mission(loc):
 
     m = Mission(Cfg())
     m._loc = ("某地", loc)
+    m._explores = 3  # 直接测路线时视为当前点已完成强制探索
     return m
 
 
@@ -758,6 +758,7 @@ class TestRealmSwitch(unittest.TestCase):
     def test_move_all_done_leaves(self):
         m = _mk_mission2()
         m._loc = ("某地", 4)  # 路线最后一个点
+        m._explores = 3
         m.send_wait = lambda text, timeout=15, accept=None, **kw: _today_blob(
             [(i, 3) for i in range(1, 21)])
         left = []
@@ -769,6 +770,7 @@ class TestRealmSwitch(unittest.TestCase):
         # 赶路 5 分钟起步，别在路上频繁发秘境（用户 2026-11-20）
         m = _mk_mission2()
         m._loc = ("某地", 3)
+        m._explores = 3
         sleeps = []
         m._sleep = lambda s: sleeps.append(s)
         m.send_wait = lambda text, timeout=15, accept=None, **kw: N("正在路上")
@@ -781,6 +783,7 @@ class TestRealmSwitch(unittest.TestCase):
     def test_move_sleeps_eta_plus_slack(self):
         m = _mk_mission2()
         m._loc = ("某地", 3)
+        m._explores = 3
         sleeps = []
         m._sleep = lambda s: sleeps.append(s)
         m.send_wait = lambda text, timeout=15, accept=None, **kw: N(
@@ -2451,28 +2454,43 @@ class TestTrialChallenge(unittest.TestCase):
 
 
 class TestSkipSecretTrial(unittest.TestCase):
-    TRIAL = N(
-        "界域:神界地点:【龙门】(02)本地探索:3/3"
-        "新任务:通过秘境试炼(可接)【接受任务】")
+    """旧版不接试炼时可直接换点；现在必须交还主流程强制检查 3 次。"""
 
-    def _run(self, times=1):
+    @staticmethod
+    def _trial(n):
+        return N("界域:神界地点:【龙门】(02)本地探索:%d/3"
+                 "新任务:通过秘境试炼(可接)【接受任务】" % n)
+
+    def test_explore_offer_never_moves_directly(self):
         m = _mk_mission2()
         m._loc = ("龙门", 2)
         calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or self.TRIAL
-        for _ in range(times):
-            m._explore()
-        return m, calls
-
-    def test_trial_not_accepted_and_moves_to_next_point(self):
-        _, calls = self._run()
+        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or self._trial(3)
+        m._explore()
         self.assertNotIn("接受任务", calls)
-        self.assertIn("前往#06", calls)  # ROUTE 里 2 的下一个点
+        self.assertNotIn("前往#06", calls)
 
-    def test_dedup_prevents_repeated_travel(self):
-        _, calls = self._run(times=2)
-        self.assertEqual(calls.count("前往#06"), 1)
-        self.assertEqual(calls.count("探索地点"), 2)
+    def test_status_below_three_explores_instead_of_moving(self):
+        m = _mk_mission2()
+        m.accept_all_tasks = False
+        calls = []
+        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or self._trial(2)
+        m._explore = lambda: calls.append("EXPLORE")
+        m._move = lambda: calls.append("MOVE")
+        m._step()
+        self.assertIn("EXPLORE", calls)
+        self.assertNotIn("MOVE", calls)
+
+    def test_status_three_can_move(self):
+        m = _mk_mission2()
+        m.accept_all_tasks = False
+        calls = []
+        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or self._trial(3)
+        m._explore = lambda: calls.append("EXPLORE")
+        m._move = lambda: calls.append("MOVE")
+        m._step()
+        self.assertNotIn("EXPLORE", calls)
+        self.assertIn("MOVE", calls)
 
 
 class TestSkipKillTask(unittest.TestCase):
@@ -2546,9 +2564,9 @@ class TestSkipKillTask(unittest.TestCase):
 
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.yaml")
         raw = Config.load(path).raw.get("mission") or {}
-        # 2026-11-22 23:4x：所有任务都接、每点最多探索 4 次
+        # 2026-12-05：所有任务都接、每点固定探索 3 次
         self.assertIs(raw.get("accept_all_tasks"), True)
-        self.assertEqual(raw.get("max_explores_per_location"), 4)
+        self.assertEqual(raw.get("max_explores_per_location"), 3)
         self.assertEqual(raw.get("kill_task_accept_max"), 9999)
         self.assertIs(raw.get("kill_task_unknown_skip"), False)
         self.assertIs(raw.get("zhenfa_check"), True)
@@ -2601,143 +2619,79 @@ class TestAcceptAllTasks(unittest.TestCase):
         self.assertEqual(calls.count("接受任务"), 1)
 
 
-class TestMaxExploresFour(unittest.TestCase):
-    """2026-11-22 用户：秘境每个地点最多探索 4 次。"""
+class TestRequiredExploresThree(unittest.TestCase):
+    """2026-12-05：每点固定探索 3 次；探尽回执等效已完成 3 次。"""
 
-    def _m(self, n):
+    def _status(self, value, loc=1):
         m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【龙门】(01)本地探索:%d/4" % n)
+        blob = N("界域:神界地点:【某地】(01)本地探索:%s" % value)
+        if loc != 1:
+            blob = N("界域:神界地点:【某地】(0%d)本地探索:%s" % (loc, value))
         calls = []
         m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or blob
+        m._explore = lambda: calls.append("EXPLORE")
+        m._move = lambda: calls.append("MOVE")
         return m, calls
 
-    def test_three_still_explores(self):
-        m, calls = self._m(3)
-        m._step()
-        self.assertIn("探索地点", calls)
+    def test_zero_one_two_must_keep_exploring(self):
+        for n in (0, 1, 2):
+            with self.subTest(n=n):
+                m, calls = self._status("%d/3" % n)
+                m._step()
+                self.assertEqual(calls.count("EXPLORE"), 1)
+                self.assertNotIn("MOVE", calls)
+                self.assertFalse(any(c.startswith("前往#") for c in calls))
 
-    def test_four_moves_on(self):
-        m, calls = self._m(4)
+    def test_three_moves_even_when_denominator_is_four(self):
+        m, calls = self._status("3/4")
+        m.max_explores = 4  # 旧配置/内存值也不能再把门槛抬到 4
         m._step()
-        self.assertNotIn("探索地点", calls)
+        self.assertNotIn("EXPLORE", calls)
+        self.assertEqual(calls.count("MOVE"), 1)
+
+    def test_three_without_denominator_moves(self):
+        m, calls = self._status("3", loc=8)
+        m._step()
+        self.assertNotIn("EXPLORE", calls)
+        self.assertEqual(calls.count("MOVE"), 1)
+
+    def test_limit_is_always_three(self):
+        m = _mk_mission2()
+        m.max_explores = 4
+        self.assertEqual(m._explore_limit(), 3)
+
+    def test_move_gate_rejects_below_three_and_unknown(self):
+        for n in (0, 1, 2, None):
+            with self.subTest(n=n):
+                m = _mk_mission2()
+                m._loc = ("龙门", 1)
+                m._explores = n
+                calls = []
+                m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or ""
+                m._move()
+                self.assertFalse(any(c.startswith("前往#") for c in calls))
+                self.assertNotIn("秘境地图", calls)
+
+    def test_move_gate_allows_three(self):
+        m = _mk_mission2()
+        m._loc = ("龙门", 1)
+        m._explores = 3
+        calls = []
+        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or ""
+        with mock.patch("wxmacro.mission.scheduler.request_worldboss_from_mission"):
+            m._move()
         self.assertIn("前往#02", calls)
 
-
-class TestAdaptiveExploreLimit(unittest.TestCase):
-    """2026-11-23：游戏每点实际上限以状态回复分母为准，配置只是期望上限。
-
-    配置 max_explores_per_location=4 但游戏只给 3 次（回复「本地探索:3/3」）时，
-    探索数到 3 就该前往下一地点；否则 n=3 永远 <4，原地反复「探索地点」卡死。
-    """
-
-    def test_parse_cap_from_denominator(self):
-        self.assertEqual(parse_explores_cap(N("本地探索:3/3")), 3)
-        self.assertEqual(parse_explores_cap(N("本地探索:1/4")), 4)
-        self.assertIsNone(parse_explores_cap(N("本地探索:3")))
-
-    def test_limit_is_min_of_config_and_game_cap(self):
+    def test_move_gate_treats_exhausted_as_three(self):
         m = _mk_mission2()
-        m.max_explores = 4
-        m._game_explore_cap = None
-        self.assertEqual(m._explore_limit(), 4)      # 没学到分母 → 用配置
-        m._game_explore_cap = 3
-        self.assertEqual(m._explore_limit(), 3)      # 游戏只给 3 → 按 3
-        m._game_explore_cap = 5
-        self.assertEqual(m._explore_limit(), 4)      # 游戏给 5、配置 4 → 按 4
-
-    def test_three_of_three_moves_on_with_config_four(self):
-        """核心回归：配 4、状态 3/3 → 学到分母 3 → 换地点，不再探索。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【龙门】(01)本地探索:3/3")
+        m._loc = ("龙门", 1)
+        m._explores = 2
+        m.realm_state()["exhausted"] = {"1": time.strftime("%Y-%m-%d")}
         calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or blob
-        m._step()
-        self.assertEqual(m._game_explore_cap, 3)
-        self.assertNotIn("探索地点", calls)
+        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or ""
+        with mock.patch("wxmacro.mission.scheduler.request_worldboss_from_mission"):
+            m._move()
         self.assertIn("前往#02", calls)
-
-    def test_two_of_three_still_explores_with_config_four(self):
-        """探索数未到实际上限（2/3）时正常继续探索。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【龙门】(01)本地探索:2/3")
-        calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or blob
-        m._step()
-        self.assertEqual(m._game_explore_cap, 3)
-        self.assertIn("探索地点", calls)
-
-    def test_four_of_four_moves_on(self):
-        """游戏真给到 4/4（配置也是 4）→ 到上限换地点。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【龙门】(01)本地探索:4/4")
-        calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or blob
-        m._step()
-        self.assertEqual(m._game_explore_cap, 4)
-        self.assertNotIn("探索地点", calls)
-        self.assertIn("前往#02", calls)
-
-    def test_no_denominator_falls_back_to_config(self):
-        """回复没有分母时退回配置值（旧行为，兼容异常 OCR）。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【龙门】(01)本地探索:1")
-        calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or blob
-        m._step()
-        self.assertIsNone(m._game_explore_cap)
-        self.assertEqual(m._explore_limit(), 4)
-
-    def test_route_8_moves_to_4_when_three_of_three(self):
-        """2026-11-24：地点 8 探索满 3 次必须按路线前往 4。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【幽冥渡】(08)本地探索:3/3")
-        calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or blob
-        m._step()
-        self.assertEqual(m._game_explore_cap, 3)
-        self.assertNotIn("探索地点", calls)
-        self.assertIn("前往#04", calls)
-
-    def test_route_falls_back_to_three_without_denominator(self):
-        """分母 OCR 失败时，路线模式按实测 3 次前进，不再原地刷探索。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【幽冥渡】(08)本地探索:3")
-        calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or blob
-        m._step()
-        self.assertIsNone(m._game_explore_cap)
-        self.assertEqual(m._move_limit(), 3)
-        self.assertNotIn("探索地点", calls)
-        self.assertIn("前往#04", calls)
-
-    def test_explore_reply_also_learns_cap(self):
-        """探索回复里带 3/3 时先把分母记下来，换地点由下一轮状态统一判定。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        blob = N("界域:神界地点:【幽冥渡】(08)本地探索:3/3")
-        calls = []
-        m.send_wait = lambda text, timeout=15, accept=None, **kw: calls.append(text) or (
-            blob if text == "探索地点" else "")
-        m._explore()
-        self.assertEqual(m._game_explore_cap, 3)
-        self.assertNotIn("前往#04", calls)
-
-    def test_explore_cap_persists_across_restart(self):
-        """学到的分母写进 mission.json，重启后仍按 3 次换地点。"""
-        m = _mk_mission2()
-        m.max_explores = 4
-        m._remember_explore_cap(3)
-        m._save()
-        m2 = Mission(m.cfg)
-        self.assertEqual(m2._game_explore_cap, 3)
-        self.assertEqual(m2._explore_limit(), 3)
 
 
 class TestExhaustedLocation(unittest.TestCase):

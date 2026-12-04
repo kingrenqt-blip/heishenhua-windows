@@ -973,31 +973,29 @@ class TestWindowsPackage(unittest.TestCase):
             self.assertIn("if not self.targets_only:", src, root)
 
 
-    def test_accept_all_tasks_and_four_explores_both_sides(self):
-        """2026-11-22 23:4x 用户：每个任务都不能放弃、每个地点最多探索 4 次；两端必须一致。"""
+    def test_accept_all_tasks_and_three_explores_both_sides(self):
+        """2026-12-05：每个任务都接、每点强制探索 3 次；探尽回执等效 3 次。"""
         for root in (WIN_ROOT, MAC_ROOT):
             with open(os.path.join(root, "config.yaml"), encoding="utf-8") as fh:
                 cfg = fh.read()
             self.assertIn("accept_all_tasks: true", cfg, root)
-            self.assertIn("max_explores_per_location: 4", cfg, root)
+            self.assertIn("max_explores_per_location: 3", cfg, root)
             with open(os.path.join(root, "wxmacro", "mission.py"), encoding="utf-8") as fh:
                 src = fh.read()
             self.assertIn('self.accept_all_tasks = raw.get("accept_all_tasks", False) is True', src, root)
-            self.assertIn('raw.get("max_explores_per_location", 3) or 3', src, root)
+            self.assertIn("REQUIRED_EXPLORES = 3", src, root)
+            self.assertIn("self.max_explores = REQUIRED_EXPLORES", src, root)
             self.assertIn("def _accept_offered_task(self, blob):", src, root)
             self.assertIn("if n < limit and not exhausted:", src, root)
-            # 2026-11-23：「此地已被反复搜寻、暂无新发现」= 探尽换地点，两端一致
+            self.assertIn("def _exploration_done(self):", src, root)
+            self.assertIn("if not self._exploration_done():", src, root)
+            # 「此地已被反复搜寻、暂无新发现」= 已探索 3 次，两端一致
             self.assertIn("反复搜寻", src, root)
             self.assertIn('rs.setdefault("exhausted", {})', src, root)
             self.assertIn("_today_all_done(b, self._explore_limit())", src, root)
-            # 2026-11-23：自适应上限（配置 4 / 游戏分母 3 取小值），两端一致
-            self.assertIn("def parse_explores_cap(b):", src, root)
-            self.assertIn("def _explore_limit(self):", src, root)
-            self.assertIn("return min(self.max_explores, cap)", src, root)
-            self.assertIn("self._remember_explore_cap(parse_explores_cap(b))", src, root)
-            self.assertIn("def _move_limit(self):", src, root)
-            self.assertIn("ROUTE_EXPLORE_FALLBACK", src, root)
-            self.assertIn("game_explore_cap", src, root)
+            self.assertNotIn("parse_explores_cap", src, root)
+            self.assertNotIn("ROUTE_EXPLORE_FALLBACK", src, root)
+            self.assertNotIn("def _skip_secret_trial", src, root)
 
     def test_peer_faction_split_both_sides(self):
         """2026-11-23：VM 押妖族，Mac 就押预测推荐的另一组。

@@ -21,11 +21,10 @@ from . import act, capture, ocr, safety, scheduler
 
 RE_LOCATION = re.compile(r"(?:当前位置|地点)[:：]?【(.+?)】[（(](\d+)[）)]")
 RE_EXPLORES = re.compile(r"本地探索[:：]?(\d+)/(\d+)")
-# 分母被 OCR 吃掉时仍能读出「已探索 n 次」，配合路线兜底 3 次前进。
+# 分母被 OCR 吃掉时仍能读出「已探索 n 次」，统一按固定 3 次门槛判断。
 RE_EXPLORES_N = re.compile(r"本地探索[:：]?(\d+)(?:/\d+)?")
-# 路线模式下分母 OCR 失败时的兜底：当前游戏每点实际上限实测为 3。
-# 只在「路线还有下一站 + 已探索 >=3」时提前前进，无路线时仍按配置上限。
-ROUTE_EXPLORE_FALLBACK = 3
+# 2026-12-05 用户：每个地点强制探索 3 次才允许换点；探尽回执等效完成 3 次。
+REQUIRED_EXPLORES = 3
 RE_LEFT = re.compile(r"还剩(\d+)分(\d+)秒")
 RE_ETA = re.compile(r"预计到达[:：](\d+)[:：](\d+)")
 # 归一化去空格后「距离68 4分46秒」会粘连成「距离684分46秒」，
@@ -530,16 +529,6 @@ def parse_explores(b):
     """已探索次数；分母没读到时也认「本地探索:3」，别把整条状态丢掉。"""
     m = RE_EXPLORES.search(b) or RE_EXPLORES_N.search(b)
     return int(m.group(1)) if m else None
-
-
-def parse_explores_cap(b):
-    """「本地探索:n/N」→ 游戏每点实际上限 N（分母），读不到返回 None。
-
-    2026-11-23：配置 max_explores_per_location 可能被设成 4，但游戏实际
-    每点只给 3 次。有效上限取 min(配置, 此分母)，避免 n=3 永远 <4 卡死。
-    """
-    m = RE_EXPLORES.search(b)
-    return int(m.group(2)) if m else None
 
 
 def parse_eta_minutes(b, now=None):
@@ -1197,15 +1186,8 @@ class Mission:
         # 2026-11-26 用户：秘境里「【NPC】上交材料×N」的任务，背包够就自动发
         # 「提交物品」；不够也不发「放弃任务」（能做的都做掉）。置 false 关闭。
         self.turnin_auto = raw.get("turnin_auto", True) is not False
-        # 每个地点最多探索次数（配置值 = 用户期望上限，默认 3）
-        self.max_explores = max(1, int(raw.get("max_explores_per_location", 3) or 3))
-        # 游戏每点实际上限（从状态回复「本地探索:n/N」的分母 N 学到）。
-        # 有效上限取 min(配置, 游戏上限)：配置 4 但游戏只给 3 次时按 3 换地点，
-        # 避免 n=3 永远 <4 → 反复「探索地点」不前往下一地点（2026-11-23）。
-        # None = 还没从回复里学到分母，暂时退回用配置值。
-        # 学到的分母写入 mission.json，重启后直接沿用（2026-11-24：地点 8
-        # 探索 3 次后仍原地打转，就是重启后分母丢失又按配置 4 判断）。
-        self._game_explore_cap = None
+        # 2026-12-05 用户：每点强制探索 3 次，不再受旧的 4 次配置或分母学习影响。
+        self.max_explores = REQUIRED_EXPLORES
         try:
             self.targets = clean_zhenhun_targets(raw.get("targets") or [1, 9, 10]) or [1]
         except ValueError:
@@ -1232,9 +1214,6 @@ class Mission:
         self.thread = None
         self.logs = collections.deque(maxlen=300)
         self.data = self._load()
-        cap_saved = self.data.get("game_explore_cap")
-        if isinstance(cap_saved, (int, float)) and cap_saved > 0:
-            self._game_explore_cap = int(cap_saved)
         # 控制台「挑战镇魂」保存的覆盖优先于 config.yaml（改完不用重启就生效，
         # 重启后也不丢）；没有覆盖就沿用配置里的 targets/zhenhun_all/targets_only
         self._apply_cfg_override()
@@ -1312,38 +1291,18 @@ class Mission:
         return self.data["realms"].setdefault(name, {"counts": {}, "edges": {}, "visited": {}, "last_loc": None})
 
     def _explore_limit(self):
-        """每点有效探索上限 = min(配置期望, 游戏实际上限)。
+        """每点固定探索 3 次；旧配置和状态分母都不能改变这个门槛。"""
+        return REQUIRED_EXPLORES
 
-        配置 max_explores_per_location 是用户期望（如 4），游戏状态回复分母 N
-        是游戏真实上限（实测 3）。取小值：游戏只给 3 次时，n=3 就判定该点满、
-        前往下一地点；若游戏真给到 ≥配置次数，则按配置封顶。分母还没学到时
-        退回配置值，保持旧行为。
-        """
-        cap = self._game_explore_cap
-        if cap and cap > 0:
-            return min(self.max_explores, cap)
-        return self.max_explores
-
-    def _remember_explore_cap(self, cap):
-        """记下状态/探索回复里的分母，并持久化，重启后不用重新学。"""
-        if cap and cap > 0:
-            self._game_explore_cap = int(cap)
-            self.data["game_explore_cap"] = int(cap)
-
-    def _move_limit(self):
-        """触发「前往下一地点」的探索数。
-
-        路线模式下即便分母没读到，也按实测 3 次封顶，避免地点 8 探索满
-        3 次后还因为配置 4 继续原地探索、不去路线里的 4。
-        """
-        limit = self._explore_limit()
-        # 分母已经学到时完全按游戏真实上限走（4/4 仍要探索 4 次）。
-        # 只有分母没读到、且路线还有下一站时，才用实测 3 次兜底。
-        if self._game_explore_cap and self._game_explore_cap > 0:
-            return limit
-        if self._route_next() is not None:
-            return min(limit, ROUTE_EXPLORE_FALLBACK)
-        return limit
+    def _exploration_done(self):
+        """当前点是否允许换点：明确探索满 3 次，或今天收到探尽回执。"""
+        loc = self._loc
+        if not loc:
+            return False
+        if self._explores is not None and self._explores >= REQUIRED_EXPLORES:
+            return True
+        exhausted = (self.realm_state().get("exhausted") or {}).get(str(loc[1]))
+        return exhausted == datetime.now().strftime("%Y-%m-%d")
 
     # ---- 当日界域台账（每界每天只能进一次）----
 
@@ -2132,8 +2091,6 @@ class Mission:
             return
         if self._challenge_secret_trial(b):
             return
-        if not self.accept_all_tasks and self._skip_secret_trial(b):
-            return
         # 「遇见故人」事件：接受任务，别跳过（用户 2026-11-20）。
         # 状态页脚菜单常驻「接受任务」字样，只能锚定「遇见故人」。
         # 同一 (界域,地点,探索数) 10 分钟内只接受一次，防提示常驻时刷屏；
@@ -2244,22 +2201,23 @@ class Mission:
                     return
                 self.log("地点 %02d 连续两轮读到，确认换点" % loc[1])
             self._loc_suspect = None
-            # 从状态回复分母学习游戏每点实际上限（如「本地探索:3/3」→ 3）。
-            # 学到后与配置取小值作为有效上限，配置 4 也能按游戏真实的 3 次换地点。
-            self._remember_explore_cap(parse_explores_cap(b))
             self._sync_location(loc, n)
             # 状态里探索数可能还没到上限，但该地点今天已被判定「反复搜寻、无新发现」，
             # 就不用再发「探索地点」，直接换地点（2026-11-23）。
             exhausted = (self.realm_state().get("exhausted") or {}).get(
                 str(loc[1])) == datetime.now().strftime("%Y-%m-%d")
-            limit = self._move_limit()
+            limit = self._explore_limit()
             if n < limit and not exhausted:
                 self._explore()
             else:
                 nxt = self._route_next()
                 if nxt is not None:
-                    self.log("地点%s 探索 %d/%d 已满，按路线前往#%02d"
-                             % (loc[1], n, limit, nxt))
+                    if n < limit:
+                        self.log("地点%s 收到探尽回执，视为探索 3/3，按路线前往#%02d"
+                                 % (loc[1], nxt))
+                    else:
+                        self.log("地点%s 探索 %d/%d 已满，按路线前往#%02d"
+                                 % (loc[1], n, limit, nxt))
                 self._move()
         elif b:
             self.log("状态回复未识别：%s" % b[:60], "warn")
@@ -2460,28 +2418,6 @@ class Mission:
         self.send_wait("探索地点", accept=_accept_explore)
         return True
 
-    def _skip_secret_trial(self, blob):
-        """「通过秘境试炼」不接、不重试，直接前往下一个任务点。
-
-        用户 2026-11-22：秘境试炼那条一直没发出去，不要卡在「接受任务」，
-        直接去下一个点。同一 (界域,地点,探索数) 10 分钟内只处理一次，
-        否则试炼提示常驻时会反复触发赶路。
-        """
-        if not parse_secret_trial_offer(blob):
-            return False
-        rs = self.realm_state()
-        loc = parse_location(blob)
-        ex = parse_explores(blob)
-        key = "%s|%s|%s" % (self.current_realm(), loc[1] if loc else "?", ex)
-        prev = rs.get("secret_trial_skipped") or {}
-        if prev.get("key") == key and time.time() - float(prev.get("at", 0)) < 600:
-            return True
-        rs["secret_trial_skipped"] = {"key": key, "at": time.time()}
-        self._phase = "跳过秘境试炼"
-        self.log("秘境试炼任务不接，直接前往下一个任务点", "warn")
-        self._move()
-        return True
-
     def _explore(self):
         self._phase = "探索中"
         b = self.send_wait("探索地点", accept=_accept_explore)
@@ -2504,9 +2440,8 @@ class Mission:
             self._phase = "此地已探尽，换地点"
             self._move()
             return
-        # 分母仍从探索回复里学，但「换地点」交给下一轮「秘境」状态统一判定：
-        # 探索回复常同时带任务/资源提示，在这里直接 _move 会吞掉接任务去重。
-        self._remember_explore_cap(parse_explores_cap(b))
+        # 「换地点」交给下一轮「秘境」状态统一判定：探索回复常同时带任务/
+        # 资源提示，在这里直接 _move 会吞掉接任务去重，也可能绕过 3 次检查。
         if "传送阵" in b:
             self._phase = "发现传送阵"
             self._hall(b)
@@ -2524,9 +2459,6 @@ class Mission:
             return
         elif self._skip_kill_task(b):
             # 回退规则：要打很多怪物的任务不接，_skip_kill_task 已补发「探索地点」
-            return
-        elif self._skip_secret_trial(b):
-            # 秘境试炼不接，_skip_secret_trial 已直接前往下一个任务点
             return
         elif "新任务" in b and "完成地点探索" in b:
             self._phase = "接受任务"
@@ -2943,6 +2875,12 @@ class Mission:
         return self.route[idx - d], True
 
     def _move(self):
+        # 所有换点入口的最后闸门：少于 3 次、次数未知且没有探尽回执时一律禁走。
+        if not self._exploration_done():
+            loc = self._loc[1] if self._loc else "未知"
+            n = self._explores if self._explores is not None else "未知"
+            self.log("地点%s 探索次数 %s/3，且未收到探尽回执，禁止换点" % (loc, n), "warn")
+            return
         rs = self.realm_state()
         cur = self._loc[1] if self._loc else None
         nxt, at_end = self._route_neighbor(cur)
