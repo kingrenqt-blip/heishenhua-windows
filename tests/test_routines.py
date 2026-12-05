@@ -2439,7 +2439,7 @@ class TestZhaixingTokenGate(unittest.TestCase):
         q.assert_not_called()
 
     def test_daily_death_resumes_before_bag_query(self):
-        # 真实回执（带空格/全角冒号）显示曾阵亡：直接补打第 7 层，不查背包；
+        # 真实回执（带空格/全角冒号）显示曾阵亡：先回血再补打第 7 层，不查背包；
         # 本层通关领奖后才写 done_day，全程不发进入下一层指令。
         daily_blob = ("🌟 今日摘星\n开始时间：2026-11-30 00:13:58\n"
                       "今日挑战层数：7/50\n历史最高通关：第 9 层\n"
@@ -2451,6 +2451,8 @@ class TestZhaixingTokenGate(unittest.TestCase):
             order.append(cmd)
             if "今日摘星" in cmd:
                 return daily_blob
+            if cmd == "回血":
+                return "回血成功178144/178144"
             return ""
 
         with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
@@ -2458,6 +2460,7 @@ class TestZhaixingTokenGate(unittest.TestCase):
              mock.patch.object(scheduler, "_collect_burst_replies",
                                return_value="@龙霸天通关第7层!【胜利结束】"), \
              mock.patch.object(scheduler, "_send_plain"), \
+             mock.patch.object(scheduler.time, "sleep"), \
              mock.patch.object(scheduler, "record"), \
              mock.patch.object(scheduler, "record_ledger"), \
              mock.patch.object(scheduler, "set_zhaixing_active"):
@@ -2465,7 +2468,7 @@ class TestZhaixingTokenGate(unittest.TestCase):
                 self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
         self.assertEqual(out["status"], "skipped")
         self.assertIn("补打", out["why"])
-        self.assertEqual(order, ["今日摘星"])      # 背包查询没发生
+        self.assertEqual(order, ["今日摘星", "回血"])  # 背包查询没发生
         zt = self.state.data["zhaixing_tower"]
         self.assertEqual(zt.get("today_floor"), 7)  # 真实回执全字段解析正确
         self.assertEqual(zt.get("floor"), 7)
