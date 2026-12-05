@@ -3613,7 +3613,7 @@ def _dd_crossed_day(started_at, now_ts):
 
 
 def _dd_sync_observation(state, obs, now_ts):
-    """游戏状态与本地 phase 不一致时纠正，并按持续时长回推实际开始时间。"""
+    """游戏状态纠偏；等待标记仅在游戏明确双修中时清除。"""
     dd = _dd_state(state, now_ts)
     if obs["mode"] in ("dungeon", "dual") and obs["minutes"] is not None:
         started = now_ts - obs["minutes"] * 60
@@ -3621,8 +3621,12 @@ def _dd_sync_observation(state, obs, now_ts):
         started = dd.get("started_at") or now_ts
     drifted = (dd.get("phase") != obs["mode"]
                or abs(started - float(dd.get("started_at") or started)) > 120)
-    if drifted:
-        _dd_transition(state, obs["mode"], started)
+    waiting = bool(dd.get("waiting_dual"))
+    if obs["mode"] == "dual":
+        if drifted or waiting:
+            _dd_transition(state, "dual", started, waiting_dual=False)
+    elif drifted:
+        _dd_transition(state, obs["mode"], started, waiting_dual=waiting)
     return started, drifted
 
 
@@ -3908,30 +3912,32 @@ def _dd_state(state, now_ts=None):
     dd = state.data.get("dual_dungeon") or {}
     phase, started = dd.get("phase"), dd.get("started_at")
     if phase in ("dual", "dungeon") and isinstance(started, (int, float)):
-        return {"phase": phase, "started_at": float(started)}
+        dd["phase"], dd["started_at"] = phase, float(started)
+        return dd
     loop_at = state.last_fire("dungeon_loop") or 0
     close_at = state.last_fire("dungeon_close") or 0
     if loop_at > close_at:
         phase, started = "dungeon", loop_at
     else:
         phase, started = "dual", close_at or now_ts
-    dd = {"phase": phase, "started_at": float(started)}
+    dd = {"phase": phase, "started_at": float(started),
+          "waiting_dual": bool(dd.get("waiting_dual"))}
     state.data["dual_dungeon"] = dd
     state.save()
     return dd
 
 
-def _dd_transition(state, phase, started_at, busy_enter=None, busy_dual_tried=None):
-    """写状态机状态。busy_enter=None = 沿用原值（同 phase 漂移纠正时保留）；
-    phase 换了且没显式给 → 占用标记作废（进双修/正常进副本都算新一段）。
-    busy_dual_tried：这段挂机档里「任务做完后已试过双修但被拒」——只试一次，
-    防「做完→结束副本→双修被拒→再进副本」死循环；沿用规则同 busy_enter。"""
+def _dd_transition(state, phase, started_at, busy_enter=None, busy_dual_tried=None,
+                   waiting_dual=None):
+    """写状态机；同 phase 默认沿用等待标记，普通换 phase 默认清除。"""
     dd = state.data.get("dual_dungeon") or {}
     prev_phase = dd.get("phase")
     if busy_enter is None:
         busy_enter = bool(dd.get("busy_enter")) if phase == dd.get("phase") else False
     if busy_dual_tried is None:
         busy_dual_tried = bool(dd.get("busy_dual_tried")) if phase == prev_phase else False
+    if waiting_dual is None:
+        waiting_dual = bool(dd.get("waiting_dual")) if phase == prev_phase else False
     changed_at = dd.get("changed_at") or 0
     if phase != prev_phase:
         # 只在实际换阶段时打时间戳；同 phase 的漂移纠正不重置冷却，
@@ -3940,7 +3946,16 @@ def _dd_transition(state, phase, started_at, busy_enter=None, busy_dual_tried=No
     state.data["dual_dungeon"] = {"phase": phase, "started_at": float(started_at),
                                   "busy_enter": bool(busy_enter),
                                   "busy_dual_tried": bool(busy_dual_tried),
+                                  "waiting_dual": bool(waiting_dual),
                                   "changed_at": float(changed_at)}
+    state.save()
+
+
+def _dd_mark_waiting(state, now_ts=None):
+    """记录等待双修，但不伪造游戏已确认的双修状态。"""
+    dd = _dd_state(state, now_ts or time.time())
+    dd["waiting_dual"] = True
+    state.data["dual_dungeon"] = dd
     state.save()
 
 
@@ -3969,25 +3984,35 @@ def _run_dual_dungeon(cfg, win, scale, state):
     h_done = _dd_hehuan_done(cfg, state, now_ts)
     # 2026-12-01 用户：打怪满 8 次、合欢魔主满 5 次后不再进副本挂机，只双修拿经验。
     tasks_done = d_done and h_done
+    waiting = bool((state.data.get("dual_dungeon") or {}).get("waiting_dual"))
+    if waiting and mode != "dual":
+        if mode == "dungeon":
+            steps = [_send_plain(cfg, win, scale, "结束副本")]
+            return {"status": "sent", "phase": "dungeon", "waiting_dual": True,
+                    "steps": steps,
+                    "why": "本号任务已完成，仍在副本；只结束本号副本，等待对方结束副本后双修"}
+        mark = _reply_mark(cfg, win)
+        steps = [_send_plain(cfg, win, scale, "双修")]
+        if parse_dd_busy(_peek_reply(cfg, win, mark)):
+            return {"status": "skipped", "phase": "waiting_dual", "steps": steps,
+                    "why": "本号已退出副本，等待对方结束副本；双修仍被占用"}
+        return {"status": "sent", "phase": "waiting_dual", "steps": steps,
+                "why": "双修已发送，保留等待标记，待下轮游戏状态确认"}
     # 状态里没挂机：直接双修（用户 2026-11-25）。
     if mode == "none":
         mark = _reply_mark(cfg, win)
         steps = [_send_plain(cfg, win, scale, "双修")]
+        if tasks_done:
+            _dd_mark_waiting(state, now_ts)
+            if parse_dd_busy(_peek_reply(cfg, win, mark)):
+                return {"status": "skipped", "phase": "waiting_dual", "steps": steps,
+                        "why": "打怪/合欢当天都做完，只等双修；双修仍被占用，等待对方结束副本"}
+            return {"status": "sent", "phase": "waiting_dual", "steps": steps,
+                    "why": "打怪/合欢做完，双修已发送，待游戏状态确认"}
         if not parse_dd_busy(_peek_reply(cfg, win, mark)):
-            _dd_transition(state, "dual", now_ts)
+            _dd_transition(state, "dual", now_ts, waiting_dual=False)
             return {"status": "sent", "phase": "dual", "steps": steps,
                     "why": "状态显示当前未在副本挂机，开始双修"}
-        # 状态读成「未在副本中」，游戏却回「正在副本中，请先结束副本」。
-        if tasks_done:
-            # 任务都满额：结束旧副本后只回双修，绝不进副本挂机。
-            steps.append(_send_plain(cfg, win, scale, "结束副本"))
-            steps.append(_send_plain(cfg, win, scale, "双修"))
-            if parse_dd_busy(_peek_reply(cfg, win, mark)):
-                return {"status": "skipped",
-                        "why": "打怪/合欢当天都做完，只等双修；双修仍被占用（正在副本中），下一轮再试"}
-            _dd_transition(state, "dual", now_ts)
-            return {"status": "sent", "phase": "dual", "steps": steps,
-                    "why": "打怪+合欢做完，结束副本回双修（不进副本挂机）"}
         # 2026-11-30 用户定：不再死磕双修。旧逻辑 结束副本→重新双修 实测每 7 分钟
         # 空转一轮（结束副本解不开占用，占用多半指双修对象徒弟king 在他自己的
         # 副本里），白刷一下午。改为：结束副本清场（无效也无害）→ 开副本进入
@@ -4033,15 +4058,13 @@ def _run_dual_dungeon(cfg, win, scale, state):
                 _send_plain(cfg, win, scale, "结束副本"),
                 _send_plain(cfg, win, scale, "双修"),
             ]
-            if parse_dd_busy(_peek_reply(cfg, win, mark)):
-                # 双修仍被占用（对方还在副本里）：不进副本，下一轮再试双修。
-                _dd_transition(state, "dungeon", now_ts,
-                               busy_enter=dd_now.get("busy_enter"), busy_dual_tried=True)
-                return {"status": "skipped",
-                        "why": "打怪/合欢当天都做完，只等双修；双修仍被占用（正在副本中），下一轮再试"}
-            _dd_transition(state, "dual", now_ts)
-            return {"status": "sent", "phase": "dual", "steps": steps,
-                    "why": "打怪+合欢做完，结束副本回双修（不再进副本挂机）" + drift_note}
+            busy = parse_dd_busy(_peek_reply(cfg, win, mark))
+            _dd_mark_waiting(state, now_ts)
+            if busy:
+                return {"status": "skipped", "phase": "waiting_dual", "steps": steps,
+                        "why": "打怪/合欢当天都做完，只等双修；双修仍被占用，等待对方结束副本"}
+            return {"status": "sent", "phase": "waiting_dual", "steps": steps,
+                    "why": "打怪+合欢做完，结束副本并已发送双修，待游戏状态确认" + drift_note}
         if full and not tasks_done:
             # 副本满 12h 且打怪/合欢任一未完 → 结束副本后立刻重开重进，
             # 不回双修；即使打怪已满，只剩合欢也不能提前收尾。
@@ -4109,13 +4132,12 @@ def _run_dual_dungeon(cfg, win, scale, state):
                 "steps": steps, "why": reason + "，开副本完成打怪/合欢" + drift_note}
     # 打怪+合欢都做完 → 再双修（重新计时 12h）
     steps.append(_send_plain(cfg, win, scale, "双修"))
+    _dd_mark_waiting(state, now_ts)
     if parse_dd_busy(_peek_reply(cfg, win, mark)):
-        # 任务都满额：只等双修，绝不进副本挂机。
-        return {"status": "skipped",
-                "why": "打怪/合欢当天都做完，只等双修；双修仍被占用（正在副本中），下一轮再试"}
-    _dd_transition(state, "dual", now_ts)
-    return {"status": "sent", "phase": "dual", "steps": steps,
-            "why": "双修满 12h 且打怪/合欢都做完，再双修" + drift_note}
+        return {"status": "skipped", "phase": "waiting_dual",
+                "why": "打怪/合欢当天都做完，只等双修；双修仍被占用，等待对方结束副本"}
+    return {"status": "sent", "phase": "waiting_dual", "steps": steps,
+            "why": "双修满 12h 且打怪/合欢都做完，再双修已发送，待游戏状态确认" + drift_note}
 
 
 def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
