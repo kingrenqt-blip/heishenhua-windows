@@ -202,6 +202,17 @@ def _battle_dead(b):
     return bool(RE_BATTLE_DEAD.search(b.replace(" ", "")))
 
 
+RE_BATTLE_REALM_HP = re.compile(r"秘境气血[：:]\s*(\d+)(?:[/／](\d+))?")
+
+
+def _battle_realm_hp(b):
+    """战斗回执里的秘境气血：返回（当前，上限或 None）。"""
+    m = RE_BATTLE_REALM_HP.search((b or "").replace(" ", ""))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)) if m.group(2) else None
+
+
 def _accept_heal(b):
     """「回血」回执：回血成功 / 血量已满 / 技能冷却中 都算读到了。"""
     return any(k in b for k in ("回血", "血量", "气血", "技能冷却", "冷却"))
@@ -2065,6 +2076,9 @@ class Mission:
             self._realm_fail_streak += 1
             self._enter_realm()
             return
+        # 战败传送后状态页不再是战斗，也要先回血；血 >0 才恢复正常分派。
+        if self.data.get("dead") and not self._recover_dead():
+            return
         actual = parse_realm(b)
         if actual and actual != self.current_realm():
             if actual in self.realm_order:
@@ -2512,6 +2526,8 @@ class Mission:
             return
         b = self.send_wait("状态", accept=_accept_hp)
         hp = scheduler.parse_hp(b or "")
+        if hp:
+            self._hp_max = hp[1]       # 战斗回执只有当前气血时，用它判断是否低于 50%
         if not hp or hp[0] >= hp[1] * heal_below:
             return
         rb = self.send_wait("回血", accept=_accept_heal)
@@ -2522,6 +2538,20 @@ class Mission:
                  % (hp[0], hp[1],
                     "（冷却到 %s）" % time.strftime("%H:%M", time.localtime(until))
                     if until else ""))
+
+    def _recover_dead(self):
+        """战败后先恢复血量；True=已恢复，False=本轮停手等待。"""
+        hp = self._hp_now()
+        if not hp or hp[0] <= 0:
+            self._maybe_heal()
+            self.log("气血 0（战败被传送回），本场不发技能，等回血", "warn")
+            # 可中断等待：回血冷却期间不刷状态，也不转去探索/赶路。
+            self.stop_flag.wait(90)
+            return False
+        self.data.pop("dead", None)
+        self._save()
+        self.log("气血恢复到 %d/%d，继续战斗" % hp)
+        return True
 
     def _flee_big_kill_task(self, prog):
         """击杀任务超过 5 只：按用户 2026-12-04 规则直接秘境逃跑放弃。"""
@@ -2545,19 +2575,9 @@ class Mission:
             self.log("摘星楼进行中，本场秘境不发技能")
             self.stop_flag.wait(120)
             return None
-        # 2026-11-27：上一场战败（气血 0 被传送回）后，先确认血量；没血就只回血、
-        # 一条技能都不发，等「状态」读到血 >0 才恢复战斗。
-        if self.data.get("dead"):
-            hp = self._hp_now()
-            if not hp or hp[0] <= 0:
-                self._maybe_heal()
-                self.log("气血 0（战败被传送回），本场不发技能，等回血", "warn")
-                # 可中断等待：不然主循环每轮都发一次「状态」，倒地期间照样刷屏
-                self.stop_flag.wait(90)
-                return "died" if hp else None
-            self.data.pop("dead", None)
-            self._save()
-            self.log("气血恢复到 %d/%d，继续战斗" % hp)
+        # 上一场战败后先确认血量；读不出或仍为 0 都只回血，不发技能。
+        if self.data.get("dead") and not self._recover_dead():
+            return "died"
         # 连续几条技能都没回复（多半技能全在冷却/人已倒地）：静默 2 分钟，
         # 否则主循环每轮都会重新进 fight 再连发三条。
         if time.time() < float(self.data.get("fight_quiet_until") or 0):
@@ -2618,7 +2638,14 @@ class Mission:
                 self.data["dead_at"] = time.time()
                 self._save()
                 self.log("秘境战败：气血 0，被传送回，停手等回血", "warn")
+                self._maybe_heal()       # 当场状态确认并回血，不等下一次战斗
                 return "died"
+            realm_hp = _battle_realm_hp(b)
+            if realm_hp:
+                current, maximum = realm_hp
+                maximum = maximum or getattr(self, "_hp_max", 0)
+                if maximum and current < maximum * 0.5:
+                    self._maybe_heal()   # 低于一半先回血，再继续下一次出手
             if has_win(b):
                 self.log("战斗胜利")
                 try:
