@@ -449,7 +449,7 @@ zhaixing_tower:
 # 「轮回boss#N」「兑换#1」本在 forbidden，用户明确授权本 routine 自动发（其它路径仍禁）
 lunhui_boss:
   wealth_cmd: 财富
-  summon_cmd: 轮回boss#%d      # %d 替换成轮回石持有数
+  summon_cmd: 轮回boss#%d      # %d 替换成财富轮回石左值额度（右值数量仅用于兑换摘星令）
   grab_skill: boss#a           # 召唤后立刻发这一个技能抢归属（用户选只发 a）
   token_bag_cmd: 背包 摘星        # 用户 2026-11-30：发「背包 摘星」查令（「背包 摘星令」读不出）
   exchange_cmd: 兑换#1
@@ -831,7 +831,7 @@ tasks:
     routine: garden
   # 双修↔副本状态机（用户 2026-11-23）：不再用固定 08:40/20:40 时点。
   # dungeon_loop 与 dungeon_close 共用同一状态机、周期轮询，谁先满足谁推进：
-  #   双修按「实际开始时间」满 12h 才结束 → 打怪没做完就开副本、做完了就再双修；
+  #   双修当天满 12h 才结束；跨天后打怪/合欢任一未完可提前结束双修开副本；
   #   副本中打怪+合欢都做完 → 立刻结束副本回双修。层数=等级÷10。
   - name: dungeon_loop
     label: 双修/副本轮换（状态机）
