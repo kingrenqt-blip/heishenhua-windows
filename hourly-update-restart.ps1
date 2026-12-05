@@ -1,4 +1,4 @@
-﻿# Daily maintenance for the Windows VM (2026-12-02).
+﻿# Scheduled maintenance for the Windows VM (daily/weekly/monthly/one-time).
 #
 # Runs 拉取代码并重启.bat --quiet:
 #   1) pull the latest code from GitHub (git fetch + reset, zip fallback)
@@ -29,13 +29,13 @@ if (-not (Test-Path -LiteralPath $bat)) {
     exit 1
 }
 
-# A manual pull or the previous hourly run may still be restarting the console;
+# A manual pull or the previous scheduled run may still be restarting the console;
 # killing it again would leave nothing running. Skip when a run is in flight.
 $lock = Join-Path $env:TEMP 'wxmacro_hourly_update.lock'
 if (Test-Path -LiteralPath $lock) {
     $age = (Get-Date) - (Get-Item -LiteralPath $lock).LastWriteTime
     if ($age.TotalMinutes -lt 10) {
-        Write-Log 'previous run still in progress, skip this hour'
+        Write-Log 'previous run still in progress, skip this run'
         exit 0
     }
 }
@@ -43,7 +43,7 @@ Set-Content -LiteralPath $lock -Value (Get-Date -Format o)
 
 $rc = 1
 try {
-    Write-Log 'hourly update: start'
+    Write-Log 'auto update: start'
     & cmd.exe /c "`"$bat`" --quiet" 2>&1 | ForEach-Object { Write-Log $_ }
     $rc = $LASTEXITCODE
 } catch {
@@ -51,5 +51,5 @@ try {
 } finally {
     Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
 }
-Write-Log ('hourly update: done rc=' + $rc)
+Write-Log ('auto update: done rc=' + $rc)
 exit $rc

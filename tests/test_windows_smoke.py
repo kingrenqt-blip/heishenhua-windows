@@ -220,7 +220,7 @@ class TestWindowsPackage(unittest.TestCase):
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
                      "虚拟机诊断回传.bat", "拉取代码并重启.bat", "git_url.txt",
                      "安装每小时更新任务.bat", "hourly-update-restart.ps1",
-                     "install_daily_update.bat",
+                     "install_daily_update.bat", "install_auto_update.ps1",
                      "requirements.txt"):
             self.assertTrue(os.path.exists(os.path.join(WIN_ROOT, name)), name)
 
@@ -253,7 +253,7 @@ class TestWindowsPackage(unittest.TestCase):
                      "sync-restart.bat", "同步并重启.bat", "启动.bat",
                      "虚拟机诊断回传.bat", "拉取代码并重启.bat",
                      "安装每小时更新任务.bat", "start.ps1",
-                     "install_daily_update.bat"):
+                     "install_daily_update.bat", "install_auto_update.ps1"):
             with open(os.path.join(WIN_ROOT, name), "rb") as fh:
                 raw = fh.read()
             self.assertTrue(all(b < 128 for b in raw), name + " 含非 ASCII 字符")
@@ -284,25 +284,35 @@ class TestWindowsPackage(unittest.TestCase):
         self.assertIn("-NoBrowser", src)
 
     def test_daily_task_scripts(self):
-        # 2026-12-02 用户：Windows 端每天拉一次代码、杀旧进程、重启。
-        # 逻辑放在 ASCII 名的 install_daily_update.bat，中文名老入口只做转发，
-        # 这样拉取脚本（强制 ASCII）能自动调用它刷新计划任务。
+        # 2026-12-06：按天/周/月/指定时间统一由 PowerShell 生成任务 XML。
+        # 保留 install_daily_update.bat 入口，拉取脚本无需改路径即可刷新任务。
         with open(os.path.join(WIN_ROOT, "install_daily_update.bat"),
                   encoding="ascii") as fh:
             inst = fh.read()
-        self.assertIn("/SC DAILY", inst)
-        self.assertNotIn("/SC HOURLY", inst)   # 已改为每天一次
-        self.assertIn("/MO 1", inst)
-        self.assertIn("/ST %AT%", inst)
-        self.assertIn("hourly-update-restart.ps1", inst)
-        self.assertIn("schtasks /Delete", inst)
-        # 2026-12-04 用户：控制台页面可改自动更新时间，拉取代码后按保存值重建任务
-        self.assertIn("auto_update_time.txt", inst)
-        # 从旧的每小时任务升级：必须顺手删掉旧任务，避免两套并存
-        self.assertIn("wxmacro-hourly-update", inst)
-        # 拉取脚本自动调用时不能停住等回车
+        self.assertIn("install_auto_update.ps1", inst)
+        self.assertNotIn("/SC HOURLY", inst)
+        self.assertNotIn("/SC DAILY", inst)
         self.assertIn('"%~1"=="--quiet"', inst)
         self.assertIn("WXMACRO_QUIET", inst)
+
+        with open(os.path.join(WIN_ROOT, "install_auto_update.ps1"),
+                  encoding="ascii") as fh:
+            register = fh.read()
+        for token in ("ScheduleByDay", "ScheduleByWeek", "ScheduleByMonth", "TimeTrigger",
+                      "StartWhenAvailable", "InteractiveToken", "WorkingDirectory",
+                      "Register-ScheduledTask", "Get-ScheduledTaskInfo",
+                      "auto_update_schedule.json", "auto_update_time.txt",
+                      "wxmacro-hourly-update", "hourly-update-restart.ps1"):
+            self.assertIn(token, register)
+        # 注册后必须查询验证；单次任务过期后不得被拉取脚本重新武装。
+        self.assertIn("NextRunTime", register)
+        self.assertIn("LastTaskResult", register)
+        self.assertIn("Disable-ScheduledTask", register)
+        with open(os.path.join(WIN_ROOT, "虚拟机诊断回传.bat"), encoding="ascii") as fh:
+            diag = fh.read()
+        self.assertIn('schtasks /Query /TN "wxmacro-daily-update" /V /FO LIST', diag)
+        self.assertIn("auto-update-task.txt", diag)
+        self.assertIn("auto-update-log-tail.txt", diag)
 
         # 中文名入口保留，双击仍可用
         with open(os.path.join(WIN_ROOT, "安装每小时更新任务.bat"),

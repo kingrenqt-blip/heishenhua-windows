@@ -757,13 +757,34 @@ function overviewHtml(){
   </div>
   <div class="panel" style="margin-top:10px">
    <h2>软件自动更新</h2>
-   <div class="kv dim" id="au-note">每天到点自动拉取 GitHub 最新代码并重启控制台（Windows 计划任务 wxmacro-daily-update）。保存后立即更新系统任务，下次拉取代码也会沿用这个时间。</div>
+   <div class="kv dim" id="au-note">按天、按周、按月或指定时间自动拉取 GitHub 最新代码并重启控制台。保存后立即重建并验证系统任务。</div>
    <div class="row">
-    <label class="kv" style="margin:0">更新时间
-     <input type="time" id="au-time" step="60" style="margin-left:6px">
+    <label class="kv" style="margin:0">更新频率
+     <select id="au-frequency" onchange="AUTO_UPDATE_DIRTY=true;paintAutoUpdateFields()">
+      <option value="daily">按天</option><option value="weekly">按周</option>
+      <option value="monthly">按月</option><option value="once">按指定时间（单次）</option>
+     </select>
     </label>
-    <button id="au-save" onclick="saveAutoUpdate()">保存更新时间</button>
-    <span class="dim">存进 .wxmacro，拉取代码不会覆盖</span>
+    <label class="kv" id="au-weekday-wrap" style="margin:0" hidden>星期
+     <select id="au-weekday" onchange="AUTO_UPDATE_DIRTY=true">
+      <option value="1">星期一</option><option value="2">星期二</option><option value="3">星期三</option>
+      <option value="4">星期四</option><option value="5">星期五</option><option value="6">星期六</option>
+      <option value="7">星期日</option>
+     </select>
+    </label>
+    <label class="kv" id="au-month-day-wrap" style="margin:0" hidden>每月
+     <input type="number" id="au-month-day" min="1" max="31" value="1" onchange="AUTO_UPDATE_DIRTY=true"> 日
+    </label>
+    <label class="kv" id="au-time-wrap" style="margin:0">执行时间
+     <input type="time" id="au-time" step="60" onchange="AUTO_UPDATE_DIRTY=true">
+    </label>
+    <label class="kv" id="au-once-at-wrap" style="margin:0" hidden>指定时间
+     <input type="datetime-local" id="au-once-at" step="60" onchange="AUTO_UPDATE_DIRTY=true">
+    </label>
+   </div>
+   <div class="row">
+    <button id="au-save" onclick="saveAutoUpdate()">保存更新计划</button>
+    <span class="dim">设置存进 .wxmacro，拉取代码不会覆盖；当月没有所选日期则当月跳过</span>
    </div>
    <pre id="au-res" class="res"></pre>
   </div>
@@ -1722,37 +1743,71 @@ async function saveTarget(){
   toast('已保存 ' + names.length + ' 个群名' + (r.default ? '，默认群 ' + r.default : '') + (auto ? '，自动切群开' : '，自动切群关'));
 }
 
+let AUTO_UPDATE_DIRTY = false;
+function paintAutoUpdateFields(){
+  const el = document.getElementById('au-frequency');
+  const frequency = el ? el.value : 'daily';
+  const weekly = frequency === 'weekly', monthly = frequency === 'monthly', once = frequency === 'once';
+  const week = document.getElementById('au-weekday-wrap');
+  const month = document.getElementById('au-month-day-wrap');
+  const time = document.getElementById('au-time-wrap');
+  const onceAt = document.getElementById('au-once-at-wrap');
+  if (week) week.hidden = !weekly;
+  if (month) month.hidden = !monthly;
+  if (time) time.hidden = once;
+  if (onceAt) onceAt.hidden = !once;
+}
+function autoUpdateSummary(s){
+  if (!s) return '';
+  if (s.frequency === 'weekly') return '每周' + ('一二三四五六日'[Math.max(1, Number(s.weekday)||1)-1]) + ' ' + s.time;
+  if (s.frequency === 'monthly') return '每月' + s.month_day + '日 ' + s.time;
+  if (s.frequency === 'once') return '指定时间 ' + String(s.once_at || '').replace('T', ' ') + '（单次）';
+  return '每天 ' + s.time;
+}
 async function loadAutoUpdate(){
   try{
     const d = await (await fetch('/api/update')).json();
+    const s = d.schedule || {frequency:'daily', time:d.time || '04:00', weekday:1, month_day:1, once_at:''};
+    if (!AUTO_UPDATE_DIRTY){
+      const values = {'au-frequency':s.frequency, 'au-time':s.time, 'au-weekday':s.weekday,
+                      'au-month-day':s.month_day, 'au-once-at':s.once_at};
+      Object.keys(values).forEach(id => {
+        const el = document.getElementById(id);
+        if (el && values[id] != null) el.value = values[id];
+      });
+    }
+    paintAutoUpdateFields();
     const supported = !!d.supported;
-    const el = document.getElementById('au-time');
-    if (el && document.activeElement !== el) el.value = d.time || '04:00';
     const btn = document.getElementById('au-save');
     if (btn) btn.disabled = !supported;
     const note = document.getElementById('au-note');
     if (note){
       if (!supported){
-        note.innerHTML = 'macOS 端不做定时自动更新：这里的时间只保存，不会更新系统任务；请手动运行「拉取代码并重启.command」。';
+        note.innerHTML = 'macOS 端不做定时自动更新，请手动运行「拉取代码并重启.command」。';
       }else{
-        note.innerHTML = '每天 <b>' + esc(d.time) + '</b> 自动拉取 GitHub 最新代码并重启控制台（计划任务 <b>'
-          + esc(d.task) + '</b>）。保存后立即更新系统任务，下次拉取代码也会沿用这个时间。';
+        note.innerHTML = '<b>' + esc(autoUpdateSummary(s)) + '</b> 自动拉取代码并重启控制台（计划任务 <b>'
+          + esc(d.task) + '</b>）。错过计划时间后会尽快补跑；保存后立即重建并查询验证。';
       }
     }
   }catch(e){ /* 控制台重启时静默，下一轮再来 */ }
 }
 async function saveAutoUpdate(){
-  const el = document.getElementById('au-time');
   const res = document.getElementById('au-res');
-  const val = el ? el.value : '';
-  if (!val){ toast('请选择更新时间'); return; }
+  const frequency = document.getElementById('au-frequency').value;
+  const onceAt = document.getElementById('au-once-at').value;
+  const schedule = {frequency:frequency, time:document.getElementById('au-time').value,
+    weekday:Number(document.getElementById('au-weekday').value),
+    month_day:Number(document.getElementById('au-month-day').value), once_at:onceAt};
+  if (frequency === 'once') schedule.time = onceAt ? onceAt.slice(11, 16) : '';
+  if (!schedule.time){ toast(frequency === 'once' ? '请选择具体日期和时间' : '请选择更新时间'); return; }
   if (res) res.textContent = '保存中…';
   let r = null;
-  try{ r = await post('/api/update', {time: val}); }
+  try{ r = await post('/api/update', {schedule:schedule}); }
   catch(e){ if (res) res.textContent = String(e); return; }
   if (res) res.textContent = JSON.stringify(r, null, 2);
   if (!r || !r.ok){ toast((r && r.why) || '保存失败'); return; }
-  toast('已保存 ' + r.time + (r.applied ? '，系统计划任务已更新'
+  AUTO_UPDATE_DIRTY = false;
+  toast('已保存 ' + autoUpdateSummary(r.schedule || schedule) + (r.applied ? '，系统计划任务已重建并验证'
     : '；系统计划任务未更新：' + (r.why || '')), r.applied);
   loadAutoUpdate();
 }
@@ -1979,7 +2034,9 @@ def clean_at(values):
 
 AUTO_UPDATE_TASK = "wxmacro-daily-update"
 AUTO_UPDATE_TIME_FILE = "auto_update_time.txt"
+AUTO_UPDATE_SCHEDULE_FILE = "auto_update_schedule.json"
 AUTO_UPDATE_DEFAULT = "04:00"
+AUTO_UPDATE_FREQUENCIES = ("daily", "weekly", "monthly", "once")
 
 
 def normalize_hhmm(value):
@@ -1993,25 +2050,88 @@ def normalize_hhmm(value):
     return "%02d:%02d" % (hh, mm)
 
 
-def auto_update_time(cfg):
-    """当前生效的软件自动更新时间：控制台覆盖 > config.yaml > 04:00。
+def normalize_local_datetime(value):
+    """本地日期时间统一成 YYYY-MM-DDTHH:MM；非法返回空串。"""
+    raw = str(value or "").strip().replace(" ", "T")
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{1,2}):(\d{1,2})$", raw)
+    if not m:
+        return ""
+    try:
+        dt = datetime(*(int(x) for x in m.groups()))
+    except ValueError:
+        return ""
+    return dt.strftime("%Y-%m-%dT%H:%M")
 
-    覆盖文件放 .wxmacro（拉取代码时 /XD .wxmacro），不会被 git reset 冲掉。
-    """
+
+def _auto_update_int(value, default, low, high, label):
+    if value is None or value == "":
+        value = default
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError("%s应为 %d~%d 的整数" % (label, low, high))
+    if not low <= number <= high:
+        raise ValueError("%s应为 %d~%d 的整数" % (label, low, high))
+    return number
+
+
+def normalize_auto_update_schedule(value, require_future=False):
+    """校验自动更新计划；require_future=True 时单次计划必须晚于现在。"""
+    if not isinstance(value, dict):
+        raise ValueError("自动更新计划必须是对象")
+    raw = value
+    frequency = str(raw.get("frequency") or "daily").strip().lower()
+    if frequency not in AUTO_UPDATE_FREQUENCIES:
+        raise ValueError("更新频率仅支持 daily/weekly/monthly/once")
+    raw_time = raw.get("time")
+    at = normalize_hhmm(raw_time)
+    if raw_time not in (None, "") and not at:
+        raise ValueError("时间格式应为 HH:MM（00:00~23:59）")
+    once_at = normalize_local_datetime(raw.get("once_at"))
+    if raw.get("once_at") not in (None, "") and not once_at:
+        raise ValueError("指定时间格式应为 YYYY-MM-DD HH:MM")
+    if not at:
+        at = once_at[-5:] if once_at else AUTO_UPDATE_DEFAULT
+    weekday = _auto_update_int(raw.get("weekday"), 1, 1, 7, "星期")
+    month_day = _auto_update_int(raw.get("month_day"), 1, 1, 31, "每月日期")
+    if frequency == "once":
+        if not once_at:
+            raise ValueError("请选择单次执行的具体日期和时间")
+        if require_future:
+            once_dt = datetime.strptime(once_at, "%Y-%m-%dT%H:%M")
+            if once_dt <= datetime.now():
+                raise ValueError("指定执行时间必须晚于当前时间")
+    return {"frequency": frequency, "time": at, "weekday": weekday,
+            "month_day": month_day, "once_at": once_at}
+
+
+def auto_update_schedule(cfg):
+    """当前计划：JSON 覆盖 > 旧时间文件 > config.yaml；全部位于 .wxmacro。"""
+    raw = cfg.raw.get("auto_update") or {}
+    schedule = normalize_auto_update_schedule(raw)
     try:
         with open(os.path.join(cfg.state_dir, AUTO_UPDATE_TIME_FILE),
                   "r", encoding="utf-8") as fh:
-            val = normalize_hhmm(fh.read())
-        if val:
-            return val
+            legacy_time = normalize_hhmm(fh.read())
+        if legacy_time:
+            schedule["time"] = legacy_time
     except OSError:
         pass
-    raw = cfg.raw.get("auto_update") or {}
-    return normalize_hhmm(raw.get("time")) or AUTO_UPDATE_DEFAULT
+    try:
+        with open(os.path.join(cfg.state_dir, AUTO_UPDATE_SCHEDULE_FILE),
+                  "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        return normalize_auto_update_schedule(saved)
+    except (OSError, ValueError, TypeError):
+        return schedule
+
+
+def auto_update_time(cfg):
+    return auto_update_schedule(cfg)["time"]
 
 
 def save_auto_update_time(cfg, value):
-    """保存控制台设置的时间；非法值抛 ValueError。"""
+    """保存旧版纯时间配置，供已有安装脚本和首次迁移使用。"""
     val = normalize_hhmm(value)
     if not val:
         raise ValueError("时间格式应为 HH:MM（00:00~23:59）")
@@ -2032,40 +2152,55 @@ def save_auto_update_time(cfg, value):
     return val
 
 
-def apply_auto_update_time(cfg, value):
-    """让系统每日更新计划改用新时间，返回 {applied, why}。
+def save_auto_update_schedule(cfg, value):
+    """校验并原子保存完整计划，同时保留旧时间文件供升级过程使用。"""
+    schedule = normalize_auto_update_schedule(value, require_future=True)
+    os.makedirs(cfg.state_dir, exist_ok=True)
+    path = os.path.join(cfg.state_dir, AUTO_UPDATE_SCHEDULE_FILE)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(schedule, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(schedule, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    save_auto_update_time(cfg, schedule["time"])
+    return schedule
 
-    Windows 端由 install_daily_update.bat 注册 wxmacro-daily-update 计划任务；
-    macOS 端不做定时自动更新（手动运行「拉取代码并重启.command」）。
-    """
+
+def apply_auto_update_schedule(cfg, schedule):
+    """保存后始终重建并查询验证任务，不再只改触发时间。"""
     if os.name != "nt":
         return {"applied": False,
                 "why": "macOS 端不做定时自动更新，请手动运行「拉取代码并重启.command」"}
-    why = ""
-    try:
-        proc = subprocess.run(
-            ["schtasks", "/Change", "/TN", AUTO_UPDATE_TASK, "/ST", value],
-            capture_output=True, text=True, errors="replace", timeout=15)
-        if proc.returncode == 0:
-            return {"applied": True, "why": ""}
-        why = (proc.stderr or proc.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError) as exc:
-        why = str(exc)
-    # 任务还没注册过 / 改不动：直接调安装脚本按已保存的时间重建
+    normalize_auto_update_schedule(schedule)
     script = os.path.join(os.path.dirname(os.path.abspath(cfg.path)),
                           "install_daily_update.bat")
-    if os.path.exists(script):
-        try:
-            proc = subprocess.run(["cmd", "/c", script, "--quiet"],
-                                  cwd=os.path.dirname(script),
-                                  capture_output=True, text=True,
-                                  errors="replace", timeout=60)
-            if proc.returncode == 0:
-                return {"applied": True, "why": ""}
-            why = (proc.stderr or proc.stdout or why or "").strip()
-        except (OSError, subprocess.SubprocessError) as exc:
-            why = str(exc)
-    return {"applied": False, "why": "计划任务更新失败：%s" % (why or "未知原因")}
+    if not os.path.exists(script):
+        return {"applied": False, "why": "计划任务更新失败：缺少 install_daily_update.bat"}
+    try:
+        proc = subprocess.run(["cmd", "/c", script, "--quiet"],
+                              cwd=os.path.dirname(script), capture_output=True,
+                              text=True, errors="replace", timeout=60)
+        detail = (proc.stdout or proc.stderr or "").strip()[-1200:]
+        if proc.returncode == 0:
+            return {"applied": True, "why": "", "detail": detail}
+        return {"applied": False,
+                "why": "计划任务更新失败：%s" % (detail or "未知原因"),
+                "detail": detail}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"applied": False, "why": "计划任务更新失败：%s" % exc}
+
+
+def apply_auto_update_time(cfg, value):
+    schedule = auto_update_schedule(cfg)
+    schedule["time"] = value
+    return apply_auto_update_schedule(cfg, schedule)
 
 
 PORT_FILE = "webui.port"
@@ -2331,30 +2466,43 @@ class Control:
         return patch
 
     def get_auto_update(self):
-        """总览页「软件自动更新」卡片：当前时间 + 本机是否支持改计划任务。"""
-        return {
-            "time": auto_update_time(self.cfg),
+        """总览页「软件自动更新」卡片：完整计划 + 本机是否支持系统任务。"""
+        schedule = auto_update_schedule(self.cfg)
+        out = {
             "default": AUTO_UPDATE_DEFAULT,
             "task": AUTO_UPDATE_TASK,
             "supported": os.name == "nt",
             "override": os.path.exists(
-                os.path.join(self.cfg.state_dir, AUTO_UPDATE_TIME_FILE)),
+                os.path.join(self.cfg.state_dir, AUTO_UPDATE_SCHEDULE_FILE)),
         }
+        out.update(schedule)
+        out["schedule"] = schedule
+        return out
 
     def set_auto_update(self, value):
-        """保存自动更新时间，并立即让 Windows 计划任务改用新时间。"""
+        """保存完整计划，并立即重建、查询验证 Windows 计划任务。"""
+        if isinstance(value, dict) and isinstance(value.get("schedule"), dict):
+            raw = value["schedule"]
+        elif isinstance(value, dict):
+            raw = auto_update_schedule(self.cfg)
+            raw.update(value)
+        else:
+            raw = auto_update_schedule(self.cfg)
+            raw["time"] = value
         try:
-            val = save_auto_update_time(self.cfg, value)
+            schedule = save_auto_update_schedule(self.cfg, raw)
         except ValueError as exc:
             return {"ok": False, "why": str(exc)}
-        applied = apply_auto_update_time(self.cfg, val)
+        applied = apply_auto_update_schedule(self.cfg, schedule)
         scheduler.record(
             self.cfg, "ui", action="auto_update",
-            detail="软件自动更新时间改为 %s%s" % (
-                val,
+            detail="软件自动更新计划改为 %s%s" % (
+                json.dumps(schedule, ensure_ascii=False),
                 "" if applied["applied"] else "（系统任务未更新：%s）" % applied["why"]))
-        return {"ok": True, "time": val,
-                "applied": bool(applied["applied"]), "why": applied["why"]}
+        return {"ok": True, "schedule": schedule, "time": schedule["time"],
+                "frequency": schedule["frequency"],
+                "applied": bool(applied["applied"]), "why": applied["why"],
+                "detail": applied.get("detail", "")}
 
     def set_zhenhun_cfg(self, targets=None, mode=None):
         """秘境页「挑战镇魂」：改打法/清单，立刻对运行中的秘境生效。
@@ -2670,8 +2818,7 @@ def make_handler(control):
                                               body.get("auto_switch")))
                 return
             if self.path == "/api/update":
-                body = self._body_json()
-                self._json(control.set_auto_update(body.get("time")))
+                self._json(control.set_auto_update(self._body_json()))
                 return
             if self.path == "/api/mission/zhenhun":
                 body = self._body_json()

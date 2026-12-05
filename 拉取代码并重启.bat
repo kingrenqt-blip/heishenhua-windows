@@ -15,7 +15,7 @@ rem and both take a timestamped backup of config.yaml + .wxmacro first.
 rem Then the stale console is stopped and a fresh one is started.
 rem All text is ASCII on purpose (cmd.exe codepage safe).
 setlocal enabledelayedexpansion
-rem --quiet: no pause and no browser tab, used by the hourly scheduled task
+rem --quiet: no pause and no browser tab, used by the scheduled task
 if /I "%~1"=="--quiet" set "WXMACRO_QUIET=1"
 echo === wxmacro pull from GitHub ===
 echo.
@@ -102,7 +102,7 @@ if not exist "%MG_DIR%" mkdir "%MG_DIR%" >nul 2>nul
 if not exist "%MG_TMP%" mkdir "%MG_TMP%" >nul 2>nul
 
 rem --- pick a MinGit release URL ---
-rem Try the GitHub release API (anonymous, 60 req/hour - VM hourly runs fit).
+rem Try the GitHub release API (anonymous, 60 req/hour - scheduled runs fit).
 set "MG_URL="
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "try { $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -UseBasicParsing; foreach ($a in $r.assets) { if ($a.name -match '^MinGit-\d+(\.\d+)+-64-bit\.zip$') { Write-Host $a.browser_download_url; exit 0 } }; exit 1 } catch { exit 1 }" >"%MG_ZIP%.url" 2>nul
@@ -112,7 +112,7 @@ if exist "%MG_ZIP%.url" (
 )
 if not defined MG_URL (
   echo   API lookup failed. Falling back to zip download this time.
-  echo   (MinGit install will retry on the next hourly run.)
+  echo   (MinGit install will retry on the next scheduled run.)
   goto :zipfallback
 )
 echo   downloading MinGit from: %MG_URL%

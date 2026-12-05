@@ -52,6 +52,10 @@ if exist "%~dp0export_vm_diag.ps1" (
   echo WARN: export_vm_diag.ps1 missing in "%~dp0" - run sync first.
 )
 
+rem --- 1e) auto-update task trigger/result and runner log tail ---
+schtasks /Query /TN "wxmacro-daily-update" /V /FO LIST > "%OUT%\auto-update-task.txt" 2>&1
+if exist "%WX%\logs\hourly-update.log" powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Content -LiteralPath '%WX%\logs\hourly-update.log' -Tail 160 | Set-Content -LiteralPath '%OUT%\auto-update-log-tail.txt' -Encoding UTF8"
+
 rem --- 2) newest daily ledger, last 400 lines ---
 set "NEWEST="
 for /f "delims=" %%F in ('dir /b /o-d "%WX%\logs\*.jsonl" 2^>nul') do (

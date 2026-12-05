@@ -10,12 +10,16 @@
 webui:
   autostart_scheduler: true
 
-# 软件自动更新（Windows 端计划任务 wxmacro-daily-update 每天执行一次：
-# 拉取 GitHub 最新代码 → 停旧控制台 → 重启）。
-# 控制台「总览与设置 → 软件自动更新」保存的时间写入 .wxmacro/auto_update_time.txt，
-# 并立即更新计划任务；下次拉取代码也按这个时间重建。这里只是覆盖文件不存在时的默认值。
+# 软件自动更新（Windows 计划任务 wxmacro-daily-update：拉取代码 → 停旧控制台 → 重启）。
+# 控制台可设按天/周/月或指定时间单次执行，完整覆盖保存到 .wxmacro/auto_update_schedule.json，
+# 并同步 auto_update_time.txt 供升级迁移；保存后立即重建并验证任务，下次拉取也按此计划刷新。
+# 这里仅是 .wxmacro 没有覆盖文件时的默认值；weekday 1=周一…7=周日，month_day 为 1~31。
 auto_update:
+  frequency: daily
   time: "04:00"
+  weekday: 1
+  month_day: 1
+  once_at: ""
 
 # ---- 灵植园种子补货（用户 2026-11-29）----
 # 收获后发「一键种植#灵植#阶」并读回执：提示缺种子则去灵植商店买种子，
