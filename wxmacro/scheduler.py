@@ -6306,7 +6306,11 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         sends = _burst_send(cfg, win, scale, cmds)
         blob = _collect_burst_replies(
             cfg, win, pre, want=len(cmds),
-            accept=lambda b: any(k in b for k in ("摘星", "层", "阵亡", "气血", "轮回石")))
+            accept=lambda b: (
+                # 2026-12-06 实测：OCR 抖动会让上一条「今日摘星」面板混进技能回执，
+                # 其「曾阵亡/不可进下一层」不是新战报，必须排除，否则会反复回血。
+                not any(k in b for k in ("今日摘星", "今日挑战层数", "今日可扫最高"))
+                and any(k in b for k in ("摘星", "层", "阵亡", "气血", "轮回石"))))
         _mark_shared_skill_cd(cfg, order, now=now)
         _apply_shared_skill_board(cfg, blob)
         info = parse_zhaixing_tower(blob)
@@ -6365,8 +6369,10 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
             data["death_recovery_day"] = day
             data["entered_day"] = day
             state.save()
-            healed = _query_reply(cfg, win, scale, heal_cmd,
-                                  accept=lambda b: True, timeout=20)
+            healed = _query_reply(
+                cfg, win, scale, heal_cmd,
+                # 只收真实回血/冷却回执；accept=True 会误收并发任务的魔王播报。
+                accept=lambda b: "回血" in b or "技能冷却" in b, timeout=20)
             record_ledger(cfg, ledger, event="tower_heal", blob=(healed or "")[:200],
                           floor=data.get("floor"), day=day)
             time.sleep(step_wait)

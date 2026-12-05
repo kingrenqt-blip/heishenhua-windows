@@ -2250,7 +2250,10 @@ class TestZhaixingDeathGuard(unittest.TestCase):
              mock.patch.object(scheduler, "_burst_send",
                                return_value=[{"command": "摘星#a", "ok": True}]) as burst, \
              mock.patch.object(scheduler, "_collect_burst_replies",
-                               side_effect=lambda *a, **k: next(replies, "")), \
+                               side_effect=lambda *a, **k: (
+                                   lambda blob: blob if k["accept"](blob) else ""
+                               )(next(replies, ""))), \
+             mock.patch.object(scheduler.time, "sleep"), \
              mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
              mock.patch.object(scheduler, "_shared_skills_ready", return_value=([], [])), \
              mock.patch.object(scheduler, "_mark_shared_skill_cd"), \
@@ -2287,6 +2290,17 @@ class TestZhaixingDeathGuard(unittest.TestCase):
         self.assertIn("补打", out["why"])
         self.assertIn("第 9 层", out["why"])
         self.assertEqual(self.state.data["zhaixing_tower"].get("floor"), 9)
+
+    def test_stale_daily_panel_is_not_a_new_death_reply(self):
+        # 2026-12-06 现场：技能后 OCR 仍读到上一条今日摘星，不能当成再次阵亡反复回血。
+        out, burst, queries = self._run(
+            self.DEATH_BLOB, [self.DEATH_BLOB, self.DEATH_BLOB, self.DEATH_BLOB])
+        self.assertEqual(out["status"], "sent-unconfirmed")
+        self.assertIn("无回复", out["why"])
+        self.assertEqual(queries, ["今日摘星"])
+        self.assertEqual(burst.call_count, 3)
+        self.assertNotEqual(self.state.data["zhaixing_tower"].get("done_day"),
+                            time.strftime("%Y-%m-%d"))
 
     def test_quit_only_also_blocks_next_floor(self):
         # 主动退出没有可补打的本层战斗：仍是当日终局。
