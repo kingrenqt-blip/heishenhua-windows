@@ -5971,7 +5971,7 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
       · 阵亡 → 先发「回血」打完本层领奖，然后今日停手（不可进下一层、不可重开）
       · 通关 50 层 → 收工
       · 摘星令进入的当日 16 层起无钻石 → 停在第 15 层
-      · 轮回石额度不足 / 回复连续读不出 → 停手（不盲目连发）
+      · 轮回石额度不足 → 当日停手；技能连续无回复 → 本轮停手（不锁当天，下轮探状态再续）
 
     用户 2026-11-26 补充的硬门槛：做摘星任务必须先发查指令「背包 摘星」，有摘星令
     才能做，没有令就不能做（不发进入指令、更不用轮回石顶替）。
@@ -6394,8 +6394,15 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         if not blob:
             misses += 1
             if misses >= 3:
-                return finish("连续 3 轮摘星技能无回复，停手（不盲目连发）",
-                              status="sent-unconfirmed")
+                # 2026-12-06：连续无回复可能是 OCR 抖动/群刷屏/已阵亡。轮内必须停手
+                # 防盲发，但不应直接锁死当天——改为可恢复收本轮（清 zhaixing_active），
+                # 下一轮 tick 先查「今日摘星」：已阵亡→当日终局收工；仍存活/在战斗→续打。
+                set_zhaixing_active(cfg, False)
+                record_ledger(cfg, ledger, event="tower_miss_pause",
+                              floor=data.get("floor"), day=day, misses=misses,
+                              why="连续 3 轮摘星技能无回复，本轮停手（可恢复，下轮探状态再续）")
+                return {"status": "sent-unconfirmed", "floor": data.get("floor"),
+                        "why": "连续 3 轮摘星技能无回复，本轮停手（不锁当天，下一轮探状态再续）"}
         else:
             misses = 0
         time.sleep(step_wait)

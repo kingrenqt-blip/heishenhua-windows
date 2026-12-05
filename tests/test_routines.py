@@ -2505,6 +2505,39 @@ class TestZhaixingTokenRecoverable(unittest.TestCase):
         self.assertNotIn("zhaixing_tower", self.state.data.get("task_halt") or {})
         self.assertIsNone(zt.get("paused_day"))
 
+    def test_midclimb_no_reply_is_recoverable(self):
+        # 连续 3 轮技能无回复：本轮停手（防盲发）但不锁当天，下轮探状态再续
+        self.state.data["zhaixing_tower"]["floor"] = 8
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            if "今日摘星" in cmd:
+                return self.DAY_BLOB
+            if "背包" in cmd:
+                return self.BAG_HAS_TOKEN
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send",
+                               return_value=[{"command": "摘星#a", "ok": True}]), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=None), \
+             mock.patch.object(scheduler, "_collect_burst_replies", return_value=""), \
+             mock.patch.object(scheduler, "_shared_skills_ready", return_value=([], [])), \
+             mock.patch.object(scheduler, "_mark_shared_skill_cd"), \
+             mock.patch.object(scheduler, "_apply_shared_skill_board"), \
+             mock.patch.object(scheduler, "_send_plain"), \
+             mock.patch.object(scheduler, "_stopped", return_value=False), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             mock.patch.object(scheduler, "set_zhaixing_active"):
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
+        self.assertEqual(out["status"], "sent-unconfirmed")
+        self.assertIn("无回复", out["why"])
+        zt = self.state.data["zhaixing_tower"]
+        # 关键回归点：不写 done_day / task_halt，当天可续
+        self.assertIsNone(zt.get("done_day"))
+        self.assertNotIn("zhaixing_tower", self.state.data.get("task_halt") or {})
+
 
 class TestZhaixingAttrGate(unittest.TestCase):
     """2026-11-28：进场前发「属性」按斩杀线表算安全层数，超过就当日收工不硬闯。"""
