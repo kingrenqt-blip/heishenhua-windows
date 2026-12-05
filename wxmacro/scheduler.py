@@ -2032,13 +2032,13 @@ def parse_wealth(blob):
             num *= {"万": 10000, "亿": 100000000}.get(m.group(2), 1)
             out[key] = int(num) if num.is_integer() else num
             break
-    # 轮回石：「轮回石:持有/上限」（x/y 双数，不能套别名表单数正则）。
+    # 轮回石：「轮回石:额度/数量」（2026-12-06 用户确认，不能套别名表单数正则）。
+    # 左边是轮回boss消耗额度，右边才是兑换摘星令消耗的持有数量。
     # 实测 OCR 常在前头粘一个杂字（c轮回石 / q轮回石），re.search 从子串匹配即可。
-    # 取第一个数当持有量：凌晨轮回boss 要按「有几个轮回石」发「轮回boss#N」。
     m = re.search(r"轮回石[：:]?\s*(\d+)\s*/\s*(\d+)", text)
     if m:
-        out["轮回石"] = int(m.group(1))
-        out["轮回石上限"] = int(m.group(2))
+        out["轮回石额度"] = int(m.group(1))
+        out["轮回石数量"] = int(m.group(2))
     return out
 
 
@@ -3399,8 +3399,9 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
 
 
 # ---- 双修↔副本 12 小时状态机（用户 2026-11-23）----
-# 规则（2026-12-03 用户确认）：
-#   1) 双修按「实际开始时间」满 12 小时才结束；早于 12h 一律不结束双修。
+# 规则（2026-12-06 用户确认）：
+#   1) 双修当天按「实际开始时间」满 12 小时才结束；跨天后，打怪/合欢任一未满
+#      则可提前结束双修、开副本做任务，不必等满 12h；两项都完成则继续双修。
 #   2) 满 12h 后不限时段：打怪/合欢任一未满 → 结束双修、开副本继续任务；
 #      两项都完成 → 再双修（重新计时 12h）。
 #   3) 副本中：打怪 + 合欢魔主当天都做完 → 立刻结束副本回双修（不再挂满 12h）。
@@ -3600,6 +3601,12 @@ def _dd_enter_dungeon(cfg, win, scale, state):
     record(cfg, "dd_enter", command=cmd, layer=layer, level=level,
            ok=bool(sent.get("ok")), raw=blob[:120])
     return sent, level, layer
+
+
+def _dd_crossed_day(started_at, now_ts):
+    """挂机实际开始时间与当前时间是否已经跨过本地自然日。"""
+    return (time.strftime("%Y-%m-%d", time.localtime(started_at))
+            != time.strftime("%Y-%m-%d", time.localtime(now_ts)))
 
 
 def _dd_sync_observation(state, obs, now_ts):
@@ -3996,6 +4003,7 @@ def _run_dual_dungeon(cfg, win, scale, state):
     elapsed = obs["minutes"] * 60 if obs["minutes"] is not None else now_ts - started
     hours = elapsed / 3600.0
     full = elapsed >= DUAL_CYCLE_SEC
+    crossed_day = _dd_crossed_day(started, now_ts)
     drift_note = "（已按游戏状态纠正本地记录）" if drifted else ""
 
     if mode == "dungeon":
@@ -4070,11 +4078,14 @@ def _run_dual_dungeon(cfg, win, scale, state):
         return {"status": "sent", "phase": "dual", "steps": steps,
                 "why": reason + drift_note}
 
-    # 双修中：按游戏实际持续时长，满 12h 才结束
-    if not full:
+    # 双修中：当天未满 12h 不结束；跨天且今日打怪/合欢未完成时可提前结束。
+    # 今日任务已满额则不提前打断，继续挂到满 12h 后再按原规则续双修。
+    if not full and (not crossed_day or tasks_done):
         return {"status": "skipped",
-                "why": "双修未满 12 小时（%.1f/12h）%s" % (hours, drift_note)}
+                "why": "双修未满 12 小时（%.1f/12h）%s%s" % (
+                    hours, "，今日任务已完成" if crossed_day else "", drift_note)}
     # 2026-12-03：满 12h 后只看两份任务台账，不再限制凌晨窗口。
+    # 2026-12-06：跨天且任务未完时走同一副本分支，但允许未满 12h。
     mark = _reply_mark(cfg, win)
     steps = [_send_plain(cfg, win, scale, "结束双修")]
     if not tasks_done:
@@ -4090,8 +4101,9 @@ def _run_dual_dungeon(cfg, win, scale, state):
                 _send_plain(cfg, win, scale, "进入副本#%d" % layer),
             ]
         _dd_transition(state, "dungeon", now_ts)
+        reason = "双修满 12h" if full else "双修跨天未满 12h"
         return {"status": "sent", "phase": "dungeon", "level": level, "layer": layer,
-                "steps": steps, "why": "双修满 12h，开副本完成打怪/合欢" + drift_note}
+                "steps": steps, "why": reason + "，开副本完成打怪/合欢" + drift_note}
     # 打怪+合欢都做完 → 再双修（重新计时 12h）
     steps.append(_send_plain(cfg, win, scale, "双修"))
     if parse_dd_busy(_peek_reply(cfg, win, mark)):
@@ -6030,17 +6042,26 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         if (prog.get("token") or 0) > 0:
             return True
         if not sec.get("exchange_cmd") or ex_done >= ex_max:
+            record_ledger(cfg, ledger, event="tower_refill_fail", reason="exchange_capped",
+                          ex_done=ex_done, ex_max=ex_max, day=day)
             return False
         wealth = _query_reply(cfg, win, scale, sec.get("wealth_cmd") or "财富",
                               accept=lambda b: "轮回石" in b or "财富" in b,
                               timeout=20, changed=False)
-        stones = parse_wealth(wealth or "").get("轮回石")
+        stones = parse_wealth(wealth or "").get("轮回石数量")
         if stones is None or stones <= 0:
+            # 2026-12-06：补令失败必须留痕——之前 stones 读不出/为 0 时静默返回，
+            # 分不清「没石头」还是「没读到」，排查要翻多个文件。
+            record_ledger(cfg, ledger, event="tower_refill_fail", reason="no_stone",
+                          stones=stones, ex_done=ex_done, ex_max=ex_max,
+                          blob=(wealth or "")[:160], day=day)
             return False
         tokens = (exchange_zhaixing_token(cfg, win, scale, sec, ledger, day,
                                           bag_cmd=status_cmd, source="tower-refill")
                   or {}).get("tokens")
         if (tokens or 0) <= 0:
+            record_ledger(cfg, ledger, event="tower_refill_fail", reason="exchange_empty",
+                          stones=stones, tokens=tokens, ex_done=ex_done, ex_max=ex_max, day=day)
             return False
         ex_done += 1
         data["exchange_day"] = day
@@ -6131,13 +6152,13 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
             ex_max = int(sec.get("exchange_daily_max", 1) or 0)
             ex_done = int(data.get("exchange_day_count") or 0) if data.get("exchange_day") == day else 0
             if do_exchange and ex_cmd and ex_done < ex_max:
-                # 兑换消耗轮回石（用户 2026-11-30）：先「财富」确认有石头，
-                # 0 就不白换，直接今日暂停（包里没令、也没法换）。
+                # 兑换消耗右值轮回石数量（2026-12-06 用户确认）：先「财富」确认，
+                # 数量 0 就不白换，直接今日暂停；左值额度为 0 不影响兑换。
                 wealth_blob = _query_reply(
                     cfg, win, scale, sec.get("wealth_cmd") or "财富",
                     accept=lambda b: "财富" in b or "轮回石" in b,
                     timeout=20, changed=False)
-                stones = int(parse_wealth(wealth_blob or "").get("轮回石") or 0)
+                stones = int(parse_wealth(wealth_blob or "").get("轮回石数量") or 0)
                 record_ledger(cfg, ledger, event="tower_exchange_gate",
                               stones=stones, day=day)
                 if stones <= 0:
@@ -6293,6 +6314,18 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                 why = ("阵亡" if ninfo["died"] else
                        "摘星令不足" if ninfo["token_short"] else
                        "轮回石额度不足" if ninfo["no_quota"] else "今日已结束")
+                # 2026-12-06：摘星令不足可恢复（之后有轮回石就能「兑换#1」换 15 个令
+                # 续爬），不能写 done_day/task_halt 锁死当天——只收本轮，下一轮 tick
+                # 第 2 步背包令=0 时会自动兑换补令再续爬。阵亡/已结束/轮回石额度不足
+                # 才是当日终局，仍 finish。与「首次进场没令不锁当天」的既有行为对齐。
+                if ninfo["token_short"] and not (ninfo["died"] or ninfo["ended"]):
+                    set_zhaixing_active(cfg, False)
+                    record_ledger(cfg, ledger, event="tower_token_pause",
+                                  floor=data.get("floor"), day=day,
+                                  why="摘星令不足，可恢复暂停（有轮回石时下轮补令续爬）")
+                    return {"status": "skipped", "floor": data.get("floor"),
+                            "why": "进第 %s 层摘星令不足，本轮暂停（有轮回石可兑换时下轮自动补令续爬）"
+                                   % (data.get("floor") or "?")}
                 return finish("进第 %s 层被拒（%s），停在上一层" % (data.get("floor") or "?", why))
             if ninfo["floor"] and ninfo["floor"] >= int(data.get("floor") or 0):
                 data["floor"] = ninfo["floor"]
@@ -6332,6 +6365,16 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                 why = ("阵亡" if ninfo["died"] else
                        "摘星令不足" if ninfo["token_short"] else
                        "轮回石额度不足" if ninfo["no_quota"] else "今日已结束")
+                # 2026-12-06：同 need_enter 分支——摘星令不足可恢复，不锁当天，
+                # 只收本轮，下一轮自动兑换补令续爬；终局（阵亡/结束/轮回石不足）才 finish。
+                if ninfo["token_short"] and not (ninfo["died"] or ninfo["ended"]):
+                    set_zhaixing_active(cfg, False)
+                    record_ledger(cfg, ledger, event="tower_token_pause",
+                                  floor=data["floor"], day=day,
+                                  why="摘星令不足，可恢复暂停（有轮回石时下轮补令续爬）")
+                    return {"status": "skipped", "floor": data["floor"],
+                            "why": "进第 %d 层摘星令不足，本轮暂停（有轮回石可兑换时下轮自动补令续爬）"
+                                   % data["floor"]}
                 return finish("进第 %d 层被拒（%s），停在上一层"
                               % (data["floor"], why))
             if ninfo["floor"] and ninfo["floor"] >= data["floor"]:
@@ -6373,13 +6416,13 @@ def _run_lunhui_boss(cfg, win, scale, state, task=None):
     """凌晨轮回boss + 兑换摘星令流水线（用户 2026-11-26）。
 
     顺序（用户原话）：
-      1) 发「财富」读轮回石持有量 N（parse_wealth 的「轮回石」）
+      1) 发「财富」读轮回石「额度/数量」：左值额度供轮回boss，右值数量供兑换
       2) 屏幕 poll：别人发了轮回boss（战斗进行中）就等他打完，
          期间自己不召唤、不抢；超时放弃本轮召唤
-      3) 没人打且 N>0 → 发「轮回boss#N」（有几个轮回石发几个），
+      3) 没人打且额度 N>0 → 发「轮回boss#N」（有多少额度发多少），
          紧接着立刻发「boss#a」抢归属，不让别人抢（用户选只发 a）
       4) 发「背包 摘星」查令（用户 2026-11-30 改：原「背包 摘星令」读不出）。
-         兑换消耗轮回石：轮回石 0（如 0/0）→ 不白换；包里有令 → 摘星照常，
+         兑换消耗右值轮回石数量：数量 0 → 不白换；包里有令 → 摘星照常，
          包里也没令 → 写 zhaixing_tower.paused_day，摘星任务当日暂停
 
     「轮回boss#N」「兑换#1」命中 forbidden，但它们是用户明确授权的自动化，
@@ -6416,13 +6459,14 @@ def _run_lunhui_boss(cfg, win, scale, state, task=None):
                       why=why, day=day, **extra)
         return {"status": status, "why": why, **extra}
 
-    # 1) 财富读轮回石持有量。changed=True 扫描新增块，避免被刷屏挤掉。
+    # 1) 财富读轮回石额度/数量。changed=True 扫描新增块，避免被刷屏挤掉。
     wealth_blob = _query_reply(
         cfg, win, scale, wealth_cmd,
         accept=lambda b: "财富" in b or "轮回石" in b,
         timeout=20)
     w = parse_wealth(wealth_blob or "")
-    stones = int(w.get("轮回石") or 0)
+    stones = int(w.get("轮回石额度") or 0)       # 左值：轮回boss可用额度
+    stone_qty = int(w.get("轮回石数量") or 0)   # 右值：兑换摘星令可用数量
     record_ledger(cfg, ledger, event="wealth", parsed=w, day=day)
     if not wealth_blob:
         # 2026-12-01：财富读不出时不能按「0 轮回石」收尾——finish 会写 done_day，
@@ -6456,7 +6500,7 @@ def _run_lunhui_boss(cfg, win, scale, state, task=None):
         record_ledger(cfg, ledger, event="waited_other", waited=waited, day=day)
 
     # 3) 召唤 + 立刻发 a 抢归属。两条在 SEND_LOCK 内连发，间隔压到最小。
-    sent = {"stones": stones}
+    sent = {"stones": stones, "stone_qty": stone_qty}
     if stones > 0:
         summon = summon_tpl % stones if "%d" in summon_tpl else summon_tpl
         sends = _burst_send(cfg, win, scale, [summon, grab_cmd], gap=0.3)
@@ -6464,12 +6508,12 @@ def _run_lunhui_boss(cfg, win, scale, state, task=None):
                       commands=[s["command"] for s in sends], stones=stones, day=day)
         sent.update({"summon": summon, "grab": grab_cmd})
     else:
-        record_ledger(cfg, ledger, event="no_stones", why="轮回石 0，不召唤", day=day)
+        record_ledger(cfg, ledger, event="no_stones", why="轮回石额度 0，不召唤", day=day)
 
     # 4) 背包查摘星令（用户 2026-11-30：发「背包 摘星」，回执「［24］摘星令（14）」）。
-    #    兑换摘星令消耗轮回石：财富里「轮回石：0/0」= 无从兑换，只查包不白换；
-    #    包里有令 → 摘星照常做；包里也没令 → 今日暂停摘星（不再每 15 分钟空查）。
-    can_exchange = stones > 0
+    #    兑换摘星令只消耗右值数量；左值额度为 0 不影响兑换（如 0/1 仍可兑换）。
+    #    包里有令 → 摘星照常做；包里也没令且数量为 0 → 今日暂停摘星。
+    can_exchange = stone_qty > 0
     bag_blob = _query_reply(
         cfg, win, scale, bag_cmd,
         accept=lambda b: "摘星令" in b or "背包" in b,
@@ -6493,12 +6537,12 @@ def _run_lunhui_boss(cfg, win, scale, state, task=None):
         zdata["paused_day"] = day              # 无令且无石：摘星任务今日暂停
         state.save()
         record_ledger(cfg, ledger, event="zhaixing_paused",
-                      why="轮回石 %d 无法兑换且背包无摘星令，今日摘星暂停" % stones,
+                      why="轮回石数量 %d 无法兑换且背包无摘星令，今日摘星暂停" % stone_qty,
                       day=day)
     record_ledger(cfg, ledger, event="token_check", tokens=tokens, day=day)
     sent.update({"tokens": tokens, "exchanged": exchanged})
-    return finish("sent", "轮回石%d→%s，摘星令%s%s%s"
-                  % (stones, sent.get("summon") or "跳过召唤", tokens,
+    return finish("sent", "轮回石额度%d/数量%d→%s，摘星令%s%s%s"
+                  % (stones, stone_qty, sent.get("summon") or "跳过召唤", tokens,
                      "，已兑换并确认补令" if exchanged else "",
                      "，今日摘星暂停" if (tokens == 0 and not can_exchange) else ""),
                   **sent)
@@ -6556,15 +6600,18 @@ def _run_daguai(cfg, win, scale, state, task=None):
     dd = state.data.get("dual_dungeon") or {}
     if dd.get("phase") == "dual" and isinstance(dd.get("started_at"), (int, float)):
         obs, _err = _dd_observe(cfg, win, scale)
-        elapsed = now - float(dd.get("started_at"))
+        started = float(dd.get("started_at"))
+        elapsed = now - started
         mode = "dual"
         if obs is not None:
             mode = obs["mode"]
             if obs["minutes"] is not None:
                 elapsed = obs["minutes"] * 60
-        if mode == "dual" and elapsed < DUAL_CYCLE_SEC:
+                started = now - elapsed
+        if (mode == "dual" and elapsed < DUAL_CYCLE_SEC
+                and not _dd_crossed_day(started, now)):
             return {"status": "skipped",
-                    "why": "双修未满 12 小时（%.1f/12h），打怪不结束双修" % (elapsed / 3600.0)}
+                    "why": "双修当天未满 12 小时（%.1f/12h），打怪不结束双修" % (elapsed / 3600.0)}
 
     # 0) 用户 2026-11-29：打怪优先于双修——先「结束双修」，再「进入副本#N」，
     #    否则角色在双修里，「打怪」只会被「请先发送【开始副本】或【进入副本#层数】」

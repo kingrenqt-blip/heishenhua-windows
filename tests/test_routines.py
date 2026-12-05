@@ -814,11 +814,35 @@ class TestRoutines(unittest.TestCase):
         self.state.save()
 
     def test_dual_under_12h_never_ends(self):
-        # 用户 2026-11-23：没满 12h 绝不结束双修
-        self._seed_dd("dual", 11 * 3600)
-        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_11H,))
+        # 同一天内没满 12h 绝不结束双修；固定到中午，避免测试在凌晨被跨天规则放行。
+        fixed_now = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
+        with mock.patch.object(scheduler.time, "time", return_value=fixed_now):
+            self._seed_dd("dual", 11 * 3600)
+            out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_11H,))
         self.assertEqual(out["status"], "skipped")
         self.assertIn("未满 12 小时", out["why"])
+        self.assertEqual(sent, [])
+
+    def test_dual_cross_day_under_12h_with_tasks_opens_dungeon(self):
+        # 2026-12-06 用户：双修跨天后，即使未满 12h，也可结束并做今日打怪/合欢。
+        fixed_now = datetime.now().replace(hour=6, minute=0, second=0, microsecond=0).timestamp()
+        with mock.patch.object(scheduler.time, "time", return_value=fixed_now):
+            self._seed_dd("dual", 11 * 3600, daguai_today=3)
+            out, sent = self._run("dungeon_loop",
+                                  query_replies=(STATUS_DUAL_11H, ROLE_BLOB))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertIn("跨天未满 12h", out["why"])
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#10"])
+
+    def test_dual_cross_day_under_12h_tasks_done_keeps_dual(self):
+        # 跨天但今日打怪/合欢都完成时，不为做任务而提前结束双修。
+        fixed_now = datetime.now().replace(hour=6, minute=0, second=0, microsecond=0).timestamp()
+        with mock.patch.object(scheduler.time, "time", return_value=fixed_now):
+            self._seed_dd("dual", 11 * 3600, daguai_today=8, hehuan_today=5)
+            out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_11H,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("今日任务已完成", out["why"])
         self.assertEqual(sent, [])
 
     def test_dual_12h_with_daguai_left_opens_dungeon(self):
@@ -893,14 +917,24 @@ class TestRoutines(unittest.TestCase):
         return self._run("daguai", query_replies=query_replies, dual_open=dual_open)
 
     def test_daguai_does_not_end_dual_before_12h(self):
-        # 2026-12-02 实测事故：10:07「打怪」预处理发了「结束双修」，把只挂了
-        # 26 分钟的双修结算掉。双修未满 12h 时打怪必须整轮跳过、一条指令都不发。
+        # 2026-12-02 实测事故：同一天未满 12h 时打怪必须整轮跳过、一条指令都不发。
+        fixed_now = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
         dual_26m = STATUS_DUAL_11H.replace("持续时长11小时0分钟", "持续时长26分钟")
-        self._seed_dd("dual", 26 * 60, daguai_today=2)
-        out, sent = self._run_daguai(query_replies=(dual_26m,))
+        with mock.patch.object(scheduler.time, "time", return_value=fixed_now):
+            self._seed_dd("dual", 26 * 60, daguai_today=2)
+            out, sent = self._run_daguai(query_replies=(dual_26m,))
         self.assertEqual(out["status"], "skipped")
         self.assertIn("未满 12 小时", out["why"])
         self.assertEqual(sent, [])
+
+    def test_daguai_cross_day_ends_dual_before_12h(self):
+        # 跨天后打怪入口自身也要放行，不能依赖状态机恰好先执行。
+        fixed_now = datetime.now().replace(hour=6, minute=0, second=0, microsecond=0).timestamp()
+        with mock.patch.object(scheduler.time, "time", return_value=fixed_now):
+            self._seed_dd("dual", 11 * 3600, daguai_today=2)
+            out, sent = self._run_daguai(query_replies=(STATUS_DUAL_11H, ROLE_BLOB))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束双修", "进入副本#10", "打怪"])
 
     def test_daguai_ends_full_dual_outside_morning_window(self):
         # 2026-12-03 用户：打怪在双修满 12h 后不限时段执行；即使旧测试夹具
@@ -2185,7 +2219,9 @@ class TestZhaixingTokenGate(unittest.TestCase):
     WEALTH_EMPTY = ("======我的财富====== 💰金币：313,606,760 💎钻石：7,139 "
                     "💠精粹：1 🔄轮回石：0/0 🎉副本经验加成0%")
     WEALTH_FULL = ("======我的财富====== 💰金币：313,606,760 💎钻石：7,139 "
-                   "🔄轮回石：3/5 🎉副本经验加成0%")
+                   "🔄轮回石：0/5 🎉副本经验加成0%")
+    WEALTH_QUOTA_ONLY = ("======我的财富====== 💰金币：313,606,760 💎钻石：7,139 "
+                         "🔄轮回石：3/0 🎉副本经验加成0%")
     BAG_HAS_TOKEN = "==================\n［24］摘星令（14）\n==================\n⚠️背包已使用112/210，"
     BAG_NO_TOKEN = "==================\n⚠️背包已使用112/210，没有摘星令"
 
@@ -2257,13 +2293,26 @@ class TestZhaixingTokenGate(unittest.TestCase):
         self.assertNotIn("暂停", out["why"])
 
     def test_lunhui_with_stones_exchanges_when_no_token(self):
-        # 轮回石 3/5 且背包没令 → 照旧两段式兑换换 15 个
-        out, calls, _, _ = self._run_lunhui(self.WEALTH_FULL, self.BAG_NO_TOKEN,
-                                            exchange=True)
+        # 0/5 = 轮回额度 0、持有数量 5：不召唤，但仍可两段式兑换 15 个摘星令。
+        out, calls, _, burst = self._run_lunhui(self.WEALTH_FULL, self.BAG_NO_TOKEN,
+                                                exchange=True)
         self.assertEqual(len(calls), 1)          # exchange_zhaixing_token 被调
+        self.assertEqual(out["stones"], 0)
+        self.assertEqual(out["stone_qty"], 5)
         self.assertEqual(out["tokens"], 15)
         self.assertTrue(out["exchanged"])
+        burst.assert_not_called()
         self.assertIsNone(self.state.data["zhaixing_tower"].get("paused_day"))
+
+    def test_lunhui_summons_by_quota_not_quantity(self):
+        # 3/0 = 轮回额度 3、持有数量 0：按左值发「轮回boss#3」，不能拿数量兑换。
+        out, _, ex_mock, burst = self._run_lunhui(
+            self.WEALTH_QUOTA_ONLY, self.BAG_HAS_TOKEN)
+        self.assertEqual(out["stones"], 3)
+        self.assertEqual(out["stone_qty"], 0)
+        self.assertEqual(out["summon"], "轮回boss#3")
+        self.assertEqual(burst.call_args.args[3], ["轮回boss#3", "boss#a"])
+        ex_mock.assert_not_called()
 
     def test_tower_skips_when_paused(self):
         # 暂停日：摘星塔每 15 分钟的 tick 直接静默跳过，一条查询都不发
@@ -2336,9 +2385,85 @@ class TestZhaixingTokenGate(unittest.TestCase):
         self.assertEqual(out["status"], "skipped")
 
     def test_tower_no_token_with_stones_exchanges(self):
-        # 爬塔途中令耗尽但轮回石 3/5 → 正常兑换补令
+        # 爬塔途中令耗尽，但财富右值数量 0/5 仍有 5 个可兑换 → 正常补令
         out, ex_mock, _ = self._run_tower(self.BAG_NO_TOKEN, self.WEALTH_FULL)
         ex_mock.assert_called_once()
+
+
+class TestZhaixingTokenRecoverable(unittest.TestCase):
+    """2026-12-06：爬到中途进下一层被「摘星令不足」拒绝时是可恢复暂停，
+    不写 done_day/task_halt 锁死当天——之后有轮回石可「兑换#1」补令，下一轮接着爬。
+    （对照：阵亡/今日已结束/轮回石额度不足才是当日终局，仍写 done_day。）"""
+
+    DAY_BLOB = "@龙霸天今日挑战层数:3/50历史最高通关:第9层当前进度:无轮回石额度:0/1(每层消耗10)"
+    BAG_HAS_TOKEN = "［24］摘星令（3）"
+    BAG_NO_TOKEN = "没有摘星令"
+    WEALTH_EMPTY = "🔄轮回石：0/0"
+    NEED_ENTER = "@龙霸天x上一层已通关,请先发送【进入#摘星楼】挑战第4层(每层须先进入再发送【摘星#技能】)"
+    TOKEN_SHORT = "@龙霸天摘星令不足"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhaixing_recover_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.cfg.raw.setdefault("zhaixing_tower", {}).update({
+            "use_token": True, "status_cmd": "背包 摘星",
+            "exchange_cmd": "兑换#1", "exchange_confirm_cmd": "确认兑换",
+            "exchange_when_no_token": True, "exchange_daily_max": 1,
+            "step_wait_sec": 0})
+        self.state = safety.State(self.cfg)
+        self.day = time.strftime("%Y-%m-%d")
+        zt = self.state.data.setdefault("zhaixing_tower", {})
+        zt.update(day=self.day, entered_day=self.day, floor=3)
+        self.state.save()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self):
+        bag_calls = {"n": 0}
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            if "今日摘星" in cmd:
+                return self.DAY_BLOB
+            if "背包" in cmd:
+                bag_calls["n"] += 1
+                # 第 2 步门槛查询时有令（放行进场）；补令复核时已无令
+                return self.BAG_HAS_TOKEN if bag_calls["n"] == 1 else self.BAG_NO_TOKEN
+            if "财富" in cmd:
+                return self.WEALTH_EMPTY
+            if "进入#摘星楼" in cmd:
+                return self.TOKEN_SHORT
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send",
+                               return_value=[{"command": "摘星#a", "ok": True}]), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=None), \
+             mock.patch.object(scheduler, "_collect_burst_replies", return_value=self.NEED_ENTER), \
+             mock.patch.object(scheduler, "_shared_skills_ready", return_value=([], [])), \
+             mock.patch.object(scheduler, "_mark_shared_skill_cd"), \
+             mock.patch.object(scheduler, "_apply_shared_skill_board"), \
+             mock.patch.object(scheduler, "_send_plain"), \
+             mock.patch.object(scheduler, "_stopped", return_value=False), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             mock.patch.object(scheduler, "set_zhaixing_active"):
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
+        return out
+
+    def test_midclimb_token_short_is_recoverable(self):
+        out = self._run()
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("摘星令不足", out["why"])
+        zt = self.state.data["zhaixing_tower"]
+        # 关键回归点：不写 done_day / task_halt / paused_day，当天有令即可续爬
+        self.assertIsNone(zt.get("done_day"))
+        self.assertNotIn("zhaixing_tower", self.state.data.get("task_halt") or {})
+        self.assertIsNone(zt.get("paused_day"))
 
 
 class TestZhaixingAttrGate(unittest.TestCase):
