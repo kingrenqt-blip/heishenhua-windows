@@ -5961,14 +5961,14 @@ def exchange_zhaixing_token(cfg, win, scale, sec, ledger, day,
 def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     """摘星楼逐层爬塔（用户 2026-11-26 官方指令原文）。
 
-    一轮：先查「今日摘星」判断今天能不能做（死过/今日已结束 → 当日停手，绝不进
-    下一层；用户 2026-11-30 定为先看能不能做再查令）→ 查「背包 摘星」确认有令 →
+    一轮：先查「今日摘星」判断今天能不能做（曾阵亡 → 回血补打当前层，绝不进
+    下一层；主动退出/今日已结束 → 当日停手）→ 查「背包 摘星」确认有令 →
     进入#摘星楼（可选用摘星令）→ 循环「摘星#技能」：a（神威斩）每轮必发，q/w/e 走秘境+世界boss 共用冷却池，
     冷却中的跳过，放过的写进共用池；发完统一收一次回复。
 
     收工条件（原文）：
-      · 今日摘星显示曾阵亡/今日挑战已结束 → 当日停手，不进下一层（2026-11-27）
-      · 阵亡 → 先发「回血」打完本层领奖，然后今日停手（不可进下一层、不可重开）
+      · 今日摘星显示曾阵亡 → 直接续打当前层；本层补打领奖后当日停手，不进下一层
+      · 阵亡 → 先发「回血」并继续发技能，打完本层领奖后才当日停手（不可进下一层、不可重开）
       · 通关 50 层 → 收工
       · 摘星令进入的当日 16 层起无钻石 → 停在第 15 层
       · 轮回石额度不足 → 当日停手；技能连续无回复 → 本轮停手（不锁当天，下轮探状态再续）
@@ -6012,6 +6012,9 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         data["day"] = day
         if paused:
             data["paused_day"] = paused
+
+    # 当日阵亡补打标记：跨进程/跨轮保留，只允许继续当前层，绝不能再进下一层。
+    death_recovery = data.get("death_recovery_day") == day
 
     def finish(reason, status="skipped"):
         """今日收工：写 done_day 让后续 tick 静默，清进行中标记放世界boss出来。"""
@@ -6105,7 +6108,7 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     #    是否可以做）。实测回执（带空格/全角冒号，normalize 已兼容）：
     #    「今日挑战层数：7/50 …当前进度：今日挑战已结束（曾阵亡/退出），
     #    不可进下一层或从第 1 层重开 轮回石额度：0/0（每层消耗10）」。
-    #    死过/今日已结束 → 当日收工，连背包都不用查（兑换每天 1 次，留给明天）。
+    #    曾阵亡 → 直接补打当前层；主动退出/今日已结束 → 当日收工。
     progress_cmd = sec.get("progress_cmd") or "今日摘星"
     daily_blob = _query_reply(
         cfg, win, scale, progress_cmd,
@@ -6118,23 +6121,34 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     if daily.get("today_floor"):
         data["today_floor"] = daily["today_floor"]
         state.save()
-    if daily.get("died") or daily.get("blocked_next"):
-        if daily.get("died"):
-            reason = "第 %s 层曾阵亡" % (daily.get("today_floor") or "?")
-        else:
-            reason = "今日挑战已结束（曾退出），不可进下一层"
-        return finish("「%s」显示%s，今日不再进下一层"
-                      % (progress_cmd, reason))
+    if daily.get("died"):
+        # 2026-12-06 实测：阵亡后 Boss 仍有残血，游戏明确允许「回血」后用
+        # 「摘星#技能」继续本层挑战并领奖；禁止的是进入下一层/从第 1 层重开。
+        # 直接进入本层补打，不查令、不重进，也不能在这里 finish 锁死当天。
+        cur = daily.get("current_floor") or daily.get("today_floor") or data.get("floor")
+        if cur:
+            data["floor"] = cur
+        data["entered_day"] = day
+        data["death_recovery_day"] = day
+        death_recovery = True
+        state.save()
+        record_ledger(cfg, ledger, event="tower_resume_after_death",
+                      floor=cur, day=day, blob=(daily_blob or "")[:200])
+    elif daily.get("blocked_next"):
+        return finish("「%s」显示今日挑战已结束（曾退出），不可进下一层" % progress_cmd)
 
     # 2) 第二条查「背包 摘星」：包里有摘星令才能做（用户 2026-11-26/27）。
-    #    用户强调过三次，令是门槛；没令直接兑换或跳过。
-    prog_blob = _query_reply(cfg, win, scale, status_cmd,
-                             accept=lambda b: any(k in b for k in (
-                                 "摘星", "背包", "轮回石", "层", "物品", "未找到", "没有")),
-                             timeout=20, changed=False)
-    prog = parse_zhaixing_progress(prog_blob or "")
-    record_ledger(cfg, ledger, event="tower_status", parsed=prog,
-                  blob=(prog_blob or "")[:200], day=day)
+    #    用户强调过三次，令是门槛；没令直接兑换或跳过。阵亡补打已在层内，不查令。
+    prog_blob = ""
+    prog = {}
+    if not death_recovery:
+        prog_blob = _query_reply(cfg, win, scale, status_cmd,
+                                 accept=lambda b: any(k in b for k in (
+                                     "摘星", "背包", "轮回石", "层", "物品", "未找到", "没有")),
+                                 timeout=20, changed=False)
+        prog = parse_zhaixing_progress(prog_blob or "")
+        record_ledger(cfg, ledger, event="tower_status", parsed=prog,
+                      blob=(prog_blob or "")[:200], day=day)
     if use_token and prog_blob and prog.get("token") is None:
         # 回执读到了但解析不出摘星令数量（撞上没见过的措辞）：记一条原文，
         # 便于发现新回执格式并补进 parse_zhaixing_progress，避免门槛误判。
@@ -6142,11 +6156,11 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                       blob=(prog_blob or "")[:200], day=day)
     quota = prog.get("quota")
     # 查令没回复 = 没确认有没有令：当场停手（用户 2026-11-27）
-    if use_token and prog.get("token") is None and not prog_blob:
+    if use_token and not death_recovery and prog.get("token") is None and not prog_blob:
         return {"status": "sent-unconfirmed",
                 "why": "查「%s」没有回复，没确认有无摘星令，下轮再查" % status_cmd}
 
-    if use_token:
+    if use_token and not death_recovery:
         have = prog.get("token")
         if have is not None and have <= 0:
             # 令 0（用户 2026-11-26）：先「兑换#1」再「确认兑换」换 15 个（用户
@@ -6206,7 +6220,7 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     attr_cmd = sec.get("attr_cmd") or "属性"
     attr_gate_on = sec.get("attr_gate", True) is not False
     safe_floor = None
-    if attr_gate_on:
+    if attr_gate_on and not death_recovery:
         attr_blob = _query_reply(
             cfg, win, scale, attr_cmd,
             accept=lambda b: "属性" in b or "等级" in b, timeout=20, changed=False)
@@ -6302,13 +6316,17 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         record_ledger(cfg, ledger, event="tower_skill", commands=sent,
                       cooling=[k for k, _ in cooling], parsed=info,
                       floor=data.get("floor"), blob=(blob or "")[:300], day=day)
-        if info.get("floor"):
+        if info.get("floor") and not (death_recovery and info["cleared"]):
+            # 补打胜利后的「第 N+1 层」只是禁止进入的目标层，不能覆盖当前补打层。
             data["floor"] = info["floor"]
         # 2026-11-27 实测（用户截图 @好运气）：技能被回「上一层已通关，请先
         # 发送【进入#摘星楼】挑战第5层」。这里「第5层」是**目标层**（info.floor
         # 已在上面记成 5，绝不能走 cleared 分支再 +1 成 6）。正确动作：立刻重发
         # 进入指令进这一层；若重发后仍读成 need_enter，说明进不去，停手别刷屏。
         if info["need_enter"]:
+            if death_recovery:
+                return finish("第 %s 层阵亡后补打完成并领奖，今日不进入下一层"
+                              % (data.get("floor") or "?"))
             nxt, ninfo = _enter_with_refill(next_cmd, "tower_reenter")
             if not nxt:
                 return finish("进第 %s 层无回复，停在上一层" % (data.get("floor") or "?"),
@@ -6341,17 +6359,26 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
             set_zhaixing_active(cfg, True, ttl, floor=data.get("floor"))
             continue
         if info["died"]:
-            # 原文：阵亡后可回血打完本层领奖，但不可进下一层／不可重开
+            # 2026-12-06 实测原文：「请先【回血】，再发送【摘星#技能】继续本层挑战」。
+            # 回血不是收工：保留当前层和补打标记，下一批技能继续打残留的 Boss。
+            death_recovery = True
+            data["death_recovery_day"] = day
+            data["entered_day"] = day
+            state.save()
             healed = _query_reply(cfg, win, scale, heal_cmd,
                                   accept=lambda b: True, timeout=20)
-            record_ledger(cfg, ledger, event="tower_heal", blob=(healed or "")[:200], day=day)
-            return finish("第 %s 层阵亡，已回血打完本层（今日不进下一层）"
-                          % (data.get("floor") or "?"))
+            record_ledger(cfg, ledger, event="tower_heal", blob=(healed or "")[:200],
+                          floor=data.get("floor"), day=day)
+            time.sleep(step_wait)
+            continue
         if info["no_quota"]:
             return finish("%s，停在第 %s 层"
                           % ("摘星令不足" if info["token_short"] else "轮回石额度不足",
                              data.get("floor") or "?"))
         if info["cleared"]:
+            if death_recovery:
+                return finish("第 %s 层阵亡后补打完成并领奖，今日不进入下一层"
+                              % (data.get("floor") or "?"))
             data["floor"] = int(data.get("floor") or 0) + 1
             state.save()
             if data["floor"] >= max_floor:
@@ -6396,7 +6423,7 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
             if misses >= 3:
                 # 2026-12-06：连续无回复可能是 OCR 抖动/群刷屏/已阵亡。轮内必须停手
                 # 防盲发，但不应直接锁死当天——改为可恢复收本轮（清 zhaixing_active），
-                # 下一轮 tick 先查「今日摘星」：已阵亡→当日终局收工；仍存活/在战斗→续打。
+                # 下一轮 tick 先查「今日摘星」：已阵亡→回血补打当前层；仍存活/在战斗→续打。
                 set_zhaixing_active(cfg, False)
                 record_ledger(cfg, ledger, event="tower_miss_pause",
                               floor=data.get("floor"), day=day, misses=misses,

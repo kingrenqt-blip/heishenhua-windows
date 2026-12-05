@@ -2200,11 +2200,23 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
 
 
 class TestZhaixingDeathGuard(unittest.TestCase):
-    """2026-11-27：发「今日摘星」看到今日曾阵亡/已结束 → 当日停手，不进下一层。"""
+    """阵亡只禁止续层：先回血补完当前层并领奖，才当日收工；主动退出仍直接收工。"""
 
     DEATH_BLOB = ("@龙霸天今日挑战层数:8/50历史最高通关:第8层今日可扫最高:第7层"
                   "当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开"
                   "轮回石额度:0/2(每层消耗10)")
+    ALIVE_BATTLE_BLOB = ("@龙霸天今日挑战层数:9/50历史最高通关:第9层"
+                         "当前进度:第9层(战斗中)轮回石额度:0/0(每层消耗10)")
+    DEATH_REPORT = (
+        "@龙霸天🏹『龙霸天』使用【刑天断首刃】向『昆仑穷奇狂兽』发起一招【业火红莲】"
+        "🤜30588/25465=>10800/10800，造成伤害73038"
+        "🤛『昆仑穷奇狂兽』进行反击74875/74875=>10315/11188，造成总伤害290465"
+        "❤️进攻方0/178,144❤️防守方424,609/1,080,000💔 第 9 层中被击倒（生命 0）【阵亡】"
+        "❤️防守方仍残留 424,609/1,080,000请先【回血】，再发送【摘星#技能】继续本层挑战"
+        "击败本层仍可领取奖励，但不可进入下一层，也不可今日从第 1 层重开")
+    CLEAR_BLOB = ("@龙霸天通关第9层!【胜利结束】发送【进入#摘星楼】挑战下一层"
+                  "@龙霸天上一层已通关,请先发送【进入#摘星楼】挑战第10层"
+                  "(每层须先进入再发送【摘星#技能】)")
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="zhaixing_death_")
@@ -2212,55 +2224,78 @@ class TestZhaixingDeathGuard(unittest.TestCase):
         with open(self.cfg_path, "w", encoding="utf-8") as fh:
             fh.write(YAML)
         self.cfg = Config.load(self.cfg_path)
+        self.cfg.raw.setdefault("zhaixing_tower", {}).update({
+            "use_token": True, "status_cmd": "背包 摘星", "step_wait_sec": 0})
         self.state = safety.State(self.cfg)
         self.task = {"name": "zhaixing_tower"}
 
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, daily_blob):
+    def _run(self, daily_blob, skill_blobs=()):
+        queries = []
+        replies = iter(skill_blobs)
+
         def fake_query(cfg, win, scale, cmd, **kw):
+            queries.append(cmd)
             if "今日摘星" in cmd:
                 return daily_blob
+            if "背包" in cmd:
+                return "［24］摘星令（9）"
+            if cmd == "回血":
+                return "回血成功178144/178144"
             return ""
 
         with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
-             mock.patch.object(scheduler, "_burst_send") as burst, \
-             mock.patch.object(scheduler, "_send_plain") as plain, \
+             mock.patch.object(scheduler, "_burst_send",
+                               return_value=[{"command": "摘星#a", "ok": True}]) as burst, \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               side_effect=lambda *a, **k: next(replies, "")), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_shared_skills_ready", return_value=([], [])), \
+             mock.patch.object(scheduler, "_mark_shared_skill_cd"), \
+             mock.patch.object(scheduler, "_apply_shared_skill_board"), \
+             mock.patch.object(scheduler, "_stopped", return_value=False), \
              mock.patch.object(scheduler, "record"), \
              mock.patch.object(scheduler, "record_ledger"), \
              mock.patch.object(scheduler, "set_zhaixing_active"):
             out = scheduler._run_zhaixing_tower(
                 self.cfg, object(), 1.0, self.state, self.task)
-        return out, burst, plain
+        return out, burst, queries
 
-    def test_death_stops_before_enter_and_skills(self):
-        out, burst, plain = self._run(self.DEATH_BLOB)
+    def test_daily_death_resumes_current_floor_without_reenter(self):
+        out, burst, queries = self._run(self.DEATH_BLOB, [self.CLEAR_BLOB])
         self.assertEqual(out["status"], "skipped")
-        self.assertIn("阵亡", out["why"])
+        self.assertIn("补打", out["why"])
         self.assertIn("第 8 层", out["why"])
-        # 死过就不再发进入指令、不发技能
-        burst.assert_not_called()
-        plain.assert_not_called()
-        # 当日写 done_day / task_halt，后续 tick 静默
+        # 曾阵亡不等于本层已领奖：直接续打，不查令/属性、不重新进场。
+        self.assertEqual(queries, ["今日摘星"])
+        burst.assert_called_once()
         zt = self.state.data["zhaixing_tower"]
         self.assertEqual(zt["done_day"], time.strftime("%Y-%m-%d"))
-        self.assertIn("阵亡", zt.get("done_reason") or "")
+        self.assertEqual(zt.get("floor"), 8)
         self.assertEqual(zt.get("today_floor"), 8)
         self.assertEqual(self.state.data["task_halt"].get("zhaixing_tower"),
                          time.strftime("%Y-%m-%d"))
-        # 再跑一次直接 skipped（done_day 生效）
-        out2, _, _ = self._run(self.DEATH_BLOB)
-        self.assertEqual(out2["status"], "skipped")
+
+    def test_skill_death_heals_and_continues_until_clear(self):
+        out, burst, queries = self._run(
+            self.ALIVE_BATTLE_BLOB, [self.DEATH_REPORT, self.CLEAR_BLOB])
+        self.assertEqual(burst.call_count, 2)  # 阵亡回血后继续出手，不是回血就结束
+        self.assertEqual(queries.count("回血"), 1)
+        self.assertFalse(any("进入#摘星楼" in cmd for cmd in queries))
+        self.assertIn("补打", out["why"])
+        self.assertIn("第 9 层", out["why"])
+        self.assertEqual(self.state.data["zhaixing_tower"].get("floor"), 9)
 
     def test_quit_only_also_blocks_next_floor(self):
-        # 「退出」导致的今日结束：died=False 但 blocked_next=True，同样不进层
+        # 主动退出没有可补打的本层战斗：仍是当日终局。
         blob = ("@龙霸天今日挑战层数:5/50当前进度:今日挑战已结束(退出),不可进下一层")
-        out, burst, plain = self._run(blob)
+        out, burst, queries = self._run(blob)
         self.assertEqual(out["status"], "skipped")
         self.assertIn("退出", out["why"])
+        self.assertEqual(queries, ["今日摘星"])
         burst.assert_not_called()
-        plain.assert_not_called()
 
 
 class TestZhaixingTokenGate(unittest.TestCase):
@@ -2380,9 +2415,9 @@ class TestZhaixingTokenGate(unittest.TestCase):
         self.assertIn("暂停", out["why"])
         q.assert_not_called()
 
-    def test_daily_check_first_blocks_before_bag_query(self):
-        # 用户 2026-11-30：先发「今日摘星」判断能不能做；真实回执（带空格/
-        # 全角冒号）显示已结束 → 当日收工，连「背包 摘星」都不发。
+    def test_daily_death_resumes_before_bag_query(self):
+        # 真实回执（带空格/全角冒号）显示曾阵亡：直接补打第 7 层，不查背包；
+        # 本层通关领奖后才写 done_day，全程不发进入下一层指令。
         daily_blob = ("🌟 今日摘星\n开始时间：2026-11-30 00:13:58\n"
                       "今日挑战层数：7/50\n历史最高通关：第 9 层\n"
                       "今日可扫最高：第 8 层\n当前进度：今日挑战已结束（曾阵亡/退出），"
@@ -2396,7 +2431,9 @@ class TestZhaixingTokenGate(unittest.TestCase):
             return ""
 
         with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
-             mock.patch.object(scheduler, "_burst_send"), \
+             mock.patch.object(scheduler, "_burst_send", return_value=[]), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               return_value="@龙霸天通关第7层!【胜利结束】"), \
              mock.patch.object(scheduler, "_send_plain"), \
              mock.patch.object(scheduler, "record"), \
              mock.patch.object(scheduler, "record_ledger"), \
@@ -2404,10 +2441,11 @@ class TestZhaixingTokenGate(unittest.TestCase):
             out = scheduler._run_zhaixing_tower(
                 self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
         self.assertEqual(out["status"], "skipped")
-        self.assertIn("曾阵亡", out["why"])   # died 优先于 blocked_next 显示
+        self.assertIn("补打", out["why"])
         self.assertEqual(order, ["今日摘星"])      # 背包查询没发生
         zt = self.state.data["zhaixing_tower"]
         self.assertEqual(zt.get("today_floor"), 7)  # 真实回执全字段解析正确
+        self.assertEqual(zt.get("floor"), 7)
         self.assertEqual(zt.get("done_day"), self.day)
 
     def _run_tower(self, bag_blob, wealth_blob):
@@ -2487,7 +2525,7 @@ class TestZhaixingTokenGate(unittest.TestCase):
 class TestZhaixingTokenRecoverable(unittest.TestCase):
     """2026-12-06：爬到中途进下一层被「摘星令不足」拒绝时是可恢复暂停，
     不写 done_day/task_halt 锁死当天——之后有轮回石可「兑换#1」补令，下一轮接着爬。
-    （对照：阵亡/今日已结束/轮回石额度不足才是当日终局，仍写 done_day。）"""
+    （对照：本层补打领奖/主动退出/轮回石额度不足才是当日终局，仍写 done_day。）"""
 
     DAY_BLOB = "@龙霸天今日挑战层数:3/50历史最高通关:第9层当前进度:无轮回石额度:0/1(每层消耗10)"
     BAG_HAS_TOKEN = "［24］摘星令（3）"

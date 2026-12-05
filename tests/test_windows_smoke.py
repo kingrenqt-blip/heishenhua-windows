@@ -1127,7 +1127,7 @@ class TestDaguaiAttackRoutineBothSides(unittest.TestCase):
 
 
 class TestZhaixingDeathGuardBothSides(unittest.TestCase):
-    """2026-11-27：两端都要发「今日摘星」查阵亡，死过当日不进下一层。"""
+    """两端都要发「今日摘星」查阵亡：回血补打当前层，领奖后当日不进下一层。"""
 
     def test_death_guard_present_both_sides(self):
         for root in (WIN_ROOT, MAC_ROOT):
@@ -1138,9 +1138,11 @@ class TestZhaixingDeathGuardBothSides(unittest.TestCase):
             self.assertIn('out["blocked_next"]', src, root)
             self.assertIn('今日挑战层数', src, root)
             self.assertIn('今日挑战已结束|不可进下一层', src, root)
-            # routine 进场前查今日摘星并按死亡停手
+            # routine 进场前查今日摘星；曾阵亡进入补打状态，而不是直接当日锁死。
             self.assertIn('progress_cmd = sec.get("progress_cmd")', src, root)
-            self.assertIn('if daily.get("died") or daily.get("blocked_next"):', src, root)
+            self.assertIn('if daily.get("died"):', src, root)
+            self.assertIn('data["death_recovery_day"] = day', src, root)
+            self.assertIn("tower_resume_after_death", src, root)
             self.assertIn("tower_daily_check", src, root)
             # 配置里带 progress_cmd: 今日摘星
             with open(os.path.join(root, "config.yaml"), encoding="utf-8") as fh:
