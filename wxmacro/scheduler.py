@@ -2182,7 +2182,10 @@ def parse_zhaixing_progress(blob):
         out["token"] = int(m.group(1))
         if m.group(2):
             out["token_max"] = int(m.group(2))
-    elif re.search(r"没有摘星令|无摘星令", blob):
+    elif re.search(r"没有摘星令|无摘星令|没有[^，。；\n]*摘星|无[^，。；\n]*摘星", blob):
+        # 2026-12-06：空背包回执「背包中没有名称含『摘星』的物品」也算没令（token=0），
+        # 不能落回 None——否则第 2 步「令<=0 就兑换/暂停」闸门对这种措辞不触发，
+        # 没令没石头时会每 15 分钟空跑一轮。兼容「没有…摘星/无…摘星」的空背包措辞。
         out["token"] = 0
     # 当前进度:第N层(战斗中) —— 玩家已经在某层战斗中（手动/上一轮留下的进度），
     # 此时不应再发「进入」指令，直接发技能继续打（2026-12-04 实测：进场回执
@@ -6132,6 +6135,11 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     prog = parse_zhaixing_progress(prog_blob or "")
     record_ledger(cfg, ledger, event="tower_status", parsed=prog,
                   blob=(prog_blob or "")[:200], day=day)
+    if use_token and prog_blob and prog.get("token") is None:
+        # 回执读到了但解析不出摘星令数量（撞上没见过的措辞）：记一条原文，
+        # 便于发现新回执格式并补进 parse_zhaixing_progress，避免门槛误判。
+        record_ledger(cfg, ledger, event="tower_token_unknown",
+                      blob=(prog_blob or "")[:200], day=day)
     quota = prog.get("quota")
     # 查令没回复 = 没确认有没有令：当场停手（用户 2026-11-27）
     if use_token and prog.get("token") is None and not prog_blob:

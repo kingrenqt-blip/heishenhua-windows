@@ -2389,6 +2389,46 @@ class TestZhaixingTokenGate(unittest.TestCase):
         out, ex_mock, _ = self._run_tower(self.BAG_NO_TOKEN, self.WEALTH_FULL)
         ex_mock.assert_called_once()
 
+    EMPTY_BAG_WORDING = "@龙霸天背包中没有名称含「摘星」的物品"
+
+    def test_tower_empty_bag_wording_no_stones_pauses(self):
+        # 2026-12-06：空背包措辞「没有名称含『摘星』的物品」也解析成 token=0，
+        # 没令没石头 → 当日暂停、不白发兑换（旧版解析成 None，闸门不触发会空跑）。
+        out, ex_mock, plain = self._run_tower(self.EMPTY_BAG_WORDING, self.WEALTH_EMPTY)
+        ex_mock.assert_not_called()
+        plain.assert_not_called()
+        self.assertEqual(self.state.data["zhaixing_tower"].get("paused_day"), self.day)
+        self.assertEqual(out["status"], "skipped")
+
+    def test_tower_empty_bag_wording_with_stones_exchanges(self):
+        # 空背包措辞 + 有轮回石 → 正常兑换补令
+        out, ex_mock, _ = self._run_tower(self.EMPTY_BAG_WORDING, self.WEALTH_FULL)
+        ex_mock.assert_called_once()
+
+    def test_tower_unparseable_bag_logs_unknown(self):
+        # 读不出令数的非空回执：记 tower_token_unknown，便于发现新回执格式
+        events = []
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            if "背包" in cmd:
+                return "完全无关的回执foo"
+            if "财富" in cmd:
+                return self.WEALTH_EMPTY
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send"), \
+             mock.patch.object(scheduler, "_send_plain"), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger",
+                               side_effect=lambda cfg, ledger, **f: events.append(f.get("event"))), \
+             mock.patch.object(scheduler, "set_zhaixing_active"), \
+             mock.patch.object(scheduler, "exchange_zhaixing_token",
+                               return_value={"tokens": 15, "bag": ""}):
+            scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
+        self.assertIn("tower_token_unknown", events)
+
 
 class TestZhaixingTokenRecoverable(unittest.TestCase):
     """2026-12-06：爬到中途进下一层被「摘星令不足」拒绝时是可恢复暂停，
