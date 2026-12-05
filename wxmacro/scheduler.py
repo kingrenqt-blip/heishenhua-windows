@@ -3602,7 +3602,7 @@ def _dd_enter_dungeon(cfg, win, scale, state):
         record(cfg, "dd_enter_escalate", command=cmd, layer=layer,
                ok=bool(sent.get("ok")), raw=blob[:120])
     record(cfg, "dd_enter", command=cmd, layer=layer, level=level,
-           ok=bool(sent.get("ok")), raw=blob[:120])
+           ok=bool(sent.get("ok")) or "已切换到【" in blob, raw=blob[:120])
     return sent, level, layer
 
 
@@ -6698,8 +6698,8 @@ def _run_daguai(cfg, win, scale, state, task=None):
         record(cfg, "daguai_pre", step="enter_escalate", command=enter_cmd,
                layer=layer, ok=bool(sent1.get("ok")), raw=(blob1 or "")[:120])
     record(cfg, "daguai_pre", step="enter", command=enter_cmd, layer=layer,
-           ok=bool(sent1.get("ok")), note=note, retried=retried,
-           raw=(blob1 or "")[:120])
+           ok=bool(sent1.get("ok")) or "已切换到【" in (blob1 or ""),
+           note=note, retried=retried, raw=(blob1 or "")[:120])
 
     # 1) 发「打怪」并读回复，确认怪已召唤出来
     pre = _pre_sky_block(cfg, win)
@@ -6728,14 +6728,22 @@ def _run_daguai(cfg, win, scale, state, task=None):
     cmds = ["boss#" + k for k in order]
     pre2 = _pre_sky_block(cfg, win)
     sends = _burst_send(cfg, win, scale, cmds)
-    hit_blob = _collect_burst_replies(cfg, win, pre2, want=len(cmds),
-                                      accept=_is_daguai_attack_reply)
-    _mark_worldboss_skill_cd(state, cfg, order, now=now)
-    cd_board = _apply_worldboss_skill_board(state, cfg, hit_blob, now=now)
     sent_cmds = [s["command"] for s in sends if s["ok"]]
+    if not sent_cmds:
+        rec = {"task": name, "commands": [], "attempted": cmds,
+               "cooling": [k for k, _ in cooling], "raw": ""}
+        record(cfg, "daguai_attack", **rec)
+        return {"status": "skipped", "command": "打怪", "summoned": True,
+                "skills": [], "cooling": [k for k, _ in cooling],
+                "why": "技能指令均未确认发送，本轮不计打怪次数，下轮重试"}
+    hit_blob = _collect_burst_replies(cfg, win, pre2, want=len(sent_cmds),
+                                      accept=_is_daguai_attack_reply)
+    sent_order = [c.rsplit("#", 1)[-1] for c in sent_cmds]
+    _mark_worldboss_skill_cd(state, cfg, sent_order, now=now)
+    cd_board = _apply_worldboss_skill_board(state, cfg, hit_blob, now=now)
     state.save()
-    rec = {"task": name, "commands": sent_cmds, "cooling": [k for k, _ in cooling],
-           "raw": (hit_blob or "")[:200]}
+    rec = {"task": name, "commands": sent_cmds, "attempted": cmds,
+           "cooling": [k for k, _ in cooling], "raw": (hit_blob or "")[:200]}
     if cd_board:
         rec["cd_left"] = {k: (round(v[1] - now, 1) if v[1] else "ready")
                           for k, (_, v) in cd_board.items()}
@@ -7605,6 +7613,8 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                 state.refresh_task_cfg()
                 win = capture.find_window(cfg)
                 img = capture.capture(win)
+                if state.data.pop("sched_error", None) is not None:
+                    state.save()
                 fp = safety.fingerprint(ocr.recognize(capture.crop_ratio(img, cfg.region("messages"))))
                 if safety.layout_changed(state.fingerprint, fp):
                     record(cfg, "layout_changed", prev=state.fingerprint, cur=fp, shot=snapshot(cfg, win, "layout"))
@@ -7668,8 +7678,19 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
             except capture.WindowNotFound as exc:
                 print(json.dumps({"status": "waiting-window", "why": str(exc)}, ensure_ascii=False))
                 record(cfg, "waiting-window", why=str(exc))
+            except capture.CaptureError as exc:
+                # 截图失败常是窗口切换/录屏瞬时失败；保留错误提示并等下一 tick 恢复，
+                # 不能像普通程序缺陷一样退出整条调度线程。
+                traceback.print_exc()
+                act.release_all()
+                record(cfg, "sched_capture_error",
+                       why="%s: %s" % (type(exc).__name__, exc))
+                state.data["sched_error"] = {
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                    "why": str(exc),
+                }
+                state.save()
             except Exception as exc:
-                # 截图权限缺失等致命错误：写进 state 让网页状态区直接显示原因，
                 # 不再让「启动按钮点了没反应」——线程退出前把报错亮出来
                 traceback.print_exc()
                 act.release_all()

@@ -582,6 +582,34 @@ class TestEffectiveTasks(unittest.TestCase):
         err = self.state.data.get("sched_error") or {}
         self.assertIn("屏幕录制权限", err.get("why", ""))
 
+    def test_run_loop_capture_error_recovers_next_tick(self):
+        import threading
+
+        self._disable_all()
+        stop = threading.Event()
+        calls = []
+
+        def flaky_capture(win):
+            calls.append(1)
+            if len(calls) == 1:
+                raise capture.CaptureError("截图失败：could not create image from window")
+            stop.set()
+            return object()
+
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", side_effect=flaky_capture), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]):
+            scheduler.run_loop(self.cfg, self.state, True, stop_event=stop, tick_sec=0)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("sched_error", self.state.data)
+        path = os.path.join(self.cfg.state_dir, "logs",
+                            time.strftime("%Y%m%d") + ".jsonl")
+        with open(path, encoding="utf-8") as fh:
+            events = [json.loads(line).get("event") for line in fh]
+        self.assertIn("sched_capture_error", events)
+        self.assertNotIn("sched_crash", events)
+
     def test_run_loop_task_error_does_not_stop_other_tasks(self):
         # 2026-11-21 18:00 六界应援抛 AttributeError，旧逻辑直接终止整条调度，
         # 20:00 的西行证道就全都不会跑了
@@ -1993,7 +2021,7 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def _run(self, summon_blob=DAGUAI_SUMMON_BLOB, hit_blob=BOSS_HIT_BLOB, pool=None,
-             role_blob=None, enter_reply=""):
+             role_blob=None, enter_reply="", send_ok=True, plain_ok=True):
         task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
         if role_blob is None:
             # 默认 107 级 → 第 10 层
@@ -2007,7 +2035,7 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
 
         def fake_send_plain(cfg, win, scale, text, wait=1.5):
             self.plains.append(text)
-            return {"command": text, "ok": True, "verified": True}
+            return {"command": text, "ok": plain_ok, "verified": True}
 
         collect_calls = [0]
         heal = "双修" in (enter_reply or "") or "正在副本中" in (enter_reply or "")
@@ -2034,7 +2062,7 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
 
         def fake_burst(cfg, win, scale, commands, gap=0.8):
             self.bursts.append(list(commands))
-            return [{"command": c, "ok": True, "verified": True} for c in commands]
+            return [{"command": c, "ok": send_ok, "verified": True} for c in commands]
 
         with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
              mock.patch("wxmacro.scheduler.safety.verify_target",
@@ -2078,6 +2106,32 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         out = self._run(pool={"q": now + 100, "w": now + 100})
         self.assertEqual(self.bursts[0], ["boss#e", "boss#a"])
         self.assertEqual(out["cooling"], ["w", "q"])
+
+    def test_unconfirmed_skills_not_counted_or_marked_cooling(self):
+        now = time.time()
+        out = self._run(send_ok=False)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(out["skills"], [])
+        self.assertIn("未确认发送", out["why"])
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+        self.assertEqual(self.state.task_sent_today("daguai"), 0)
+        self.assertIsNotNone(self.state.last_fire("daguai"))
+        pool = scheduler._shared_skill_pool(self.cfg)
+        for key in ("e", "w", "q"):
+            self.assertLessEqual(pool.get(key, 0), now)
+
+    def test_enter_game_success_overrides_ocr_confirmation_false(self):
+        out = self._run(
+            enter_reply="@龙霸天已切换到【龙骨废墟】(10层)发送【打怪】开始战斗",
+            plain_ok=False)
+        self.assertTrue(out["summoned"])
+        path = os.path.join(self.cfg.state_dir, "logs",
+                            time.strftime("%Y%m%d") + ".jsonl")
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh]
+        enter = [r for r in rows if r.get("event") == "daguai_pre"
+                 and r.get("step") == "enter"][-1]
+        self.assertTrue(enter["ok"])
 
     def test_enter_blocked_by_dual_auto_heals_then_enters(self):
         # 2026-11-29 21:24 实测：「结束双修」回复错位未生效，「进入副本#10」被
