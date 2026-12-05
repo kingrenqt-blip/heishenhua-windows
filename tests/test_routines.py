@@ -1603,7 +1603,7 @@ class TestWorldbossRoutine(unittest.TestCase):
     e>w>q 连发、a 无 CD 必发；发过的技能写进独立池（本地 600 秒兜底），
     再用连发回复里的技能面板 cd:HH:MM:SS 覆盖，CD 一过就四个技能全发。
     共用 skill_cd 只属于争霸/乱斗，不再连坐世界boss。
-    技能不限次数（冷却好了就发），24 只限每天召唤次数。"""
+    今日已进攻 24/24 后停止技能攻击，次日自动恢复。"""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="worldboss_exec_")
@@ -1846,7 +1846,7 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.assertIsNone(scheduler.parse_boss_quota(""))
 
     def test_quota_has_room_keeps_attacking_past_old_cap(self):
-        # 用户 2026-11-21：攻击不封顶，召唤额度没满就一直打
+        # 未满 24/24 时，技能冷却好了就继续打
         today = time.strftime("%Y-%m-%d")
         wb = self._alive_state(ticks=1)
         wb["attacks"] = {"day": today, "count": 20}
@@ -1854,15 +1854,31 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
         self.assertEqual(self.state.data["worldboss"]["attacks"]["count"], 24)
 
-    def test_quota_full_attacks_continue(self):
-        # 用户 2026-11-21：技能不限次数，24/24 只限召唤，攻击照打
+    def test_quota_full_stops_attacks(self):
+        # 用户 2026-12-05：24/24 是今日进攻上限，满额后连无 CD 的 a 也不能发。
         today = time.strftime("%Y-%m-%d")
         wb = self._alive_state(ticks=1)
         wb["attacks"] = {"day": today, "count": 24}
-        out = self._run(wb=wb, status_reply="世界boss:今日已进攻24/24场")
-        self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
-        self.assertEqual(self.state.data["worldboss"]["attacks"]["count"], 28)
+        out = self._run(wb=wb, status_reply="生命:40000/100000 世界boss:今日已进攻24/24场")
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("24/24", out["why"])
+        self.assertEqual(self.bursts, [])
+        self.assertEqual(self.state.data["worldboss"]["attacks"]["count"], 24)
         self.assertEqual(self.state.data["worldboss"]["quota_used"], 24)
+        self.assertTrue(self.state.data["worldboss"]["quota_full_seen"])
+        self.assertNotIn("heal_cast", self.state.data["worldboss"])
+
+    def test_quota_full_cached_stops_attacks_when_status_unreadable(self):
+        # 已确认满额后，即使后续「状态」OCR 失败也不能恢复发技能。
+        today = time.strftime("%Y-%m-%d")
+        wb = self._alive_state(ticks=1)
+        wb.update(quota_used=24, quota_total=24, quota_full_seen=True)
+        wb["attacks"] = {"day": today, "count": 24}
+        out = self._run(wb=wb, status_reply="")
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("24/24", out["why"])
+        self.assertEqual(self.bursts, [])
+        self.assertEqual(self.state.data["worldboss"]["attacks"]["count"], 24)
 
     def test_summon_quota_full_slows_probes(self):
         # 召唤达上限：探测间隔拉长到 summon_max_wait_sec，不再每 10 分钟点一次召唤
@@ -1905,10 +1921,14 @@ class TestWorldbossRoutine(unittest.TestCase):
         yesterday = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
         out = self._run(query_replies=(BOSS_SUMMON_BLOB,),
                         wb={"day": yesterday, "alive": True, "ticks": 9, "dead_at": 1,
+                            "quota_used": 24, "quota_total": 24, "quota_full_seen": True,
                             "attacks": {"day": yesterday, "count": 15}})
         wb = self.state.data["worldboss"]
         self.assertEqual(wb["day"], time.strftime("%Y-%m-%d"))
         self.assertIsNone(wb["dead_at"])
+        self.assertIsNone(wb["quota_used"])
+        self.assertIsNone(wb["quota_total"])
+        self.assertFalse(wb["quota_full_seen"])
         self.assertEqual(wb["attacks"]["count"], 0)
         self.assertEqual(out["probe"], "alive")
 

@@ -421,6 +421,16 @@ class State:
         cap = int(task.get("daily_max") or 0)
         if cap and self.task_sent_today(task["name"], now) >= cap:
             return False, "今日已达任务上限 %d 次" % cap
+        # routine 可写 tasks[name].next_fire_at：冷却跳过后按游戏真实冷却到点重排，
+        # 不再死等 interval_sec。西行闯劫难游戏 CD ~8.5 分钟 < 配置 10 分钟，死等会
+        # 白空出一段无冷却窗口，用户被迫手动发；到点即放行并绕过 interval 本轮。
+        # 这里只读不写（网页状态轮询也会调 due），覆盖由 routine 进函数时消费掉。
+        override = self.data.get("tasks", {}).get(task["name"], {}).get("next_fire_at")
+        if override is not None:
+            override = float(override)
+            if now < override:
+                return False, "冷却重试中（剩 %.0fs）" % (override - now)
+            return True, "冷却结束，立即重试"
         last = self.last_fire(task["name"])
         interval = float(task.get("interval_sec") or 0)
         if interval and last is not None:

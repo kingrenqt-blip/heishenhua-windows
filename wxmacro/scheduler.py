@@ -1924,10 +1924,10 @@ RE_BOSS_QUOTA = re.compile(r"(?:进攻|召唤)[:：\s]*(\d+)\s*/\s*(\d+)")
 
 
 def parse_boss_quota(blob):
-    """「状态」回复 → (今日已召唤场次, 每天召唤上限)；读不出返回 None。
+    """「状态」回复 → (今日已进攻/召唤场次, 每日上限)；读不出返回 None。
 
-    实测：`世界boss:今日已进攻1/24场`。用户 2026-11-21：这个 24 是每天召唤
-    上限，技能攻击不限次数（冷却好了就发），所以只用来给召唤降频。
+    实测：`世界boss:今日已进攻1/24场`。用户 2026-12-05：24/24 后当日停止
+    世界boss技能攻击；状态后续读不出时也沿用已保存的满额状态。
     """
     if not blob:
         return None
@@ -5104,6 +5104,11 @@ def _run_xixing(cfg, win, scale, state, task=None):
     slay_skills = [str(s) for s in (sec.get("slay_skills") or ["a", "q", "w", "e"])]
     day = time.strftime("%Y-%m-%d")
     data = state.data.setdefault("xixing", {})
+    # 上一轮冷却写的 tasks[name].next_fire_at 把本轮放行了：进来就消费掉，
+    # 避免残留影响下一轮调度（due 只读不删）。
+    tname = (task or {}).get("name")
+    if tname:
+        state.data.setdefault("tasks", {}).setdefault(tname, {}).pop("next_fire_at", None)
     # 22:00 收尾任务（xixing_finish）要在白天那轮「到 81 停机」之后接着领功德，
     # 所以先在停机判断之前把它认出来（用户 2026-11-28：22 点发 领取#证道功德）。
     finish_only = bool((task or {}).get("finish_only"))
@@ -5285,12 +5290,23 @@ def _run_xixing(cfg, win, scale, state, task=None):
     if info.get("finished") or info.get("layer") == 81:
         return finish_81(info, "road")
     if info.get("cooldown_sec"):
+        cd = int(info["cooldown_sec"])
+        # 按游戏真实冷却到点重排本轮：cd>0 用 cd+缓冲；cd=-1（冷却中但读不出秒数）
+        # 退到 60 秒轮询，尽快抓到冷却结束的空窗，别死等 10 分钟把窗口让给手动发。
+        wait = cd + 10 if cd > 0 else 60
+        if tname:
+            state.data.setdefault("tasks", {}).setdefault(tname, {})["next_fire_at"] = time.time() + wait
+            state.save()
         return {"status": "skipped",
-                "why": "闯劫难冷却中（%s 秒），下轮再试" % info["cooldown_sec"], "parsed": info}
+                "why": "闯劫难冷却中（%s 秒），%ds 后重试" % (cd, wait), "parsed": info}
 
     now = time.time()
     last_nan = float(data.get("last_nan_at") or 0)
-    if now - last_nan < interval:
+    # 面板读得到且上面已通过冷却判定（info 无 cooldown_sec）时直接放行——游戏真实
+    # 冷却 (~8.5 分钟) 比本地 interval (10 分钟) 短，再用 interval 二次拦会白等 ~2
+    # 分钟，把无冷却窗口让给用户手动发。只有面板读不出时才退回间隔兜底防盲发。
+    panel_readable = bool(road) and bool(info)
+    if not panel_readable and last_nan and (now - last_nan) < interval:
         return {"status": "skipped",
                 "why": "距上次闯劫难 %.0fs < %ds，跳过（防冷却中静默空发）" % (now - last_nan, interval)}
 
@@ -6679,10 +6695,9 @@ def _run_worldboss(cfg, win, scale, state):
       争霸用自己的面板独立判冷却、乱斗仍用 skill_cd，都不进这个池。
     - 血量低于 heal_below_ratio 先发「回血」再打（用户 2026-11-20：「状态」查血量），
       回血后记 heal_cd 冷却，冷却内不再重复查。
-    - 用户 2026-11-21：技能不限次数——只要召唤出来、冷却好了就可以打，不按
-      自记次数封顶；「状态」里的 今日已进攻X/24场 是每天召唤上限（召唤满 24
-      次后只拉长探测间隔等别人召唤，攻击照打）。轮回boss 是独立任务，群里的
-      轮回boss 文字不影响世界boss，读到也照常查询重探、不停打。
+    - 用户 2026-12-05：「状态」里的 今日已进攻X/24场 是每日进攻上限；满额后
+      当日停发所有 boss 技能，状态识别失败也沿用已保存的满额标记，次日重置。
+      轮回boss 是独立任务，群里的轮回boss 文字不影响世界boss，读到也照常查询重探。
     """
     if state is None:
         return {"status": "failed", "why": "缺状态"}
@@ -6702,7 +6717,7 @@ def _run_worldboss(cfg, win, scale, state):
     data = state.data.setdefault("worldboss", {})
     if data.get("day") != day:
         data.update(day=day, alive=None, ticks=0, dead_at=None, unclear_streak=0,
-                    quota_full_seen=False)
+                    quota_used=None, quota_total=None, quota_full_seen=False)
     att = data.setdefault("attacks", {})
     if att.get("day") != day:
         att = data["attacks"] = {"day": day, "count": 0}
@@ -6720,24 +6735,37 @@ def _run_worldboss(cfg, win, scale, state):
         # 点了停止后不再往下打，避免按钮按了还在发 boss#a/q/w/e。
         if _stopped():
             return {"status": "stopped", "why": "已点停止"}
-        # 每轮先查「状态」：血量低先回血（用户 2026-11-20），顺带记游戏召唤
-        # 额度（用户 2026-11-21：24 只限每天召唤次数，攻击不限次、冷却好了就发）
+        # 每轮先查「状态」：血量低先回血，顺带记游戏进攻额度。已确认满额时
+        # 不再查状态也不发技能，避免后续 OCR 抖动把门禁重新放开。
+        total = int(data.get("quota_total") or summon_max)
+        used = data.get("quota_used")
+        if data.get("quota_full_seen") or (used is not None and int(used) >= total):
+            data["quota_full_seen"] = True
+            state.save()
+            return {"status": "skipped",
+                    "why": "今日世界BOSS已进攻 %s/%s，停止发技能"
+                           % (used if used is not None else total, total)}
         status = _query_reply(cfg, win, scale, "状态",
                               accept=lambda b: "血" in b or "生命" in b or "进攻" in b or "召唤" in b,
                               timeout=20, changed=False)
+        quota = parse_boss_quota(status or "")
+        if quota:
+            was_full = bool(data.get("quota_full_seen"))
+            data["quota_used"], data["quota_total"] = quota
+            if quota[0] >= quota[1]:
+                data["quota_full_seen"] = True
+                state.save()
+                if not was_full:
+                    record(cfg, "worldboss_quota", used=quota[0], total=quota[1],
+                           reason="今日进攻已达上限，停止技能攻击")
+                return {"status": "skipped",
+                        "why": "今日世界BOSS已进攻 %d/%d，停止发技能" % quota}
         hp = parse_hp(status or "")
         if hp and hp[0] < hp[1] * heal_below and now >= float(data.get("heal_cast") or 0):
             _query_reply(cfg, win, scale, "回血", accept=lambda b: True, timeout=20)
             data["heal_cast"] = now + heal_cd
             state.save()
             record(cfg, "worldboss_heal", hp=list(hp), raw=(status or "")[:200])
-        quota = parse_boss_quota(status or "")
-        if quota:
-            data["quota_used"], data["quota_total"] = quota
-            if quota[0] >= quota[1] and not data.get("quota_full_seen"):
-                data["quota_full_seen"] = True
-                record(cfg, "worldboss_quota", used=quota[0], total=quota[1],
-                       reason="召唤已达上限，攻击不受影响")
         # 技能连发（用户 2026-11-25 改）：秘境+世界boss 共用冷却池（同一组
         # 技能），到点的 e>w>q 连发，a（神威斩）无 CD 每轮必发；争霸/乱斗
         # 各用自己的池，不进这里。连发后统一读一次回复判击杀/轮回boss 红线，
@@ -6805,8 +6833,8 @@ def _run_worldboss(cfg, win, scale, state):
     if alive is False and dead_at and now - dead_at < summon_min:
         left_min = (summon_min - (now - dead_at)) / 60
         return {"status": "skipped", "why": "boss 已死，约 %.0f 分钟后可再召唤" % left_min}
-    # 用户 2026-11-21：每天最多召唤 summon_max 次（「状态」可查）。召唤已达上限
-    # 就把探测间隔拉长——自己不召唤，但别人召唤出来的 boss 技能照打（攻击不限次）
+    # 召唤/探测已达上限时使用长间隔；探测到 boss 存活后，攻击分支仍会检查
+    # 今日进攻额度，24/24 时只停技能，不在这里误发 boss#a/q/w/e。
     throttle = attempt_min
     total = data.get("quota_total") or summon_max
     if data.get("quota_used") is not None and data["quota_used"] >= total:
