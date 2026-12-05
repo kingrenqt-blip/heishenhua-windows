@@ -2232,7 +2232,7 @@ class TestZhaixingDeathGuard(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, daily_blob, skill_blobs=()):
+    def _run(self, daily_blob, skill_blobs=(), heal_reply="回血成功178144/178144"):
         queries = []
         replies = iter(skill_blobs)
 
@@ -2243,7 +2243,7 @@ class TestZhaixingDeathGuard(unittest.TestCase):
             if "背包" in cmd:
                 return "［24］摘星令（9）"
             if cmd == "回血":
-                return "回血成功178144/178144"
+                return heal_reply
             return ""
 
         with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
@@ -2271,8 +2271,8 @@ class TestZhaixingDeathGuard(unittest.TestCase):
         self.assertEqual(out["status"], "skipped")
         self.assertIn("补打", out["why"])
         self.assertIn("第 8 层", out["why"])
-        # 曾阵亡不等于本层已领奖：直接续打，不查令/属性、不重新进场。
-        self.assertEqual(queries, ["今日摘星"])
+        # 曾阵亡不等于本层已领奖：先确认回血再续打，不查令/属性、不重新进场。
+        self.assertEqual(queries, ["今日摘星", "回血"])
         burst.assert_called_once()
         zt = self.state.data["zhaixing_tower"]
         self.assertEqual(zt["done_day"], time.strftime("%Y-%m-%d"))
@@ -2297,8 +2297,17 @@ class TestZhaixingDeathGuard(unittest.TestCase):
             self.DEATH_BLOB, [self.DEATH_BLOB, self.DEATH_BLOB, self.DEATH_BLOB])
         self.assertEqual(out["status"], "sent-unconfirmed")
         self.assertIn("无回复", out["why"])
-        self.assertEqual(queries, ["今日摘星"])
+        self.assertEqual(queries, ["今日摘星", "回血"])
         self.assertEqual(burst.call_count, 3)
+        self.assertNotEqual(self.state.data["zhaixing_tower"].get("done_day"),
+                            time.strftime("%Y-%m-%d"))
+
+    def test_daily_death_does_not_attack_before_heal_is_confirmed(self):
+        out, burst, queries = self._run(self.DEATH_BLOB, [self.CLEAR_BLOB], heal_reply="")
+        self.assertEqual(out["status"], "sent-unconfirmed")
+        self.assertIn("回血未确认", out["why"])
+        self.assertEqual(queries, ["今日摘星", "回血"])
+        burst.assert_not_called()
         self.assertNotEqual(self.state.data["zhaixing_tower"].get("done_day"),
                             time.strftime("%Y-%m-%d"))
 

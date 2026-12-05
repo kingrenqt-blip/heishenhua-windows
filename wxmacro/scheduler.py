@@ -6134,6 +6134,18 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         state.save()
         record_ledger(cfg, ledger, event="tower_resume_after_death",
                       floor=cur, day=day, blob=(daily_blob or "")[:200])
+        # 跨进程恢复时没有「本轮已回血」的内存前提：必须先回血并确认回执，
+        # 否则只能保留补打状态收本轮，不能对着阵亡状态盲发技能。
+        healed = _query_reply(
+            cfg, win, scale, heal_cmd,
+            accept=lambda b: "回血" in b or "技能冷却" in b, timeout=20)
+        record_ledger(cfg, ledger, event="tower_heal", source="daily-death-recovery",
+                      blob=(healed or "")[:200], floor=data.get("floor"), day=day)
+        if not healed:
+            return {"status": "sent-unconfirmed", "floor": data.get("floor"),
+                    "why": "第 %s 层阵亡补打前回血未确认，本轮停手（不锁当天，下轮继续）"
+                           % (data.get("floor") or "?")}
+        time.sleep(step_wait)
     elif daily.get("blocked_next"):
         return finish("「%s」显示今日挑战已结束（曾退出），不可进下一层" % progress_cmd)
 
