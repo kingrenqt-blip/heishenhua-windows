@@ -3910,23 +3910,6 @@ def _hehuan_bump(state, day):
     return d["summons"]
 
 
-def _hehuan_recorded_summons(cfg, state, day):
-    """本地与共享 task_counter 取较大值；共享领先时回填本地，防止重启/漏记后重召。"""
-    have = _hehuan_summons(state, day)
-    try:
-        who = counter_instance(cfg)
-        rows = ledgerdb.counters(cfg, day=day, task="hehuan")
-        shared = max((int(r.get("value") or 0) for r in rows
-                      if r.get("instance") == who), default=0)
-    except Exception:
-        shared = 0
-    if shared > have:
-        state.data["hehuan_day"] = {"date": day, "summons": shared}
-        state.save()
-        return shared
-    return have
-
-
 def _hehuan_panel_quota(blob):
     """Boss 面板「今日剩余召唤次数:r/cap」→ (已用次数, cap)；读不出返回 None。"""
     text = ocr.normalize(blob or "").replace(" ", "")
@@ -4797,10 +4780,10 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                           cap=cap, why=why, **extra)
 
         def gone(reply):
-            """boss 已不在：先核对本地/共享台账，满额当天停；未满才允许当场重召。"""
+            """boss 已不在：核对本地计数，满额当天停；未满才允许当场重召（每号独立，不查共享台账）。"""
             state.data.pop("hehuan_boss_alive", None)
             state.data["hehuan_gone"] = {"date": today, "n": gone_streak() + 1}
-            have = _hehuan_recorded_summons(cfg, state, today)
+            have = _hehuan_summons(state, today)
             exhausted = have >= cap
             if exhausted:
                 state.data["hehuan_halt"] = today
@@ -4814,8 +4797,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             return exhausted, have
 
         def mark_exhausted(source, reply=""):
-            """游戏已确认满额：对齐共享台账、校准到 cap、回写并当天停发。"""
-            have = max(cap, _hehuan_recorded_summons(cfg, state, today))
+            """游戏已确认满额：校准本地计数到 cap、回写并当天停发（每号独立，不查共享台账）。"""
+            have = max(cap, _hehuan_summons(state, today))
             state.data["hehuan_day"] = {"date": today, "summons": have}
             state.data["hehuan_halt"] = today
             state.save()
@@ -4825,8 +4808,7 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             _sync_counter(cfg, state, name="hehuan_mozhu")
             return have
 
-        # 2026-12-03：每轮入口先对齐本机共享台账；gone 时还会再核对一次。
-        _hehuan_recorded_summons(cfg, state, today)
+        # 每号独立：召唤次数纯本地 state 计数，不查共享台账（2026-12-06 用户确认）。
         for _round in range(2):  # 首轮 + 当场重召 1 次；不要一轮连发一串
             if gone_streak() >= GONE_BUDGET:
                 return {"status": "skipped",
@@ -4841,7 +4823,7 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                         # 旧版只写 halt 未校准 summons；升级后首轮自动补账。
                         have = mark_exhausted("legacy_halt")
                         return {"status": "skipped",
-                                "why": "今日召唤次数已用尽，台账已校准 %d/%d，等明日 0 点重置"
+                                "why": "今日召唤次数已用尽，已校准 %d/%d，等明日 0 点重置"
                                        % (have, cap)}
                     return {"status": "skipped", "why": "今日召唤次数已用尽，等明日 0 点重置"}
                 have = _hehuan_summons(state, today)
@@ -4862,15 +4844,15 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                 exhausted, have = gone(blob)
                 if exhausted:
                     return {"status": "skipped",
-                            "why": "boss 已不在，台账显示今日已召唤 %d/%d 次，当天停止" % (have, cap)}
+                            "why": "boss 已不在，今日已召唤 %d/%d 次，当天停止" % (have, cap)}
                 continue  # 未满额才当场重召一次；下一轮开头会检查空回执预算
             if not alive and _hehuan_refused(blob):
                 if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
-                    # 游戏明确告知当日额度耗尽：先读本地/共享台账，再以游戏回执
-                    # 校准到 cap 并回写共享库；不能只写 halt，留下旧的 3/5、4/5。
+                    # 游戏明确告知当日额度耗尽：以游戏回执校准本地计数到 cap
+                    # 并回写；不能只写 halt，留下旧的 3/5、4/5。
                     have = mark_exhausted("game_reply", blob)
                     return {"status": "skipped",
-                            "why": "游戏回执今日召唤次数已用尽，台账已校准 %d/%d，当天停止"
+                            "why": "游戏回执今日召唤次数已用尽，已校准 %d/%d，当天停止"
                                    % (have, cap)}
                 return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
             if not alive and not _hehuan_summon_succeeded(blob):
@@ -4929,7 +4911,7 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                             exhausted, have = gone(probe)
                             if exhausted:
                                 return {"status": "skipped", "summon_replied": True,
-                                        "why": "boss 已不在，台账显示今日已召唤 %d/%d 次，当天停止" % (have, cap)}
+                                        "why": "boss 已不在，今日已召唤 %d/%d 次，当天停止" % (have, cap)}
                             resummon = True
                             break
                         # 探针也读不出：再给一轮机会，silent>=4 才真正停（防刷屏空打）
@@ -4945,11 +4927,11 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                     settle(True, killed_in=killed_in, skipped_cd=skipped_cd)
                     break
                 if "没有你召唤" in reply or "消散" in reply:
-                    # 停技能并核对台账：满额直接收工，未满才跳出攻击循环当场重召。
+                    # 停技能并核对本地计数：满额直接收工，未满才跳出攻击循环当场重召。
                     exhausted, have = gone(reply)
                     if exhausted:
                         return {"status": "skipped", "summon_replied": True,
-                                "why": "boss 已不在，台账显示今日已召唤 %d/%d 次，当天停止" % (have, cap)}
+                                "why": "boss 已不在，今日已召唤 %d/%d 次，当天停止" % (have, cap)}
                     resummon = True
                     break
                 # 2026-11-23 用户：技能回复带 cd: 字样=该技能冷却中不可用，轮流发另一个，

@@ -1503,23 +1503,51 @@ class TestRoutines(unittest.TestCase):
         self.assertIsNone(self.state.data.get("hehuan_boss_alive"))
         self.assertEqual((self.state.data.get("hehuan_gone") or {}).get("n"), 1)
 
-    def test_hehuan_gone_checks_shared_counter_before_resummon(self):
-        # 本机共享台账已满 5 次：即使本地漏记成 4，也不能再召，直接当天收尾。
+    def test_hehuan_gone_uses_local_count_not_shared(self):
+        # 2026-12-06：每号独立、不查共享台账。boss 不在时只看本地计数：
+        # 本地已满 5 → 当天停发；共享库写着别的值（甚至 0）也不影响。
         day = datetime.now().strftime("%Y-%m-%d")
-        self.state.data["hehuan_day"] = {"date": day, "summons": 4}
+        self.state.data["hehuan_day"] = {"date": day, "summons": 5}
         self.state.data["hehuan_boss_alive"] = day
-        rows = [{"instance": "龙霸天", "task": "hehuan", "value": 5, "cap": 5}]
-        with mock.patch.object(scheduler, "counter_instance", return_value="龙霸天"), \
-             mock.patch.object(scheduler.ledgerdb, "counters", return_value=rows):
+        with mock.patch.object(scheduler.ledgerdb, "counters",
+                               return_value=[{"instance": "龙霸天", "task": "hehuan",
+                                              "value": 0, "cap": 5}]):
             out, _ = self._run("hehuan_mozhu", query_replies=(
                 "当前没有你召唤的合欢魔主",
-                "合欢魔主已召唤",
-                "击杀！结算奖励",
             ))
         self.assertEqual(out["status"], "skipped")
         self.assertIn("5/5", out["why"])
         self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)
         self.assertEqual(self.state.data.get("hehuan_halt"), day)
+
+    def test_hehuan_gone_allows_resummon_when_local_below_cap(self):
+        # 本地 4/5、boss 不在 → 允许当场重召；共享库就算写 5 也不拦（不查共享）。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 4}
+        self.state.data["hehuan_boss_alive"] = day
+        with mock.patch.object(scheduler.ledgerdb, "counters",
+                               return_value=[{"instance": "龙霸天", "task": "hehuan",
+                                              "value": 5, "cap": 5}]):
+            out, _ = self._run("hehuan_mozhu", query_replies=(
+                "当前没有你召唤的合欢魔主",
+                "合欢魔主已召唤",
+                "击杀！结算奖励",
+            ))
+        # 未满额允许重召：4→5，且本轮正常击杀收尾（没被共享 5 拦住）。
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)
+
+    def test_hehuan_counting_works_without_shared_db(self):
+        # 2026-12-06：VM 连不上共享库时，纯靠本地 state 计数也能在满 5 次后停发，
+        # 不再发召唤、不再被游戏回执「次数已用尽」刷屏。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 5}
+        with mock.patch.object(scheduler.ledgerdb, "counters",
+                               side_effect=RuntimeError("连接失败")):
+            out, sent = self._run("hehuan_mozhu", query_replies=())
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("5/5", out["why"])
+        self.assertEqual(sent, [])
 
     def test_hehuan_unrelated_status_is_not_summon_success(self):
         # 「我的状态」里的世界boss等字样不是合欢召唤成功，不得计数或进入攻击循环。
