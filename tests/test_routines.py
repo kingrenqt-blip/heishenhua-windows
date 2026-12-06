@@ -6202,5 +6202,30 @@ class TestQueryFallbackBlocks(unittest.TestCase):
         self.assertEqual(scheduler._fallback_query_blocks([], []), [])
 
 
+class TestSafePrint(unittest.TestCase):
+    """2026-12-07 日志修复：GBK 控制台打印 ¥ 不得让 run_loop 崩掉。"""
+
+    def test_normal_text_prints_once(self):
+        with mock.patch("builtins.print") as p:
+            scheduler._safe_print("普通文本")
+        p.assert_called_once_with("普通文本")
+
+    def test_gbk_unencodable_falls_back_to_replace(self):
+        calls = []
+
+        def flaky_print(text):
+            calls.append(text)
+            if len(calls) == 1:
+                raise UnicodeEncodeError("gbk", "¥", 0, 1, "illegal multibyte sequence")
+
+        stdout = mock.Mock(encoding="gbk")
+        with mock.patch("builtins.print", side_effect=flaky_print), \
+             mock.patch.object(scheduler.sys, "stdout", stdout):
+            scheduler._safe_print("【伏魔掌】暴击!¥")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("¥", calls[1])
+        self.assertIn("暴击", calls[1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

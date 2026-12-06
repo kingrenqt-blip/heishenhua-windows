@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 import traceback
@@ -147,6 +148,17 @@ def _stopped():
         except Exception:            # 配置精简/状态目录不可读时按无广播处理
             return False
     return False
+
+
+def _safe_print(text):
+    """控制台输出（2026-12-07 日志修复）：Windows 中文控制台是 GBK，游戏回复里的
+    ¥ 等字符曾让 print 抛 UnicodeEncodeError，run_loop 直接 sched_crash 停摆。
+    编码不了的字符降级为 ?，绝不因为打印中断调度。"""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(str(text).encode(enc, "replace").decode(enc, "replace"))
 
 
 def record(cfg, event, **fields):
@@ -7854,7 +7866,7 @@ def _worldboss_bg(cfg, state, task, execute, reason, stop_event):
             record(cfg, "stopped", task=task["name"])
             return
         out = execute_task(cfg, state, task, execute, reason)
-        print(json.dumps(out, ensure_ascii=False))
+        _safe_print(json.dumps(out, ensure_ascii=False))
         record(cfg, "task_fire", task=task["name"],
                status=out.get("status"), why=out.get("why"))
         state.fingerprint = None
@@ -7967,14 +7979,14 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                                why="%s: %s" % (type(exc).__name__, exc))
                         state.fingerprint = None
                         continue
-                    print(json.dumps(out, ensure_ascii=False))
+                    _safe_print(json.dumps(out, ensure_ascii=False))
                     record(cfg, "task_fire", task=task["name"],
                            status=out.get("status"), why=out.get("why"))
                     if out.get("status") == "halted":
                         return
                     state.fingerprint = None
             except capture.WindowNotFound as exc:
-                print(json.dumps({"status": "waiting-window", "why": str(exc)}, ensure_ascii=False))
+                _safe_print(json.dumps({"status": "waiting-window", "why": str(exc)}, ensure_ascii=False))
                 record(cfg, "waiting-window", why=str(exc))
             except capture.CaptureError as exc:
                 # 截图失败常是窗口切换/录屏瞬时失败；保留错误提示并等下一 tick 恢复，
