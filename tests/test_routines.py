@@ -3503,6 +3503,21 @@ class TestZhenfaUpgradeRoutine(unittest.TestCase):
         out, sent = self._run(["已升级", "已升级", "已升级"])
         self.assertEqual([i["slot"] for i in out["items"]], [9, 10, 1])
 
+    def test_mark_priority_reorders_slots(self):
+        # 2026-12-06 阵法图鉴：upgrade_priority 按卦位被动价值重排升级顺序；
+        # 未列出的卦位（生门/开门等无独立被动）排最后，同优先级保持原顺序。
+        # 面板槽位：1=乾 4=震 5=巽 9=生门 → 期望 5(巽)、1(乾)、9、4。
+        self.cfg.zhenfa["upgrade_priority"] = ["巽", "乾"]
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": [9, 4, 5, 1]})
+        out, _ = self._run([ZHENFA_BLOB, "已升级", "已升级", "已升级", "已升级"])
+        self.assertEqual([i["slot"] for i in out["items"]], [5, 1, 9, 4])
+
+    def test_no_priority_keeps_configured_order(self):
+        # 不配 upgrade_priority：完全沿用 upgrade_slots / 页面覆盖的旧顺序
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": [9, 4, 5, 1]})
+        out, _ = self._run([ZHENFA_BLOB, "已升级", "已升级", "已升级", "已升级"])
+        self.assertEqual([i["slot"] for i in out["items"]], [9, 4, 5, 1])
+
     def test_carves_uncarved_slot_before_upgrade(self):
         self.state.set_task_cfg("zhenfa_upgrade", {"slots": [7]})
         _, _, queries = self._run_with_queries([], reply_for={

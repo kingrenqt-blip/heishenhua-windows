@@ -4999,7 +4999,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
     if kind == "zhenfa":
         # 阵法逐件升级：先查「我的阵法」，目标槽位未刻画就先发「刻画#N#X」；
         # 之后按优先级逐件发「升级阵法#N」，若升级回复仍提示未刻画，补刻后重试一次。
-        # 顺序 = 页面覆盖（task.slots）> config zhenfa.upgrade_slots。
+        # 槽位清单 = 页面覆盖（task.slots）> config zhenfa.upgrade_slots；
+        # 清单内的先后顺序再按 zhenfa.upgrade_priority（卦位）重排，见下。
         sec = cfg.zhenfa or {}
         slots = (task or {}).get("slots") if task else None
         if slots is None:
@@ -5013,6 +5014,16 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                              timeout=20, changed=False)
         pieces_by_slot = {p["slot"]: p for p in parse_zhenfa(panel)["pieces"]
                           if isinstance(p.get("slot"), int)}
+        # 升级优先级（用户 2026-12-06 阵法图鉴）：按槽位当前刻画的卦位被动价值排序，
+        # 默认 巽(减CD) > 乾(单体连击) > 兑(比例伤害) > 离(群攻) > 坤(续航)
+        # > 艮(减伤) > 坎(反击) > 震(防守控制)；生门/开门无独立被动，排最后。
+        # 同优先级保持 upgrade_slots 原顺序（sorted 稳定）；面板读不出卦位的槽位
+        # 同样排最后，不因为读不出就跳过升级。不配 upgrade_priority 时沿用旧顺序。
+        priority = [m for m in (sec.get("upgrade_priority") or []) if m in ZHENFA_MARKS]
+        if priority:
+            rank = {m: i for i, m in enumerate(priority)}
+            slots = sorted(slots, key=lambda s: rank.get(
+                (pieces_by_slot.get(s) or {}).get("mark"), len(rank)))
         carve_accept = lambda b: "刻画" in b or "成功" in b or "不足" in b or "缺" in b or "未刻画" in b
         carved = []
         for slot in slots:
