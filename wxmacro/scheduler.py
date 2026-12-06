@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import act, capture, ledgerdb, ocr, safety, zhaixing
 
@@ -1581,6 +1581,57 @@ def effective_tasks(cfg, state):
             t[key] = ov.get(key)
         out.append(t)
     return out
+
+
+def _window_open_ts(task, now_ts):
+    """该任务当前/下一个尚未结束窗口的 (open_ts, close_ts)（epoch 秒）；无窗口返回 None。
+    扫今天+明天足够覆盖调度；支持跨零点窗口（如 20:00-00:00）。"""
+    spans = task.get("window") or []
+    if not spans:
+        return None
+    dt = datetime.fromtimestamp(now_ts)
+    base = datetime(dt.year, dt.month, dt.day)
+    best = None
+    for day_offset in (0, 1):
+        day_base = base + timedelta(days=day_offset)
+        for span in spans:
+            try:
+                start, end = span.split("-")
+                s, e = safety.parse_hhmm(start), safety.parse_hhmm(end)
+            except (ValueError, AttributeError):
+                continue
+            open_ts = (day_base + timedelta(minutes=s)).timestamp()
+            if s <= e:
+                close_ts = (day_base + timedelta(minutes=e)).timestamp()
+            else:
+                close_ts = (day_base + timedelta(days=1, minutes=e)).timestamp()
+            if close_ts <= now_ts:
+                continue
+            if best is None or open_ts < best[0]:
+                best = (open_ts, close_ts)
+        if best is not None:
+            break
+    return best
+
+
+def _pending_window_task(cfg, state, now_ts):
+    """最近一个「启用、且本窗口尚未首 fire」的窗口任务，返回 (open_ts, close_ts, task)。
+    已在本窗口发过的（last_fire >= open_ts）交回 interval 节奏，不抢占；
+    供 run_loop 在窗口开启时优先执行、并在开窗前短暂让路，保证整点立即发。"""
+    best = None
+    for t in effective_tasks(cfg, state):
+        if not t.get("window") or t.get("enabled") is False:
+            continue
+        span = _window_open_ts(t, now_ts)
+        if span is None:
+            continue
+        open_ts, close_ts = span
+        lf = state.last_fire(t["name"])
+        if lf is not None and lf >= open_ts:
+            continue
+        if best is None or open_ts < best[0]:
+            best = (open_ts, close_ts, t)
+    return best
 
 
 def find_effective(cfg, state, name):
@@ -7799,10 +7850,29 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                 boss_from_travel = _take_worldboss_request()
                 if boss_from_travel:
                     record(cfg, "worldboss_travel_kick", why="秘境赶路请求插一轮")
-                for task in effective_tasks(cfg, state):
+                # 窗口任务到点立即发（用户 2026-12-06）：算出最近一个「启用且
+                # 本窗口尚未首 fire」的窗口任务——窗口已开就提到遍历最前先执行，
+                # 开窗前 grace 秒内不让别的任务跨窗挤占（dungeon_close 曾把
+                # 09:00 整点拖到 09:02 才发争霸）。
+                now_ts = time.time()
+                pending_win = _pending_window_task(cfg, state, now_ts)
+                pending_name = pending_win[2]["name"] if pending_win else None
+                win_open_now = bool(pending_win and pending_win[0] <= now_ts < pending_win[1])
+                limits = getattr(cfg, "limits", None) or {}
+                grace = int(limits.get("window_priority_grace_sec", 60) or 60)
+                win_imminent = bool(pending_win and pending_win[0] > now_ts
+                                    and pending_win[0] - now_ts <= grace)
+                tick_tasks = effective_tasks(cfg, state)
+                if win_open_now:
+                    tick_tasks = ([t for t in tick_tasks if t["name"] == pending_name]
+                                  + [t for t in tick_tasks if t["name"] != pending_name])
+                for task in tick_tasks:
                     if _stopped():
                         break
                     if task.get("enabled") is False:
+                        continue
+                    # 窗口即将开启：其他任务让路，等开窗那一轮先把窗口任务发了
+                    if win_imminent and task["name"] != pending_name:
                         continue
                     due, reason = state.due(task, cfg)
                     force_boss = (boss_from_travel and task.get("routine") == "worldboss")
@@ -7877,14 +7947,21 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                 return
             if once:
                 return
+            # 睡醒不晚于下一个窗口开启后 1 秒：in_window 按分钟判，过了整点才
+            # 命中；提前醒也是空转，故 +1 秒。没有待发窗口就按 tick_sec 节奏。
+            sleep_for = float(tick_sec)
+            pending_sleep = _pending_window_task(cfg, state, time.time())
+            if pending_sleep:
+                wake_at = pending_sleep[0] + 1.0
+                sleep_for = min(sleep_for, max(0.0, wake_at - time.time()))
             if stop_event is not None:
                 # 可中断的等待：本进程 Event 或任意实例的磁盘广播，1 秒内退出
-                deadline = time.time() + tick_sec
+                deadline = time.time() + sleep_for
                 while time.time() < deadline:
                     if stop_event.wait(1.0) or _stopped():
                         return
             else:
-                time.sleep(tick_sec)
+                time.sleep(sleep_for)
     finally:
         if token is not None:
             _stop_ctx.reset(token)

@@ -805,6 +805,133 @@ class TestEffectiveTasks(unittest.TestCase):
             self.assertNotIn("worldboss_loop", scheduler._bg_inflight)
 
 
+WIN_YAML = """
+window: {owner: 微信}
+target: {title_contains: ["测试群"]}
+regions:
+  title: {x0: 0.0, y0: 0.0, x1: 1.0, y1: 0.06}
+  messages: {x0: 0.0, y0: 0.06, x1: 1.0, y1: 0.8}
+  composer: {x0: 0.0, y0: 0.82, x1: 1.0, y1: 0.95}
+limits:
+  per_day_max: 200
+  min_interval_sec: 0
+  jitter_pct: 0
+  quiet_hours: []
+  window_priority_grace_sec: 60
+forbidden: []
+zhengba: {skills: [a]}
+tasks:
+  - {name: dungeon_close, command: 结束副本, interval_sec: 600, routine: dungeon_close}
+  - {name: zhengba_a, command: 争霸技能, interval_sec: 300, routine: zhengba, window: ["09:00-09:50", "11:00-11:50"]}
+"""
+
+
+class TestWindowPriority(unittest.TestCase):
+    """窗口任务到点立即发：窗口开启优先执行、开窗前其他任务让路（2026-12-06）。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="winpri_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(WIN_YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _task(self, name):
+        return scheduler.find_effective(self.cfg, self.state, name)
+
+    def _ts(self, hhmm):
+        base = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        h, m = map(int, hhmm.split(":"))
+        return (base + timedelta(hours=h, minutes=m)).timestamp()
+
+    # --- _window_open_ts ---
+    def test_window_open_ts_future_today(self):
+        t = self._task("zhengba_a")
+        open_ts, close_ts = scheduler._window_open_ts(t, self._ts("08:00"))
+        self.assertEqual(datetime.fromtimestamp(open_ts).strftime("%H:%M"), "09:00")
+        self.assertEqual(datetime.fromtimestamp(close_ts).strftime("%H:%M"), "09:50")
+
+    def test_window_open_ts_current_window(self):
+        t = self._task("zhengba_a")
+        open_ts, _ = scheduler._window_open_ts(t, self._ts("09:30"))
+        self.assertEqual(datetime.fromtimestamp(open_ts).strftime("%H:%M"), "09:00")
+
+    def test_window_open_ts_next_span_same_day(self):
+        t = self._task("zhengba_a")
+        open_ts, _ = scheduler._window_open_ts(t, self._ts("10:00"))
+        self.assertEqual(datetime.fromtimestamp(open_ts).strftime("%H:%M"), "11:00")
+
+    def test_window_open_ts_cross_midnight(self):
+        t = {"window": ["20:00-00:00"]}
+        open_ts, close_ts = scheduler._window_open_ts(t, self._ts("23:00"))
+        self.assertEqual(datetime.fromtimestamp(open_ts).strftime("%H:%M"), "20:00")
+        self.assertEqual(datetime.fromtimestamp(close_ts).strftime("%H:%M"), "00:00")
+        self.assertGreater(close_ts, open_ts)
+
+    def test_window_open_ts_none_without_window(self):
+        self.assertIsNone(scheduler._window_open_ts({"window": []}, self._ts("09:00")))
+        self.assertIsNone(scheduler._window_open_ts({}, self._ts("09:00")))
+
+    # --- _pending_window_task ---
+    def test_pending_returns_not_yet_fired(self):
+        p = scheduler._pending_window_task(self.cfg, self.state, self._ts("08:59"))
+        self.assertIsNotNone(p)
+        self.assertEqual(p[2]["name"], "zhengba_a")
+        self.assertEqual(datetime.fromtimestamp(p[0]).strftime("%H:%M"), "09:00")
+
+    def test_pending_skips_already_fired_this_window(self):
+        # 本窗口已发过：不再抢占，pending 应为空（下个窗口到点前才重新 pending）
+        self.state.data.setdefault("tasks", {})["zhengba_a"] = {"last_fire": self._ts("09:05")}
+        p = scheduler._pending_window_task(self.cfg, self.state, self._ts("09:10"))
+        self.assertIsNone(p)
+
+    def test_pending_skips_disabled(self):
+        self.state.set_task_cfg("zhengba_a", {"enabled": False})
+        self.assertIsNone(scheduler._pending_window_task(self.cfg, self.state, self._ts("08:59")))
+
+    # --- run_loop 集成 ---
+    def _run_once(self):
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(scheduler, "execute_task",
+                               return_value={"status": "sent"}) as run:
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0)
+            return run
+
+    def test_run_loop_fires_window_task_first_when_open(self):
+        # zhengba_a 在配置里排在 dungeon_close 之后，窗口已开时应抢到最前
+        zt = self._task("zhengba_a")
+        now = time.time()
+        with mock.patch.object(scheduler, "_pending_window_task",
+                               return_value=(now - 1, now + 3000, zt)), \
+             mock.patch.object(self.state, "due", return_value=(True, "ok")):
+            run = self._run_once()
+        names = [c.args[2]["name"] for c in run.call_args_list]
+        self.assertEqual(names[0], "zhengba_a", "窗口开启时争霸应第一个执行")
+        self.assertIn("dungeon_close", names)
+
+    def test_run_loop_defers_others_when_window_imminent(self):
+        # 开窗在即（30s 后，在 grace 60s 内）：dungeon_close 即使 due 也让路
+        zt = self._task("zhengba_a")
+        now = time.time()
+
+        def fake_due(task, cfg):
+            return (True, "ok") if task["name"] == "dungeon_close" else (False, "skip")
+
+        with mock.patch.object(scheduler, "_pending_window_task",
+                               return_value=(now + 30, now + 3000, zt)), \
+             mock.patch.object(self.state, "due", side_effect=fake_due):
+            run = self._run_once()
+        names = [c.args[2]["name"] for c in run.call_args_list]
+        self.assertNotIn("dungeon_close", names, "开窗在即 dungeon_close 应让路不执行")
+
+
 class TestRoutines(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="routines_exec_")
