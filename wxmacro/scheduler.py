@@ -4625,6 +4625,54 @@ def _run_garden(cfg, win, scale, state=None, task=None):
             "why": "灵植园护理：%s" % ("、".join(s["step"] for s in steps) or "无动作")}
 
 
+def _run_zhenfa_carve(cfg, win, scale, state, task):
+    """阵法刻画独立开关（用户 2026-12-06）：控制台启用后查「我的阵法」，把所有
+    未刻画的槽位逐个「刻画#N#卦位」；全部刻画完成后自动把本任务开关关掉
+    （task_cfg enabled=False），避免一直空发。面板读不出 / 仍有未刻画（缺材料等）
+    时不关，下一轮 interval 到点再试。与 zhenfa_upgrade 升级前补刻相互独立。"""
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    name = (task or {}).get("name") or "zhenfa_carve"
+    panel_accept = lambda b: "八卦阵法" in b or "已激活" in b or "刻画" in b or "生效" in b
+    carve_accept = lambda b: "刻画" in b or "成功" in b or "不足" in b or "缺" in b or "未刻画" in b
+
+    def uncarved(blob):
+        return [p for p in parse_zhenfa(blob).get("pieces") or []
+                if not p.get("carved", True)
+                and isinstance(p.get("slot"), int) and 1 <= p["slot"] <= 10
+                and p.get("mark") in ZHENFA_MARKS]
+
+    panel = _query_reply(cfg, win, scale, "我的阵法", accept=panel_accept,
+                         timeout=20, changed=False)
+    pieces = parse_zhenfa(panel).get("pieces") or []
+    if not pieces:
+        # 面板读不出绝不关开关：防止 OCR 抖动把「还没刻完」误判成「全部刻完」。
+        return {"status": "failed", "why": "我的阵法面板读不出，不刻画（防误判自动关闭）"}
+    todo = uncarved(panel)
+    if not todo:
+        state.set_task_cfg(name, {"enabled": False})
+        record_ledger(cfg, "zhenfa", event="carve", action="auto_disable",
+                      why="全部已刻画", panel=(panel or "")[:160])
+        return {"status": "skipped", "why": "全部已刻画，已自动关闭刻画开关"}
+    items = []
+    for p in todo:
+        cmd = "刻画#%d#%s" % (p["slot"], p["mark"])
+        reply = _query_reply(cfg, win, scale, cmd, accept=carve_accept,
+                             timeout=20, changed=False)
+        items.append({"slot": p["slot"], "mark": p["mark"], "name": p.get("name"),
+                      "reply": (reply or "")[:160], "ok": bool(reply)})
+    # 复查询确认是否刻画完成：完成才关开关；缺材料等没完成就下一轮 interval 继续。
+    panel2 = _query_reply(cfg, win, scale, "我的阵法", accept=panel_accept,
+                          timeout=20, changed=False)
+    done = bool(parse_zhenfa(panel2).get("pieces")) and not uncarved(panel2)
+    if done:
+        state.set_task_cfg(name, {"enabled": False})
+    record_ledger(cfg, "zhenfa", event="carve", items=items, auto_disabled=done,
+                  panel=(panel or "")[:160])
+    return {"status": "sent", "items": items, "auto_disabled": done,
+            "why": "刻画完成，已自动关闭开关" if done else "仍有未刻画，下一轮继续"}
+
+
 def _run_routine(cfg, win, scale, kind, state=None, task=None):
     """免费日常流水线：全部纯金币/免费指令，按 kind 编排步骤。"""
     if kind == "garden":
@@ -4966,6 +5014,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         if state is not None:
             record_ledger(cfg, "zhenfa", event="upgrade", panel=panel, carved=carved, items=items)
         return {"status": "sent", "panel": panel, "carved": carved, "items": items}
+    if kind == "zhenfa_carve":
+        return _run_zhenfa_carve(cfg, win, scale, state, task)
     if kind == "xp_card":
         # 双倍经验卡补货（用户 2026-11-27 改）：查「状态」剩余时长，低于阈值
         # （默认 24h）或没卡时，一次买 10 张（金币购买#22*10，50万/张共500万），

@@ -55,6 +55,7 @@ tasks:
   - {name: zhenling_awaken, command: 装备, at: ["08:30"], routine: zhenling}
   - {name: zhenling_auto, command: 背包 阵灵→装备→一键觉醒, at: ["08:30"], routine: zhenling_auto}
   - {name: zhenfa_upgrade, command: 升级阵法#9/10/1, at: ["08:35"], routine: zhenfa}
+  - {name: zhenfa_carve, command: 我的阵法, interval_sec: 600, routine: zhenfa_carve}
   - {name: xp_card, command: 状态→金币购买#22, at: ["08:25"], routine: xp_card}
   - {name: zhengba_a, command: 争霸技能→争霸#技能, interval_sec: 300, routine: zhengba}
   - {name: paiwei_challenge, command: 排位, at: ["09:30"], routine: paiwei}
@@ -3367,6 +3368,87 @@ class TestZhenfaUpgradeRoutine(unittest.TestCase):
             out = scheduler._run_routine(cfg, None, None, "zhenfa", None)
         self.assertEqual(out["status"], "skipped")
         self.assertIn("upgrade_slots", out["why"])
+
+
+class TestZhenfaCarveRoutine(unittest.TestCase):
+    """阵法刻画独立开关（用户 2026-12-06）：全部刻画完成后自动关闭任务开关。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhenfa_carve_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, query_replies, reply_for=None):
+        task = scheduler.find_effective(self.cfg, self.state, "zhenfa_carve")
+        queries = []
+        replies = iter(query_replies)
+        reply_for = reply_for or {}
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            queries.append(text)
+            if text in reply_for:
+                value = reply_for[text]
+                if isinstance(value, list):
+                    return value.pop(0) if value else ""
+                return value
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain",
+                               side_effect=lambda *a, **k: {"ok": True}), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, queries
+
+    def _disabled(self):
+        return self.state.task_cfg("zhenfa_carve").get("enabled") is False
+
+    def test_all_carved_auto_disables(self):
+        out, queries = self._run([ZHENFA_BLOB])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("自动关闭", out["why"])
+        self.assertEqual(queries, ["我的阵法"])
+        self.assertTrue(self._disabled())
+
+    def test_carve_then_auto_disables(self):
+        out, queries = self._run([], reply_for={
+            "我的阵法": [ZHENFA_UNCARVED_BLOB, ZHENFA_BLOB],
+            "刻画#7#乾": "刻画成功",
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(out["auto_disabled"])
+        self.assertEqual(queries, ["我的阵法", "刻画#7#乾", "我的阵法"])
+        self.assertTrue(self._disabled())
+
+    def test_unreadable_panel_does_not_disable(self):
+        out, queries = self._run([""])
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(queries, ["我的阵法"])
+        self.assertFalse(self._disabled())
+
+    def test_incomplete_stays_enabled(self):
+        out, queries = self._run([], reply_for={
+            "我的阵法": [ZHENFA_UNCARVED_BLOB, ZHENFA_UNCARVED_BLOB],
+            "刻画#7#乾": "材料不足：缺阵法石",
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertFalse(out["auto_disabled"])
+        self.assertEqual(queries, ["我的阵法", "刻画#7#乾", "我的阵法"])
+        self.assertFalse(self._disabled())
 
 
 STATUS_XP_ACTIVE = "我的状态 当前血量:42685/157770 打怪冷19分58秒 双倍经验卡生效中(剩余113小时21分钟)"

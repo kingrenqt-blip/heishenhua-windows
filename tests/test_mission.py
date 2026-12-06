@@ -1545,9 +1545,9 @@ class TestMaybeHeal(unittest.TestCase):
 
 
 DEATH_BLOB = N(
-    "@sky 挑战失败 你施展【神威斩】，造成 26747 点伤害 "
-    "【九阳火凰】反击 103915 点 敌方剩余：88237 你的秘境气血：0 "
-    "你被传送回【魔翠谷】"
+    "@龙霸天 ❌ 挑战失败 你施展【金刚怒目】，造成 22279 点伤害 "
+    "【玄冥神兽】反击 58110 点 敌方剩余：39400 你的秘境气血：0 "
+    "你被传送回【迷雾森林】"
 )
 
 
@@ -1563,20 +1563,68 @@ class TestFightDeath(unittest.TestCase):
     def test_death_reply_stops_immediately(self):
         m = self._mk()
         sent = []
+        dead = [False]
 
         def fake(text, timeout=15, accept=None, **kw):
             sent.append(text)
             if text == "状态":
-                return "生命:162770/162770"
+                return "生命:0/162770" if dead[0] else "生命:162770/162770"
+            if text == "回血":
+                return "✅ 回血成功162770/162770"
             if text == "技能":
                 return "神威斩 可用"
-            return DEATH_BLOB if text.startswith("秘境#") else ""
+            if text.startswith("秘境#"):
+                dead[0] = True
+                return DEATH_BLOB
+            return ""
 
         m.send_wait = fake
         self.assertEqual(m.fight(), "died")
         self.assertEqual(sent.count("秘境#a"), 1)          # 只发一条就停手
+        self.assertEqual(sent[-2:], ["状态", "回血"])      # 战败当场确认并回血
         self.assertTrue(m.data.get("dead"))
         self.assertTrue(any("战败" in l for l in m.logs))
+
+    def test_dead_flag_heals_before_status_actions(self):
+        # 战败传送后状态页不再是战斗：仍必须先回血，不能转去探索/赶路。
+        m = self._mk()
+        m.data["dead"] = True
+        m._hp_now = mock.Mock(return_value=(0, 162770))
+        m._maybe_heal = mock.Mock()
+        m._explore = mock.Mock()
+        m._deliver_status("界域:神界地点:【迷雾森林】(01)本地探索:0/3")
+        m._maybe_heal.assert_called_once_with()
+        m._explore.assert_not_called()
+        m.stop_flag.wait.assert_called_with(90)
+
+    def test_low_half_battle_reply_heals_before_next_skill(self):
+        m = self._mk()
+        sent = []
+        hits = [0]
+        low = [False]
+
+        def fake(text, timeout=15, accept=None, **kw):
+            sent.append(text)
+            if text == "状态":
+                return "生命:50000/162770" if low[0] else "生命:162770/162770"
+            if text == "回血":
+                low[0] = False
+                return "✅ 回血成功162770/162770"
+            if text == "技能":
+                return "神威斩 可用"
+            if text.startswith("秘境#"):
+                hits[0] += 1
+                if hits[0] == 1:
+                    low[0] = True
+                    return "你施展【金刚怒目】，造成 22279 点伤害 敌方剩余：39400 你的秘境气血：50000"
+                return "你施展【金刚怒目】，造成 99999 点伤害 战斗胜利"
+            return ""
+
+        m.send_wait = fake
+        self.assertEqual(m.fight(), "won")
+        first_hit = sent.index("秘境#a")
+        self.assertEqual(sent[first_hit + 1:first_hit + 3], ["状态", "回血"])
+        self.assertEqual(hits[0], 2)
 
     def test_dead_flag_blocks_skills_until_healed(self):
         m = self._mk()
@@ -2902,6 +2950,13 @@ class TestZhenfaNeed(unittest.TestCase):
         self.assertTrue(SAFE_RE.match("升级阵法#1"))
         self.assertFalse(SAFE_RE.match("升级阵法"))
         self.assertFalse(SAFE_RE.match("升级阵法#100"))
+
+    def test_whitelist_allows_carve_command(self):
+        self.assertTrue(SAFE_RE.match("刻画#7#乾"))
+        self.assertTrue(SAFE_RE.match("刻画#10#生门"))
+        self.assertFalse(SAFE_RE.match("刻画#7"))          # 缺卦位
+        self.assertFalse(SAFE_RE.match("刻画#11#乾"))       # 槽位越界（>10）
+        self.assertFalse(SAFE_RE.match("刻画#7#邪"))       # 未知卦位
 
     # ---- 2026-11-22 用户贴回的真实回复：逐材料「→神界、道界」----
 
