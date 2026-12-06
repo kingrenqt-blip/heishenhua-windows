@@ -3894,9 +3894,35 @@ def _note_task_result(cfg, task, result):
 
 
 def _dd_daguai_done(cfg, state, now_ts=None):
-    """当天打怪是否已做完（次数达 daily_max）。"""
+    """当天打怪是否已做完（次数达 daily_max）。
+
+    2026-12-07：游戏战斗回执「今日打怪 X/8」优先——VM 上指令确认长期读不到，
+    本地计数可能一直是 0，按游戏真实次数收尾，不再死等本地记满。"""
+    gprog = _daguai_game_progress(state, now_ts)
+    if gprog and gprog[0] >= gprog[1]:
+        return True
     cap = _dd_daily_cap(cfg, "daguai")
     return bool(cap) and state.task_sent_today("daguai", now_ts) >= cap
+
+
+def _note_daguai_game_progress(state, blob, now_ts=None):
+    """战斗回执「今日打怪 X/8」→ 记下游戏侧真实次数，校准本地漏记。"""
+    prog = parse_daily_progress(blob)
+    n, cap = prog.get("daguai"), prog.get("daguai_cap")
+    if n is None or not cap:
+        return None
+    day = time.strftime("%Y-%m-%d", time.localtime(now_ts or time.time()))
+    state.data["daguai_game"] = {"date": day, "count": int(n), "cap": int(cap)}
+    return int(n), int(cap)
+
+
+def _daguai_game_progress(state, now_ts=None):
+    """当天游戏回执里的打怪进度 (count, cap)；没有/跨天返回 None。"""
+    g = state.data.get("daguai_game") or {}
+    day = time.strftime("%Y-%m-%d", time.localtime(now_ts or time.time()))
+    if g.get("date") != day or not g.get("cap"):
+        return None
+    return int(g.get("count") or 0), int(g["cap"])
 
 
 def _hehuan_cap(cfg):
@@ -6866,6 +6892,12 @@ def _run_daguai(cfg, win, scale, state, task=None):
     day = time.strftime("%Y-%m-%d")
     name = (task or {}).get("name") or "daguai"
 
+    # 游戏回执已报今日打怪满额（本地漏记也认）：直接跳过，不再空发打怪。
+    gprog = _daguai_game_progress(state, now)
+    if gprog and gprog[0] >= gprog[1]:
+        return {"status": "skipped", "command": "打怪", "summoned": False, "skills": [],
+                "why": "游戏回执今日打怪 %d/%d 已满，不再召唤" % gprog}
+
     # 0a) 双修没满 12h 绝不能被「打怪」的预处理「结束双修」打断
     #     （实测 10:07 把只挂了 26 分钟的双修结束掉，白丢挂机经验）。
     #     2026-12-03 用户：满 12h 后打怪不限时段，不再受 dungeon_loop 的
@@ -6980,11 +7012,12 @@ def _run_daguai(cfg, win, scale, state, task=None):
             return {"status": "skipped", "command": "打怪", "summoned": False,
                     "skills": [],
                     "why": "不在打怪副本（%s），本轮不计次数，下轮重试" % (blob or "")[:30]}
-        # 指令本身没发出去（输入框未确认）且没有任何召唤回执：没有怪可打，
-        # 不烧配额，下轮重试。
-        if not summon.get("ok") and not summoned and not blob:
-            return {"status": "skipped", "command": "打怪", "summoned": False,
-                    "skills": [], "why": "打怪指令未确认发出，本轮不计次数，下轮重试"}
+        # 指令没确认发出且没有任何召唤回执（2026-12-07 日志修复）：两台 VM 上
+        # OCR 长期确认不到，但游戏实际已收到打怪（状态面板有打怪冷却）。旧逻辑
+        # 整轮放弃 → 怪不死、次数永远 0/8、副本永远收不了尾。现在照常连发技能
+        # 把可能已召出的怪打掉；本轮仍按未确认处理，不计入 8 次配额。
+        unconfirmed = not summon.get("ok") and not summoned and not blob
+        _note_daguai_game_progress(state, blob, now_ts=now)
 
         # 2) 立刻按共用冷却池挑可用技能（e/w/q 到点的 + a 无 CD 必发）。冷却用
         #    当前时间重算：前面的结束双修/进副本可能已经花了两三分钟，沿用函数
@@ -7005,6 +7038,7 @@ def _run_daguai(cfg, win, scale, state, task=None):
                 "why": "技能指令均未确认发送，本轮不计打怪次数，下轮重试"}
     hit_blob = _collect_burst_replies(cfg, win, pre2, want=len(sent_cmds),
                                       accept=_is_daguai_attack_reply)
+    _note_daguai_game_progress(state, hit_blob, now_ts=now)
     sent_order = [c.rsplit("#", 1)[-1] for c in sent_cmds]
     _mark_worldboss_skill_cd(state, cfg, sent_order, now=now)
     cd_board = _apply_worldboss_skill_board(state, cfg, hit_blob, now=now)
@@ -7015,8 +7049,13 @@ def _run_daguai(cfg, win, scale, state, task=None):
         rec["cd_left"] = {k: (round(v[1] - now, 1) if v[1] else "ready")
                           for k, (_, v) in cd_board.items()}
     record(cfg, "daguai_attack", **rec)
-    return {"status": "sent", "command": "打怪+" + ",".join(sent_cmds),
-            "summoned": True, "skills": sent_cmds, "cooling": [k for k, _ in cooling]}
+    out = {"status": "sent", "command": "打怪+" + ",".join(sent_cmds),
+           "summoned": True, "skills": sent_cmds, "cooling": [k for k, _ in cooling]}
+    if unconfirmed:
+        # 打怪指令未确认：技能已补发，但本轮不消耗每日 8 次配额（2026-12-07）。
+        out.update(status="skipped", summoned=False, unconfirmed=True,
+                   why="打怪指令未确认发出，已补发技能但不计次数")
+    return out
 
 
 def _run_worldboss(cfg, win, scale, state):

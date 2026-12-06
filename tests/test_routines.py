@@ -2477,12 +2477,26 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "sent")
         self.assertEqual(self.state.task_sent_today("daguai"), 1)
 
-    def test_summon_not_sent_and_no_reply_not_counted(self):
-        # 打怪指令没确认发出、也没有任何召唤回执：没有怪可打，本轮不烧配额。
+    def test_summon_unconfirmed_still_attacks_but_not_counted(self):
+        # 2026-12-07 日志修复：VM 上指令确认长期读不到，但游戏可能已收到打怪
+        # （状态面板有打怪冷却）。未确认也照常补发技能，否则怪不死、次数永远
+        # 0/8、副本收不了尾；本轮仍按未确认处理，不计入 8 次配额。
         out = self._run(summon_blob="", plain_ok=False)
-        self.assertEqual(self.bursts, [])
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
         self.assertEqual(out["status"], "skipped")
+        self.assertTrue(out.get("unconfirmed"))
+        self.assertIn("不计次数", out["why"])
         self.assertEqual(self.state.task_sent_today("daguai"), 0)
+
+    def test_game_reply_calibrates_daguai_done(self):
+        # 战斗回执「今日打怪8/8」→ 本地即使漏记也按游戏次数判定完成，并不再召唤
+        out = self._run(hit_blob="龙骨守卫被击败！经验+6136000 金币+650000 今日打怪8/8")
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(scheduler._dd_daguai_done(self.cfg, self.state))
+        out2 = self._run()
+        self.assertEqual(out2["status"], "skipped")
+        self.assertIn("已满", out2["why"])
+        self.assertEqual(self.plains, [])
 
     def test_pre_cmds_configurable(self):
         # 命令可被任务级配置覆盖；enter_cmd 写死（无 {layer}）按原文发，不查角色
