@@ -1810,6 +1810,11 @@ class Mission:
                   stale_after=5.0):
         """发指令并等机器人回我：返回最后一条 @sky 回复块，超时/被刷掉返回空串。
 
+        2026-12-06 用户：等回复期间不能再独占全局发送锁 —— 秘境每条指令都要等
+        十几秒，若整段等待都持锁，世界boss/争霸等定时任务会被一直堵在门外。
+        现在锁只包住「读 pre + 打字确认发出」，发出后立即让出；等待期间别的任务
+        插进来发的是右侧气泡（不参与回复块），它们自己的回复由 accept 过滤掉。
+
         allow_stale：给「幂等查询」用（秘境状态 / 今日秘境 / 秘境地图）。这类回复
         在状态没变时**逐字相同**，只按「文本变没变」判断会把真回复当成没回复：
         2026-11-23 凌晨就是这样卡了 4 小时、发了 494 次「秘境」却没推进 ——
@@ -1825,37 +1830,40 @@ class Mission:
         if self._global_stopped():
             return ""
         # 全局发送锁：与定时循环（世界boss等）串行，读 pre 也要在锁内，
-        # 否则可能把对方刚发的消息误当成本次回复
-        with act.SEND_LOCK:
+        # 否则可能把对方刚发的消息误当成本次回复。只锁发送这一段，等回复时让出。
+        act.SEND_LOCK.acquire()
+        try:
             pre = self.reply_blob()
             try:
                 self._type(text)
             except (act.ActError, MissionError) as exc:
                 self.log("发送 %r 失败：%s" % (text, exc), "error")
                 raise
-            accept = accept or _accept_any
-            sent_at = time.time()
-            deadline = sent_at + timeout
-            stale = ""
-            while time.time() < deadline and not self.stop_flag.is_set() \
-                    and not self._global_stopped():
-                time.sleep(1.2)
-                new = self.reply_blob()
-                if not new or not accept(new):
-                    continue
-                # 2026-12-01：「秘境战斗未结束…出手」每次都一字不差，new != pre 会把它
-                # 当没回复一直等到超时。它本身就是「战斗还在、请出手」的指令性回执，
-                # 对秘境技能指令直接返回（同文也认），交给 fight 继续放技能。
-                if text.startswith("秘境#") and (
-                        "秘境战斗未结束" in new or "请先完成秘境" in new):
-                    return new
-                if new != pre:
-                    return new
-                # 与上次逐字相同：先记着，给机器人留够回复时间再用它
-                stale = new
-                if allow_stale and time.time() - sent_at >= stale_after:
-                    self.log("「%s」回复与上次完全相同（状态没变），按当前状态继续" % text)
-                    return new
+        finally:
+            act.SEND_LOCK.release()
+        accept = accept or _accept_any
+        sent_at = time.time()
+        deadline = sent_at + timeout
+        stale = ""
+        while time.time() < deadline and not self.stop_flag.is_set() \
+                and not self._global_stopped():
+            time.sleep(1.2)
+            new = self.reply_blob()
+            if not new or not accept(new):
+                continue
+            # 2026-12-01：「秘境战斗未结束…出手」每次都一字不差，new != pre 会把它
+            # 当没回复一直等到超时。它本身就是「战斗还在、请出手」的指令性回执，
+            # 对秘境技能指令直接返回（同文也认），交给 fight 继续放技能。
+            if text.startswith("秘境#") and (
+                    "秘境战斗未结束" in new or "请先完成秘境" in new):
+                return new
+            if new != pre:
+                return new
+            # 与上次逐字相同：先记着，给机器人留够回复时间再用它
+            stale = new
+            if allow_stale and time.time() - sent_at >= stale_after:
+                self.log("「%s」回复与上次完全相同（状态没变），按当前状态继续" % text)
+                return new
         # 超时：allow_stale 的幂等查询退回「最后读到的那条」，其余仍返回空
         if stale and allow_stale:
             return stale
