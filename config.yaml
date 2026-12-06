@@ -10,6 +10,14 @@
 webui:
   autostart_scheduler: true
 
+# 定时上传运行日志到独立私有仓库，按微信号昵称分目录；不影响微信任务。
+# 缺失或 enabled=false 时完全关闭；失败只写 log_upload 日志，下轮重试。
+# 启用前先在 GitHub 创建空的私有仓库 heishenhua-logs，再把 enabled 改为 true。
+log_upload:
+  enabled: false
+  repo: git@github.com:kingrenqt-blip/heishenhua-logs.git
+  interval_sec: 1800
+
 # 软件自动更新（Windows 计划任务 wxmacro-daily-update：拉取代码 → 停旧控制台 → 重启）。
 # 控制台可设按天/周/月或指定时间单次执行，完整覆盖保存到 .wxmacro/auto_update_schedule.json，
 # 并同步 auto_update_time.txt 供升级迁移；保存后立即重建并验证任务，下次拉取也按此计划刷新。
@@ -384,7 +392,7 @@ luandou:
 
 
 # 擂台赛（用户 2026-11-29）：技能 CD 独立（时长同原技能），看「擂台技能」面板。
-# 报名周日 00:00~19:50（需全服排位前200，不可退出）；进攻窗口 19:50-20:30；
+# 报名周日 00:00~19:50（需全服排位前200，不可退出）；进攻窗口 20:00-20:30；
 # 擂台战况/擂台赛#N 查询 CD 10 秒。散场关键词（未报名/淘汰/阵亡）当天停机。
 # skills = 进攻放哪些技能；CD 锚点复用争霸技能名（神威/天帝/神恩/天道 = a/q/w/e）。
 letai:
@@ -661,7 +669,7 @@ tasks:
     enabled: true
   # ---- 擂台赛（用户 2026-11-29）：报名 + 进攻 + 战况查询，周日、百级群 ----
   # 报名截止 19:50，19:40 发一次（state.letai.signed 当天去重，不可退出）；
-  # 进攻窗口 19:50-20:30 每 5 分钟一轮（技能 CD 独立，看擂台技能面板）；
+  # 进攻窗口 20:00-20:30 每 5 分钟一轮（技能 CD 独立，看擂台技能面板）；
   # 战况/对阵查询各时点一次（同群查询 CD 10 秒，routine 内已等 11 秒）。
   - name: letai_signup
     label: 擂台赛报名
@@ -676,7 +684,7 @@ tasks:
     command: 擂台技能→擂台#a/q/w/e
     interval_sec: 60
     daily_max: 42
-    window: ["19:50-20:30"]
+    window: ["20:00-20:30"]
     weekdays: [6]
     group: { name: 部落常驻, match: 百级群 }
     routine: letai

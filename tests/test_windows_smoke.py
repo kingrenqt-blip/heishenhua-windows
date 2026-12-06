@@ -13,6 +13,7 @@ MAC_ROOT = os.path.dirname(WIN_ROOT)
 PURE_LOGIC = (
     "__init__.py", "__main__.py", "config.py", "safety.py",
     "scheduler.py", "mission.py", "webui.py", "zhaixing.py", "stats.py",
+    "logsync.py",
 )
 PLATFORM_MODULES = ("capture.py", "ocr.py", "act.py", "cli.py")
 

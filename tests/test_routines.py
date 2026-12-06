@@ -5447,6 +5447,16 @@ class TestLetaiRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "halted")
         self.assertEqual(len(sent), 4)  # 技能已连发，之后才判散场
 
+    def test_attack_non_window_skips_without_halt(self):
+        reply = "@龙霸天\n❌ 当前非进攻窗口，无法发起进攻\n进攻窗口：每轮 8 分钟，20点开始"
+        out, sent, _ = self._run_attack(burst_blob=reply)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(len(sent), 4)
+        self.assertFalse(self.state.data["letai"]["halt"])
+        self.assertEqual(self.state.data["letai"]["rounds"], 0)
+        out2, _, _ = self._run_attack()
+        self.assertEqual(out2["status"], "sent")
+
     def test_custom_skills(self):
         self.cfg.letai["skills"] = ["a", "e"]
         out, sent, _ = self._run_attack()
@@ -5575,12 +5585,13 @@ class TestRealActivityCadence(unittest.TestCase):
         self.assertIs(t.get("ignore_quiet"), True)
 
     def test_letai_one_minute_cadence_full_window(self):
-        # 2026-11-29 用户据官方玩法加密：窗口 19:50-20:30 共 40 分钟，
-        # 60 秒一轮 → 至多 40 轮，daily_max 42 留边界余量，避免配额提前烧完空窗。
+        # 2026-11-29 用户据官方玩法加密：60 秒一轮，daily_max 42 留边界余量，
+        # 避免配额提前烧完空窗。2026-12-06 游戏改为 20 点整开战、每轮 8 分钟，
+        # 窗口统一按 20:00-20:30 配置。
         t = self._task("letai_a")
         self.assertEqual(int(t["interval_sec"]), 60)
         self.assertEqual(int(t["daily_max"]), 42)
-        self.assertEqual(t["window"], ["19:50-20:30"])
+        self.assertEqual(t["window"], ["20:00-20:30"])
         self.assertEqual(t["weekdays"], [6])
 
     def test_hehuan_half_hour_five_times_enabled(self):

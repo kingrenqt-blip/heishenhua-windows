@@ -8,7 +8,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 
-from . import act, capture, ledgerdb, ocr, safety, zhaixing
+from . import act, capture, ledgerdb, logsync, ocr, safety, zhaixing
 
 # 停止信号：run_loop 线程内部设上自己的 stop_event，查询等待/任务入口随时检查，
 # 页面点「停止定时循环」后 1 秒内生效（不再等当前任务跑完 + 一轮 sleep）。
@@ -5689,10 +5689,11 @@ def _run_luandou(cfg, win, scale, state):
 # 擂台#a/q/w/e 进攻窗口内随机攻击对方存活队员（阵亡不可攻，技能 CD 独立，
 # 时长同原技能）；擂台技能 查看冷却；擂台战况 / 擂台赛#N 查询（CD 10 秒）。
 # 设计：报名/进攻/查询拆成三个 routine；技能 CD 用擂台独立本地池（不进共用池、
-# 不写争霸面板），窗口与群由任务配置控制（19:50-20:30、百级群、周日 weekday=6）。
+# 不写争霸面板），窗口与群由任务配置控制（20:00 起每轮 8 分钟、百级群、周日 weekday=6）。
 RE_LETAI_STOP = re.compile(
     r"(没有进行中的擂台|擂台(?:赛)?(?:已|尚未)结束|未报名|尚未报名|"
     r"已被淘汰|你已阵亡|不在擂台|擂台赛未开始|尚未开赛|报名已截止)")
+RE_LETAI_NOT_WINDOW = re.compile(r"(非进攻窗口|不在进攻窗口)")
 
 
 def _run_letai_signup(cfg, win, scale, state, task=None):
@@ -5769,8 +5770,16 @@ def _run_letai(cfg, win, scale, state, task=None):
     pre = _pre_sky_block(cfg, win)
     sends = _burst_send(cfg, win, scale, cmds)
     hit_blob = _collect_burst_replies(cfg, win, pre, want=len(cmds),
-                                      accept=lambda b: "擂台" in b or "淘汰" in b or "阵亡" in b)
+                                      accept=lambda b: any(k in b for k in
+                                          ("擂台", "淘汰", "阵亡", "进攻窗口")))
     fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(fire, sends)]
+
+    # 20:00 前或两轮之间被拒只是本轮暂停，不是淘汰/散场，更不能锁死当天。
+    if hit_blob and RE_LETAI_NOT_WINDOW.search(hit_blob):
+        record(cfg, "letai", action="not_window", fired=fired, reply=hit_blob[:200])
+        record_ledger(cfg, "letai", event="not_window", reply=hit_blob[:160])
+        return {"status": "skipped", "fired": fired,
+                "why": "当前非擂台进攻窗口，本轮暂停（20:00 起每轮 8 分钟）"}
 
     stop = RE_LETAI_STOP.search(hit_blob) if hit_blob else None
     if stop:
@@ -7826,6 +7835,12 @@ def _worldboss_bg(cfg, state, task, execute, reason, stop_event):
         _stop_cfg_ctx.reset(cfg_token)
 
 
+def _record_log_upload(cfg, out):
+    record(cfg, "log_upload", status=out.get("status"), why=out.get("why"),
+           instance=out.get("instance"), files=out.get("files"),
+           committed=out.get("committed"))
+
+
 def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop_epoch=None):
     token = _stop_ctx.set(stop_event) if stop_event is not None else None
     cfg_token = _stop_cfg_ctx.set(cfg)
@@ -7834,6 +7849,11 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
     try:
         while not (stop_event is not None and stop_event.is_set()):
             try:
+                # 日志定时上传（2026-12-05）：放在截图之前，让截图异常前产生的日志
+                # 也有机会被上传；独立后台线程执行，不阻塞本 tick 的任务派发。
+                logsync.maybe_upload(
+                    cfg, counter_instance(cfg),
+                    on_result=lambda out: _record_log_upload(cfg, out))
                 # 网页控制台的开关写在磁盘上（另一个 State 实例），每轮先合并，
                 # 让页面上的启用/停用、时间改动在下一个 tick 就生效
                 state.refresh_task_cfg()
