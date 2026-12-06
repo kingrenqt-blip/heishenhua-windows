@@ -4284,7 +4284,8 @@ class TestOwnedBurstReplies(unittest.TestCase):
 
 
 class TestPaiweiRoutine(unittest.TestCase):
-    """排位挑战：只挑战战力低于我的；定榜/读不出战力时不动；每场最多5刀、每天最多5人。"""
+    """排位挑战：打战力不高于我×max_power_ratio 的目标（默认只打更低的）；
+    定榜/读不出战力时不动；每场最多5刀、每天最多5人。"""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="paiwei_exec_")
@@ -4338,6 +4339,16 @@ class TestPaiweiRoutine(unittest.TestCase):
         out, queries = self._run([ROLE_BLOB, "当前名次:第187名可挑战#167【张三丰】#168【李四】"])
         self.assertEqual(out["status"], "skipped")
         self.assertIn("本轮不挑战", out["why"])
+
+    def test_challenges_slightly_stronger_target_within_ratio(self):
+        # 2026-12-06 用户：擂台赛报名要全服前200，战力差不太多也可挑战
+        self.cfg.paiwei["max_power_ratio"] = 1.15
+        blob = ("@sky当前名次:第230名可挑战对象(共2人)"
+                "#225【强者甲】战力480000#220【强者乙】战力555555")
+        out, queries = self._run([ROLE_BLOB, blob,
+                                  "你击败了【强者甲】，排名上升至第225名"])
+        self.assertEqual(queries, ["角色", "排位", "排位#225#a"])
+        self.assertEqual(out["results"][0]["verdict"], "win")
 
     def test_challenges_weakest_first_and_wins(self):
         out, queries = self._run([

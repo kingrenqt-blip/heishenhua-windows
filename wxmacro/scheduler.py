@@ -7154,17 +7154,26 @@ def _run_worldboss(cfg, win, scale, state):
 
 
 def _run_paiwei(cfg, win, scale, state):
-    """排位挑战（用户 2026-11-19 规则：只挑战战力低于我的）。
+    """排位挑战。
 
-    查「角色」拿我方战力 → 查「排位」拿榜单 → 只打战力更低的目标（战力
-    最低的最先打，最稳）；每场最多 max_blows 刀，未分胜负就换下一个；
-    每天最多 daily_people 人。20:00 定榜后跳过。榜单读不出战力时不动，
-    绝不盲打。所有战斗回复原文记台账 .wxmacro/paiwei.jsonl。
+    用户 2026-11-19：只挑战战力低于我的；2026-12-06 补充：擂台赛报名要求
+    全服前 200，战力差不太多也可以打 → 允许挑战战力略高于自己的目标
+    （paiwei.max_power_ratio，默认 1.0 = 仍只打更低的）。
+
+    查「角色」拿我方战力 → 查「排位」拿榜单 → 打战力不高于我×比值的
+    目标（战力最低的最先打，最稳）；每场最多 max_blows 刀，未分胜负就
+    换下一个；每天最多 daily_people 人。20:00 定榜后跳过。榜单读不出战力
+    时不动，绝不盲打。所有战斗回复原文记台账 .wxmacro/paiwei.jsonl。
     """
     sec = cfg.paiwei or {}
     skill = str(sec.get("skill") or "a")
     max_blows = int(sec.get("max_blows") or 5)
     daily_people = int(sec.get("daily_people") or 5)
+    try:
+        max_ratio = float(sec.get("max_power_ratio") or 1.0)
+    except (TypeError, ValueError):
+        max_ratio = 1.0
+    max_ratio = max(1.0, max_ratio)
 
     role = parse_role(_query_reply(cfg, win, scale, "角色", accept=lambda b: "等级" in b, timeout=20, changed=False))
     my_power = int(role.get("power") or 0)
@@ -7177,6 +7186,7 @@ def _run_paiwei(cfg, win, scale, state):
     board = parse_paiwei(blob) if blob else {"rank": None, "settled": False, "targets": []}
     if state is not None:
         record_ledger(cfg, "paiwei", event="board", my_power=my_power,
+                      max_power_ratio=max_ratio,
                       rank=board.get("rank"), settled=board.get("settled"),
                       targets=board.get("targets"), raw=blob[:400])
     if not blob:
@@ -7186,9 +7196,12 @@ def _run_paiwei(cfg, win, scale, state):
     if board.get("rank") is None:
         return {"status": "skipped", "why": "榜单读不出我的名次", "my_power": my_power}
 
-    candidates = [t for t in board["targets"] if t.get("power") and t["power"] < my_power]
+    power_cap = my_power * max_ratio
+    candidates = [t for t in board["targets"] if t.get("power") and t["power"] < power_cap]
     if not candidates:
-        return {"status": "skipped", "why": "榜单读不出战力低于我的目标，本轮不挑战",
+        return {"status": "skipped",
+                "why": "榜单读不出可挑战的目标（战力上限 +%d%%），本轮不挑战"
+                       % round((max_ratio - 1) * 100),
                 "my_power": my_power, "targets": len(board["targets"])}
 
     today_key = time.strftime("%Y-%m-%d")
