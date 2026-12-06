@@ -82,6 +82,9 @@ ZHENFA_BLOB = (
     "项链：精卫衔石链 艮•1级 戒指：后羿射日戒 坤•1级 搜帝：应龙画江带 生门•2级 "
     "披风：羲和御日披 开门.2级"
 )
+ZHENFA_UNCARVED_BLOB = ZHENFA_BLOB.replace("项链：精卫衔石链 艮•1级",
+                                            "项链：精卫衔石链 乾 未刻画")
+ZHENFA_CARVE_HINT = "❌ 【精卫衔石链】尚未刻画，请先【刻画#7#乾】"
 QIANTIAN_BLOB = (
     "乾天阵．乾天界主 基础： 百炼玄铁 ×54 天金砂 ×92 乾纹石 x286 稀有： "
     "太白精金 ×15 天罡符骨 ×3 核心：天罡战魂 ×16 阵灵：天罡阵灵 ×4"
@@ -164,6 +167,31 @@ class TestParsers(unittest.TestCase):
             "乾": 1, "兑": 1, "离": 1, "震": 1, "巽": 2,
             "坎": 1, "艮": 1, "坤": 1, "生门": 2, "开门": 2,
         })
+
+    def test_parse_zhenfa_adds_slot_and_carved(self):
+        pieces = scheduler.parse_zhenfa(ZHENFA_BLOB)["pieces"]
+        self.assertEqual([p["slot"] for p in pieces], list(range(1, 11)))
+        self.assertTrue(all(p["carved"] for p in pieces))
+
+    def test_parse_zhenfa_marks_uncarved_piece(self):
+        pieces = scheduler.parse_zhenfa(ZHENFA_UNCARVED_BLOB)["pieces"]
+        self.assertEqual(len(pieces), 10)
+        p = pieces[6]
+        self.assertEqual(p["slot"], 7)
+        self.assertEqual(p["name"], "精卫衔石链")
+        self.assertEqual(p["mark"], "乾")
+        self.assertEqual(p["level"], 0)
+        self.assertFalse(p["carved"])
+
+    def test_parse_zhenfa_carve_hint(self):
+        self.assertEqual(
+            scheduler.parse_zhenfa_carve_hint(ZHENFA_CARVE_HINT),
+            {"slot": 7, "mark": "乾"},
+        )
+
+    def test_parse_zhenfa_carve_hint_rejects_unknown_mark(self):
+        self.assertIsNone(scheduler.parse_zhenfa_carve_hint(
+            "❌ 【精卫衔石链】尚未刻画，请先【刻画#7#邪】"))
 
     def test_parse_zhenfa_empty(self):
         self.assertEqual(scheduler.parse_zhenfa(""), {"pieces": []})
@@ -3232,18 +3260,29 @@ class TestZhenfaUpgradeRoutine(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, query_replies):
+    def _run(self, query_replies, reply_for=None):
+        return self._run_with_queries(query_replies, reply_for)[:2]
+
+    def _run_with_queries(self, query_replies, reply_for=None):
         task = scheduler.find_effective(self.cfg, self.state, "zhenfa_upgrade")
         sent = []
+        queries = []
 
         def fake_send_plain(cfg, win, scale, text, wait=1.5):
             sent.append(text)
             return {"command": text, "ok": True, "verified": "ocr"}
 
         replies = iter(query_replies)
+        reply_for = reply_for or {}
 
         def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
                              changed=True, attempts=2, **kw):
+            queries.append(text)
+            if text in reply_for:
+                value = reply_for[text]
+                if isinstance(value, list):
+                    return value.pop(0) if value else ""
+                return value
             try:
                 return next(replies)
             except StopIteration:
@@ -3257,12 +3296,12 @@ class TestZhenfaUpgradeRoutine(unittest.TestCase):
              mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
              mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
             out = scheduler.execute_task(self.cfg, self.state, task, True)
-        return out, sent
+        return out, sent, queries
 
     def test_sends_priority_order_and_logs(self):
         import json as _json
 
-        out, sent = self._run(["已升级", "材料不足：缺百炼玄铁×10", ""])
+        out, sent = self._run([ZHENFA_BLOB, "已升级", "材料不足：缺百炼玄铁×10", ""])
         self.assertEqual(out["status"], "sent")
         self.assertEqual(sent, [])
         self.assertEqual([i["slot"] for i in out["items"]], [9, 10, 1])
@@ -3285,6 +3324,41 @@ class TestZhenfaUpgradeRoutine(unittest.TestCase):
         self.state.set_task_cfg("zhenfa_upgrade", {"slots": None})
         out, sent = self._run(["已升级", "已升级", "已升级"])
         self.assertEqual([i["slot"] for i in out["items"]], [9, 10, 1])
+
+    def test_carves_uncarved_slot_before_upgrade(self):
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": [7]})
+        _, _, queries = self._run_with_queries([], reply_for={
+            "我的阵法": ZHENFA_UNCARVED_BLOB,
+            "刻画#7#乾": "刻画成功",
+            "升级阵法#7": "升级成功",
+        })
+        self.assertEqual(queries, ["我的阵法", "刻画#7#乾", "升级阵法#7"])
+
+    def test_does_not_carve_already_carved_slot(self):
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": [7]})
+        _, _, queries = self._run_with_queries([], reply_for={
+            "我的阵法": ZHENFA_BLOB,
+            "升级阵法#7": "升级成功",
+        })
+        self.assertEqual(queries, ["我的阵法", "升级阵法#7"])
+
+    def test_upgrade_carve_hint_retries_once(self):
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": [7]})
+        out, _, queries = self._run_with_queries([], reply_for={
+            "我的阵法": ZHENFA_BLOB,
+            "升级阵法#7": [ZHENFA_CARVE_HINT, "升级成功"],
+            "刻画#7#乾": "刻画成功",
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(queries, ["我的阵法", "升级阵法#7", "刻画#7#乾", "升级阵法#7"])
+
+    def test_upgrade_invalid_carve_hint_does_not_send_carve(self):
+        self.state.set_task_cfg("zhenfa_upgrade", {"slots": [7]})
+        _, _, queries = self._run_with_queries([], reply_for={
+            "我的阵法": "",
+            "升级阵法#7": "❌ 【精卫衔石链】尚未刻画，请先【刻画#7#邪】",
+        })
+        self.assertEqual(queries, ["我的阵法", "升级阵法#7"])
 
     def test_no_config_skips(self):
         cfg = Config.load(self.cfg_path)

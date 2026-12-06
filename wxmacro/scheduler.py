@@ -1592,6 +1592,13 @@ def find_effective(cfg, state, name):
 
 # ---- 回复解析：阵法 / 乾天阵材料 / 黑市 / 角色 ----
 
+ZHENFA_MARKS = ("乾", "兑", "离", "震", "巽", "坎", "艮", "坤", "生门", "开门")
+_ZHENFA_MARK_RE = "|".join(ZHENFA_MARKS)
+_ZHENFA_PIECE_RE = re.compile(
+    r"([\u4e00-\u9fff]{3,8})(%s)[•.·]?(?:(\d+)级|(未刻画|尚未刻画|未激活))"
+    % _ZHENFA_MARK_RE
+)
+
 
 def parse_zhenfa(blob):
     """「我的阵法」→ 已激活套装、生效等级、每件装备的刻画与等级。"""
@@ -1601,11 +1608,30 @@ def parse_zhenfa(blob):
     if m:
         out["set"] = "%s•%s" % (m.group(1), m.group(2))
         out["set_level"] = int(m.group(3))
-    for name, mark, lv in re.findall(
-        r"([\u4e00-\u9fff]{3,8})(乾|兑|离|震|巽|坎|艮|坤|生门|开门)[•.·]?(\d+)级", compact
-    ):
-        out["pieces"].append({"name": name, "mark": mark, "level": int(lv)})
+    for idx, m in enumerate(_ZHENFA_PIECE_RE.finditer(compact), start=1):
+        name, mark, lv, uncarved = m.groups()
+        out["pieces"].append({
+            "slot": idx,
+            "name": name,
+            "mark": mark,
+            "level": int(lv) if lv else 0,
+            "carved": not uncarved,
+        })
     return out
+
+
+def parse_zhenfa_carve_hint(blob):
+    """升级失败提示里的补刻指令：尚未刻画，请先【刻画#N#X】。"""
+    compact = blob.replace(" ", "")
+    if "未刻画" not in compact and "尚未刻画" not in compact:
+        return None
+    m = re.search(r"刻画#(\d{1,2})#(%s)" % _ZHENFA_MARK_RE, compact)
+    if not m:
+        return None
+    slot = int(m.group(1))
+    if not 1 <= slot <= 10:
+        return None
+    return {"slot": slot, "mark": m.group(2)}
 
 
 def parse_qiantian(blob):
@@ -4890,8 +4916,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         # 且背包对应阵灵 >20 的槽位；65% 以上仍由本人手动。
         return _run_zhenling_auto(cfg, win, scale, state, task)
     if kind == "zhenfa":
-        # 阵法逐件升级：按优先级逐件发「升级阵法#N」，材料够游戏就升，
-        # 不够会回复缺什么（记台账）；纯金币/材料，无钻石消耗。
+        # 阵法逐件升级：先查「我的阵法」，目标槽位未刻画就先发「刻画#N#X」；
+        # 之后按优先级逐件发「升级阵法#N」，若升级回复仍提示未刻画，补刻后重试一次。
         # 顺序 = 页面覆盖（task.slots）> config zhenfa.upgrade_slots。
         sec = cfg.zhenfa or {}
         slots = (task or {}).get("slots") if task else None
@@ -4900,15 +4926,46 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         slots = [int(x) for x in slots]
         if not slots:
             return {"status": "skipped", "why": "没配升级槽位顺序（页面留空=用 config zhenfa.upgrade_slots）"}
+        slots = list(dict.fromkeys(slots))
+        panel_accept = lambda b: "八卦阵法" in b or "已激活" in b or "刻画" in b or "生效" in b
+        panel = _query_reply(cfg, win, scale, "我的阵法", accept=panel_accept,
+                             timeout=20, changed=False)
+        pieces_by_slot = {p["slot"]: p for p in parse_zhenfa(panel)["pieces"]
+                          if isinstance(p.get("slot"), int)}
+        carve_accept = lambda b: "刻画" in b or "成功" in b or "不足" in b or "缺" in b or "未刻画" in b
+        carved = []
+        for slot in slots:
+            piece = pieces_by_slot.get(slot)
+            if not piece or piece.get("carved", True) or piece.get("mark") not in ZHENFA_MARKS:
+                continue
+            cmd = "刻画#%d#%s" % (slot, piece["mark"])
+            reply = _query_reply(cfg, win, scale, cmd, accept=carve_accept,
+                                 timeout=20, changed=False)
+            carved.append({"slot": slot, "mark": piece["mark"], "reply": reply, "ok": bool(reply)})
+        upgrade_accept = lambda b: "阵" in b or "不足" in b or "缺" in b or "成功" in b or "刻画" in b or "未刻画" in b
         items = []
-        for slot in dict.fromkeys(slots):
-            blob = _query_reply(cfg, win, scale, "升级阵法#%d" % slot,
-                                accept=lambda b: "阵" in b or "不足" in b or "缺" in b or "成功" in b,
-                                timeout=20, changed=False)
-            items.append({"slot": slot, "reply": blob, "ok": bool(blob)})
+        for slot in slots:
+            item = {"slot": slot, "carved": [], "retries": 0}
+            blob = ""
+            for attempt in range(2):
+                blob = _query_reply(cfg, win, scale, "升级阵法#%d" % slot,
+                                    accept=upgrade_accept, timeout=20, changed=False)
+                hint = parse_zhenfa_carve_hint(blob)
+                if attempt == 0 and hint:
+                    cmd = "刻画#%d#%s" % (hint["slot"], hint["mark"])
+                    carve_reply = _query_reply(cfg, win, scale, cmd, accept=carve_accept,
+                                               timeout=20, changed=False)
+                    item["carved"].append({"slot": hint["slot"], "mark": hint["mark"],
+                                           "reply": carve_reply, "ok": bool(carve_reply)})
+                    item["retries"] = 1
+                    continue
+                break
+            item["reply"] = blob
+            item["ok"] = bool(blob)
+            items.append(item)
         if state is not None:
-            record_ledger(cfg, "zhenfa", event="upgrade", items=items)
-        return {"status": "sent", "items": items}
+            record_ledger(cfg, "zhenfa", event="upgrade", panel=panel, carved=carved, items=items)
+        return {"status": "sent", "panel": panel, "carved": carved, "items": items}
     if kind == "xp_card":
         # 双倍经验卡补货（用户 2026-11-27 改）：查「状态」剩余时长，低于阈值
         # （默认 24h）或没卡时，一次买 10 张（金币购买#22*10，50万/张共500万），
