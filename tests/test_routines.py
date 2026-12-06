@@ -979,6 +979,10 @@ class TestRoutines(unittest.TestCase):
             except StopIteration:
                 return ""
 
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            # 打怪召唤回执读不到也会照发技能（2026-12-06 用户），这里兜住不落真发送
+            return [{"command": c, "ok": True, "verified": "ocr"} for c in commands]
+
         with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
              mock.patch("wxmacro.scheduler.safety.verify_target",
                         return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
@@ -988,6 +992,7 @@ class TestRoutines(unittest.TestCase):
              mock.patch.object(scheduler, "_peek_reply", side_effect=fake_peek), \
              mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
              mock.patch.object(scheduler, "_collect_burst_replies", side_effect=fake_collect), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
              mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
             out = scheduler.execute_task(self.cfg, self.state, task, True)
         return out, sent
@@ -2428,11 +2433,28 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         self.assertTrue(out.get("summoned"))
         self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
 
-    def test_no_summon_reply_skips_skills(self):
+    def test_existing_monster_still_attacked(self):
+        # 2026-12-06 用户：打怪后必须立即发技能。「你已有怪物」说明场上有怪，
+        # 旧逻辑直接跳过技能，怪会一直挂着——现在照常连发。
         out = self._run(summon_blob="你已有怪物，请先完成当前战斗！")
         self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
-        self.assertEqual(self.bursts, [])  # 没召唤成功，不发技能
-        self.assertFalse(out.get("summoned"))
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+        self.assertTrue(out.get("summoned"))
+
+    def test_unreadable_summon_reply_still_attacks(self):
+        # 召唤回执被群播报顶掉/读不到也不能整轮不打：指令已确认发出就照发技能。
+        out = self._run(summon_blob="")
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(self.state.task_sent_today("daguai"), 1)
+
+    def test_summon_not_sent_and_no_reply_not_counted(self):
+        # 打怪指令没确认发出、也没有任何召唤回执：没有怪可打，本轮不烧配额。
+        out = self._run(summon_blob="", plain_ok=False)
+        self.assertEqual(self.bursts, [])
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(self.state.task_sent_today("daguai"), 0)
 
     def test_pre_cmds_configurable(self):
         # 命令可被任务级配置覆盖；enter_cmd 写死（无 {layer}）按原文发，不查角色

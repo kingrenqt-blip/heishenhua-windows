@@ -6926,33 +6926,39 @@ def _run_daguai(cfg, win, scale, state, task=None):
            ok=bool(sent1.get("ok")) or "已切换到【" in (blob1 or ""),
            note=note, retried=retried, raw=(blob1 or "")[:120])
 
-    # 1) 发「打怪」并读回复，确认怪已召唤出来
-    pre = _pre_sky_block(cfg, win)
-    summon = _send_plain(cfg, win, scale, "打怪", wait=1.5)
-    blob = _collect_burst_replies(cfg, win, pre, want=1, settle=1.0, timeout=6.0,
-                                  accept=_is_daguai_summon_result)
-    summoned = _is_daguai_summon_reply(blob)
-    record(cfg, "daguai_summon", ok=bool(summon.get("ok")), summoned=summoned,
-           raw=(blob or "")[:200])
-    if not summoned:
-        # 没召唤出来（如「你已有怪物，请先完成当前战斗」/被播报顶掉）→ 本轮不连发技能，
-        # 仍算这次 daguai 已发（避免半小时内反复重发召唤刷屏），下轮再试。
-        # 例外（用户 2026-11-29）：「请先发送【开始副本】/【进入副本#层数】」= 角色根本
-        # 不在打怪副本，这条打怪必然无效——返回 skipped 不计入 daily_max（2026-11-29
-        # 早上的 8 次全被拦回却把配额烧满，游戏侧额度明明没用）。下轮重试进场。
+    # 1) 发「打怪」，确认指令发出去就立刻接技能（用户 2026-12-06：打怪后必须
+    #    立即发送技能，不能等召唤回执慢慢 OCR，更不能因为回执读不到就整轮不打）。
+    #    召唤回执只留一个很短的确认窗，用来当场发现「不在副本」的拒绝；回执读不到
+    #    或「你已有怪物」都照常连发技能，否则怪会一直挂着。
+    with act.SEND_LOCK:
+        pre = _pre_sky_block(cfg, win)
+        summon = _send_plain(cfg, win, scale, "打怪", wait=1.2)
+        blob = _collect_burst_replies(cfg, win, pre, want=1, settle=0.2, timeout=1.8,
+                                      accept=_is_daguai_summon_result)
+        summoned = _is_daguai_summon_reply(blob)
+        record(cfg, "daguai_summon", ok=bool(summon.get("ok")), summoned=summoned,
+               raw=(blob or "")[:200])
+        # 角色根本不在打怪副本：这条打怪必然无效，返回 skipped 不计入 daily_max
+        # （用户 2026-11-29：早上 8 次全被拦回却把配额烧满，游戏侧额度没用）。
         if "请先发送" in (blob or "") and "副本" in (blob or ""):
             return {"status": "skipped", "command": "打怪", "summoned": False,
                     "skills": [],
                     "why": "不在打怪副本（%s），本轮不计次数，下轮重试" % (blob or "")[:30]}
-        return {"status": "sent", "command": "打怪", "summoned": False,
-                "skills": [], "why": "打怪召唤回复读不到怪物档案，本轮不接技能"}
+        # 指令本身没发出去（输入框未确认）且没有任何召唤回执：没有怪可打，
+        # 不烧配额，下轮重试。
+        if not summon.get("ok") and not summoned and not blob:
+            return {"status": "skipped", "command": "打怪", "summoned": False,
+                    "skills": [], "why": "打怪指令未确认发出，本轮不计次数，下轮重试"}
 
-    # 2) 按共用冷却池挑可用技能（e/w/q 到点的 + a 无 CD 必发），与世界boss一致
-    ready_keys, cooling = _worldboss_skills_ready(state, cfg, ("e", "w", "q"), now=now)
-    order = [k for k in ("e", "w", "q") if k in ready_keys] + ["a"]
-    cmds = ["boss#" + k for k in order]
-    pre2 = _pre_sky_block(cfg, win)
-    sends = _burst_send(cfg, win, scale, cmds)
+        # 2) 立刻按共用冷却池挑可用技能（e/w/q 到点的 + a 无 CD 必发）。冷却用
+        #    当前时间重算：前面的结束双修/进副本可能已经花了两三分钟，沿用函数
+        #    入口的 now 会把已经到点的技能误判成冷却中，导致一条技能都不发。
+        now = time.time()
+        ready_keys, cooling = _worldboss_skills_ready(state, cfg, ("e", "w", "q"), now=now)
+        order = [k for k in ("e", "w", "q") if k in ready_keys] + ["a"]
+        cmds = ["boss#" + k for k in order]
+        pre2 = _pre_sky_block(cfg, win)
+        sends = _burst_send(cfg, win, scale, cmds)
     sent_cmds = [s["command"] for s in sends if s["ok"]]
     if not sent_cmds:
         rec = {"task": name, "commands": [], "attempted": cmds,
