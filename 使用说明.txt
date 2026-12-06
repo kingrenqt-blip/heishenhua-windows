@@ -79,5 +79,5 @@ Windows 端使用说明（2026-11-23 改版：可复制到任意本地目录运�
     截图、配置、状态、数据库与凭据不上传；失败只写 log_upload 日志，
     30 分钟后重试，不影响微信任务。Windows 首次使用需配置仅允许读写
     heishenhua-logs 的 Deploy Key，私钥留在本机 .wxmacro。
-    配置段为 config.yaml 的 log_upload；创建空的私有仓库后把 enabled
-    改为 true 即可启用，默认保持 false 不联网。
+    配置段为 config.yaml 的 log_upload，enabled=true 时启用（2026-12-06 已开启），
+    置 false 或删除该段即完全关闭。

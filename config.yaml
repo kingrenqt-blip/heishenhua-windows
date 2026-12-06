@@ -12,9 +12,8 @@ webui:
 
 # 定时上传运行日志到独立私有仓库，按微信号昵称分目录；不影响微信任务。
 # 缺失或 enabled=false 时完全关闭；失败只写 log_upload 日志，下轮重试。
-# 启用前先在 GitHub 创建空的私有仓库 heishenhua-logs，再把 enabled 改为 true。
 log_upload:
-  enabled: false
+  enabled: true
   repo: git@github.com:kingrenqt-blip/heishenhua-logs.git
   interval_sec: 1800
 
