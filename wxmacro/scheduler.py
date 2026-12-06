@@ -5691,9 +5691,10 @@ def _run_luandou(cfg, win, scale, state):
 # 设计：报名/进攻/查询拆成三个 routine；技能 CD 用擂台独立本地池（不进共用池、
 # 不写争霸面板），窗口与群由任务配置控制（20:00 起每轮 8 分钟、百级群、周日 weekday=6）。
 RE_LETAI_STOP = re.compile(
-    r"(没有进行中的擂台|擂台(?:赛)?(?:已|尚未)结束|未报名|尚未报名|"
+    r"(没有进行中的擂台|擂台(?:赛)?(?:已|尚未)结束|未报名|尚未报名|未入选|"
     r"已被淘汰|你已阵亡|不在擂台|擂台赛未开始|尚未开赛|报名已截止)")
-RE_LETAI_NOT_WINDOW = re.compile(r"(非进攻窗口|不在进攻窗口)")
+RE_LETAI_NOT_WINDOW = re.compile(r"(非进攻窗口|不在进攻窗口|休整期)")
+RE_LETAI_NEXT_WINDOW = re.compile(r"下一轮进攻窗口约\s*(\d+)\s*秒后开启")
 
 
 def _run_letai_signup(cfg, win, scale, state, task=None):
@@ -5731,6 +5732,10 @@ def _run_letai(cfg, win, scale, state, task=None):
     """
     if state is None:
         return {"status": "failed", "why": "缺状态"}
+    # 休整期写入的到点重排只消费一次，避免过期时间戳让后续每 tick 都触发。
+    tname = (task or {}).get("name")
+    if tname:
+        state.data.setdefault("tasks", {}).setdefault(tname, {}).pop("next_fire_at", None)
     day = time.strftime("%Y-%m-%d")
     d = state.data.setdefault("letai", {})
     if d.get("day") != day:
@@ -5771,15 +5776,22 @@ def _run_letai(cfg, win, scale, state, task=None):
     sends = _burst_send(cfg, win, scale, cmds)
     hit_blob = _collect_burst_replies(cfg, win, pre, want=len(cmds),
                                       accept=lambda b: any(k in b for k in
-                                          ("擂台", "淘汰", "阵亡", "进攻窗口")))
+                                          ("擂台", "淘汰", "阵亡", "进攻窗口", "休整期")))
     fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(fire, sends)]
 
     # 20:00 前或两轮之间被拒只是本轮暂停，不是淘汰/散场，更不能锁死当天。
     if hit_blob and RE_LETAI_NOT_WINDOW.search(hit_blob):
-        record(cfg, "letai", action="not_window", fired=fired, reply=hit_blob[:200])
-        record_ledger(cfg, "letai", event="not_window", reply=hit_blob[:160])
-        return {"status": "skipped", "fired": fired,
-                "why": "当前非擂台进攻窗口，本轮暂停（20:00 起每轮 8 分钟）"}
+        wait = 0
+        nxt = RE_LETAI_NEXT_WINDOW.search(hit_blob)
+        if nxt:
+            wait = int(nxt.group(1)) + 2  # 留 2 秒越过开窗边界
+        if wait and tname:
+            state.data.setdefault("tasks", {}).setdefault(tname)["next_fire_at"] = time.time() + wait
+            state.save()
+        record(cfg, "letai", action="not_window", fired=fired, wait=wait, reply=hit_blob[:200])
+        record_ledger(cfg, "letai", event="not_window", wait=wait, reply=hit_blob[:160])
+        return {"status": "skipped", "fired": fired, "wait": wait,
+                "why": "当前非擂台进攻窗口，本轮暂停%s" % ("，%d 秒后重试" % wait if wait else "")}
 
     stop = RE_LETAI_STOP.search(hit_blob) if hit_blob else None
     if stop:
@@ -5824,6 +5836,16 @@ def _run_letai_status(cfg, win, scale, state):
         record(cfg, "letai_status", cmd=cmd, reply=(blob or "读不出")[:200])
         record_ledger(cfg, "letai", event="status", cmd=cmd,
                       reply=(blob or "读不出")[:160])
+        stop = RE_LETAI_STOP.search(blob) if blob else None
+        if stop:
+            # 战况明确未入选/未报名/淘汰时，当天不再空发擂台技能。
+            d = state.data.setdefault("letai", {})
+            d["day"] = time.strftime("%Y-%m-%d")
+            d["halt"] = stop.group(1)
+            state.save()
+            record(cfg, "letai", action="halt", why=stop.group(1), reply=blob[:160])
+            record_ledger(cfg, "letai", event="halt", why=stop.group(1), reply=blob[:160])
+            break
         if i < len(cmds) - 1:
             time.sleep(11)  # 官方同群查询 CD 10 秒，两条之间等一次
     return {"status": "sent", "queries": out,

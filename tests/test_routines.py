@@ -5457,6 +5457,17 @@ class TestLetaiRoutine(unittest.TestCase):
         out2, _, _ = self._run_attack()
         self.assertEqual(out2["status"], "sent")
 
+    def test_attack_rest_period_reschedules_next_window(self):
+        reply = "@龙霸天 当前为休整期，无法进攻；下一轮进攻窗口约46秒后开启"
+        fixed = datetime.now().replace(hour=20, minute=9, second=0, microsecond=0).timestamp()
+        with mock.patch.object(scheduler.time, "time", return_value=fixed):
+            out, _, _ = self._run_attack(burst_blob=reply)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(out["wait"], 48)
+        self.assertEqual(self.state.data["tasks"]["letai_a"]["next_fire_at"], fixed + 48)
+        self.assertFalse(self.state.due(self.task, self.cfg, now=fixed + 47)[0])
+        self.assertTrue(self.state.due(self.task, self.cfg, now=fixed + 48)[0])
+
     def test_custom_skills(self):
         self.cfg.letai["skills"] = ["a", "e"]
         out, sent, _ = self._run_attack()
@@ -5488,6 +5499,19 @@ class TestLetaiRoutine(unittest.TestCase):
         self.assertEqual([q["cmd"] for q in out["queries"]], ["擂台战况", "擂台赛"])
         self.assertTrue(all(q["reply"] != "读不出" for q in out["queries"]))
         self.assertIn(mock.call(11), sleeper.call_args_list)  # 官方同群查询 CD 10 秒
+
+    def test_status_not_selected_halts_attack(self):
+        def fake_query(cfg, win, scale, text, accept, timeout=30, **kw):
+            return "@龙霸天 你已报名但未入选（序号第144，本场取前96人）"
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler.time, "sleep"):
+            out = scheduler._run_letai_status(self.cfg, None, None, self.state)
+        self.assertEqual(len(out["queries"]), 1)  # 已明确未入选，不再刷第二条查询
+        self.assertEqual(self.state.data["letai"]["halt"], "未入选")
+        out2, sent, _ = self._run_attack()
+        self.assertEqual(out2["status"], "skipped")
+        self.assertEqual(sent, [])
 
 
 class TestSharedSkillCd(unittest.TestCase):
