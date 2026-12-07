@@ -2324,7 +2324,7 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def _run(self, summon_blob=DAGUAI_SUMMON_BLOB, hit_blob=BOSS_HIT_BLOB, pool=None,
-             role_blob=None, enter_reply="", send_ok=True, plain_ok=True):
+             role_blob=None, enter_reply="", send_ok=True, plain_ok=True, status_blob=None):
         task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
         if role_blob is None:
             # 默认 107 级 → 第 10 层
@@ -2367,13 +2367,18 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
             self.bursts.append(list(commands))
             return [{"command": c, "ok": send_ok, "verified": True} for c in commands]
 
+        def fake_query(cfg, win, scale, text, accept, timeout=30, changed=True, attempts=2):
+            if status_blob is not None and text == "状态":
+                return status_blob
+            return role_blob
+
         with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
              mock.patch("wxmacro.scheduler.safety.verify_target",
                         return_value={"matched": "g", "title_text": "x"}), \
              mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
              mock.patch.object(scheduler, "_guard_chat"), \
              mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
-             mock.patch.object(scheduler, "_query_reply", return_value=role_blob), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
              mock.patch.object(scheduler, "_send_plain", side_effect=fake_send_plain), \
              mock.patch.object(scheduler, "_collect_burst_replies", side_effect=fake_collect), \
              mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
@@ -2514,14 +2519,32 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         out = self._run(role_blob=ROLE_BLOB.replace("等级：105", "等级：107"))
         self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
 
+        # 等级缓存 6h（2026-12-07 提速）：等级变了要过期缓存后才会重查「角色」
+        self.state.data["daguai_layer"]["at"] -= 7 * 3600
         self.plains.clear()
         self._run(role_blob=ROLE_BLOB.replace("等级：105", "等级：110"))
         self.assertEqual(self.plains, ["结束双修", "进入副本#11", "打怪"])
 
-        self.state.data["daguai_layer"] = {"layer": 11, "level": 110, "at": time.time()}
+        self.state.data["daguai_layer"] = {"layer": 11, "level": 110,
+                                           "at": time.time() - 7 * 3600}
         self.plains.clear()
         self._run(role_blob="看不出等级的回复")
         self.assertEqual(self.plains, ["结束双修", "进入副本#11", "打怪"])
+
+    def test_role_level_cached_6h_skips_role_query(self):
+        # 6h 内缓存有效：即使角色等级变了也不重查，直接按缓存层数进副本
+        self._run(role_blob=ROLE_BLOB.replace("等级：105", "等级：107"))
+        self.assertIn("进入副本#10", self.plains)
+        self.plains.clear()
+        self._run(role_blob=ROLE_BLOB.replace("等级：105", "等级：110"))
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
+
+    def test_in_dungeon_skips_dual_end_and_enter(self):
+        # 状态=副本探索中：跳过 结束双修/进入副本 前置，直接打怪+连发技能
+        out = self._run(status_blob="======我的状态======副本探索中 持续时长2小时5分钟 当前血量:100/100")
+        self.assertEqual(self.plains, ["打怪"])
+        self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+        self.assertEqual(out["status"], "sent")
 
 
     def test_rejected_not_in_dungeon_not_counted(self):

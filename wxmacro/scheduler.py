@@ -6880,56 +6880,11 @@ def _is_daguai_attack_reply(blob):
         "被击败" in compact and ("经验" in compact or "金币" in compact))
 
 
-def _run_daguai(cfg, win, scale, state, task=None):
-    """打怪冒险：发「打怪」召唤怪 → 按共用冷却池连发 boss#a/q/w/e 打怪。
+def _daguai_pre_enter(cfg, win, scale, state, dual_end_cmd, enter_tpl, now):
+    """打怪前置：结束双修 → 按等级进副本层（含被拦自愈、层数被拒抬层重试）。
 
-    与世界boss/秘境共用技能冷却池（_shared_skill_pool）；争霸/乱斗不受影响。
-    怪没打死不要紧，下一次 daguai（半小时后）再召唤再打，daily_max 控制总次数。
+    2026-12-07 提速：等级缓存 6 小时内直接用，不再每轮花 30~60 秒查「角色」。
     """
-    if state is None:
-        return {"status": "failed", "why": "缺状态"}
-    now = time.time()
-    day = time.strftime("%Y-%m-%d")
-    name = (task or {}).get("name") or "daguai"
-
-    # 游戏回执已报今日打怪满额（本地漏记也认）：直接跳过，不再空发打怪。
-    gprog = _daguai_game_progress(state, now)
-    if gprog and gprog[0] >= gprog[1]:
-        return {"status": "skipped", "command": "打怪", "summoned": False, "skills": [],
-                "why": "游戏回执今日打怪 %d/%d 已满，不再召唤" % gprog}
-
-    # 0a) 双修没满 12h 绝不能被「打怪」的预处理「结束双修」打断
-    #     （实测 10:07 把只挂了 26 分钟的双修结束掉，白丢挂机经验）。
-    #     2026-12-03 用户：满 12h 后打怪不限时段，不再受 dungeon_loop 的
-    #     凌晨窗口约束；只有未满 12h 才整轮跳过，避免白天永远打不完配额。
-    #     本来就不在双修（副本中/未挂机）时照旧执行，不影响打怪配额。
-    #     只认状态机显式记下的 dual_dungeon（不用 _dd_state 反推，避免刚启动时
-    #     把「副本中/未知」误当双修而永久跳过打怪）；仍以游戏「状态」回复为准。
-    dd = state.data.get("dual_dungeon") or {}
-    if dd.get("phase") == "dual" and isinstance(dd.get("started_at"), (int, float)):
-        obs, _err = _dd_observe(cfg, win, scale)
-        started = float(dd.get("started_at"))
-        elapsed = now - started
-        mode = "dual"
-        if obs is not None:
-            mode = obs["mode"]
-            if obs["minutes"] is not None:
-                elapsed = obs["minutes"] * 60
-                started = now - elapsed
-        if (mode == "dual" and elapsed < DUAL_CYCLE_SEC
-                and not _dd_crossed_day(started, now)):
-            return {"status": "skipped",
-                    "why": "双修当天未满 12 小时（%.1f/12h），打怪不结束双修" % (elapsed / 3600.0)}
-
-    # 0) 用户 2026-11-29：打怪优先于双修——先「结束双修」，再「进入副本#N」，
-    #    否则角色在双修里，「打怪」只会被「请先发送【开始副本】或【进入副本#层数】」
-    #    拦回，8 次配额全白烧。不在双修时「结束双修」回复无副作用；已在副本时
-    #    进层指令被拦也不影响后续召唤（有怪直接读档案接技能）。
-    #    层数按角色等级每 10 级 +1（107 级→#10，110 级→#11，2026-11-29 用户）：
-    #    enter_cmd 含 {layer} 占位符时，结束双修后发「角色」查等级动态算层；
-    #    等级读不出沿用上次成功层数兜底，再没有才回第 1 层；写死的按原文发。
-    dual_end_cmd = (task or {}).get("dual_end_cmd") or "结束双修"
-    enter_tpl = (task or {}).get("enter_cmd") or "进入副本#{layer}"
     pre0 = _pre_sky_block(cfg, win)
     sent0 = _send_plain(cfg, win, scale, dual_end_cmd, wait=2.0)
     blob0 = _collect_burst_replies(cfg, win, pre0, want=1, settle=1.0, timeout=6.0)
@@ -6937,15 +6892,20 @@ def _run_daguai(cfg, win, scale, state, task=None):
            ok=bool(sent0.get("ok")), raw=(blob0 or "")[:120])
     layer = None
     if "{layer}" in enter_tpl:
-        level, layer = _dd_dungeon_layer(cfg, win, scale)
-        if level > 1:
-            state.data["daguai_layer"] = {"layer": layer, "level": level, "at": now}
-            state.save()
-            note = "角色等级 %d → 第 %d 层" % (level, layer)
+        prev = state.data.get("daguai_layer") or {}
+        if prev.get("layer") and now - float(prev.get("at") or 0) < 6 * 3600:
+            layer = int(prev["layer"])
+            note = "等级缓存 %d 级 → 第 %d 层（6h 内免查）" % (
+                int(prev.get("level") or 0), layer)
         else:
-            prev = state.data.get("daguai_layer") or {}
-            layer = int(prev.get("layer") or 1)
-            note = "角色等级读不出，沿用上次第 %d 层" % layer
+            level, layer = _dd_dungeon_layer(cfg, win, scale)
+            if level > 1:
+                state.data["daguai_layer"] = {"layer": layer, "level": level, "at": now}
+                state.save()
+                note = "角色等级 %d → 第 %d 层" % (level, layer)
+            else:
+                layer = int(prev.get("layer") or 1)
+                note = "角色等级读不出，沿用上次第 %d 层" % layer
         enter_cmd = enter_tpl.replace("{layer}", str(layer))
     else:
         enter_cmd = enter_tpl
@@ -6993,6 +6953,69 @@ def _run_daguai(cfg, win, scale, state, task=None):
     record(cfg, "daguai_pre", step="enter", command=enter_cmd, layer=layer,
            ok=bool(sent1.get("ok")) or "已切换到【" in (blob1 or ""),
            note=note, retried=retried, raw=(blob1 or "")[:120])
+
+
+def _run_daguai(cfg, win, scale, state, task=None):
+    """打怪冒险：发「打怪」召唤怪 → 按共用冷却池连发 boss#a/q/w/e 打怪。
+
+    与世界boss/秘境共用技能冷却池（_shared_skill_pool）；争霸/乱斗不受影响。
+    怪没打死不要紧，下一次 daguai（半小时后）再召唤再打，daily_max 控制总次数。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    now = time.time()
+    day = time.strftime("%Y-%m-%d")
+    name = (task or {}).get("name") or "daguai"
+
+    # 游戏回执已报今日打怪满额（本地漏记也认）：直接跳过，不再空发打怪。
+    gprog = _daguai_game_progress(state, now)
+    if gprog and gprog[0] >= gprog[1]:
+        return {"status": "skipped", "command": "打怪", "summoned": False, "skills": [],
+                "why": "游戏回执今日打怪 %d/%d 已满，不再召唤" % gprog}
+
+    # 0a) 双修没满 12h 绝不能被「打怪」的预处理「结束双修」打断
+    #     （实测 10:07 把只挂了 26 分钟的双修结束掉，白丢挂机经验）。
+    #     2026-12-03 用户：满 12h 后打怪不限时段，不再受 dungeon_loop 的
+    #     凌晨窗口约束；只有未满 12h 才整轮跳过，避免白天永远打不完配额。
+    #     本来就不在双修（副本中/未挂机）时照旧执行，不影响打怪配额。
+    #     只认状态机显式记下的 dual_dungeon（不用 _dd_state 反推，避免刚启动时
+    #     把「副本中/未知」误当双修而永久跳过打怪）；仍以游戏「状态」回复为准。
+    dd = state.data.get("dual_dungeon") or {}
+    obs0 = None
+    if dd.get("phase") == "dual" and isinstance(dd.get("started_at"), (int, float)):
+        obs, _err = _dd_observe(cfg, win, scale)
+        obs0 = obs
+        started = float(dd.get("started_at"))
+        elapsed = now - started
+        mode = "dual"
+        if obs is not None:
+            mode = obs["mode"]
+            if obs["minutes"] is not None:
+                elapsed = obs["minutes"] * 60
+                started = now - elapsed
+        if (mode == "dual" and elapsed < DUAL_CYCLE_SEC
+                and not _dd_crossed_day(started, now)):
+            return {"status": "skipped",
+                    "why": "双修当天未满 12 小时（%.1f/12h），打怪不结束双修" % (elapsed / 3600.0)}
+
+    # 0) 用户 2026-11-29：打怪优先于双修——先「结束双修」，再「进入副本#N」，
+    #    否则角色在双修里，「打怪」只会被「请先发送【开始副本】或【进入副本#层数】」
+    #    拦回，8 次配额全白烧。不在双修时「结束双修」回复无副作用；已在副本时
+    #    进层指令被拦也不影响后续召唤（有怪直接读档案接技能）。
+    #    层数按角色等级每 10 级 +1（107 级→#10，110 级→#11，2026-11-29 用户）：
+    #    enter_cmd 含 {layer} 占位符时，结束双修后发「角色」查等级动态算层；
+    #    等级读不出沿用上次成功层数兜底，再没有才回第 1 层；写死的按原文发。
+    dual_end_cmd = (task or {}).get("dual_end_cmd") or "结束双修"
+    enter_tpl = (task or {}).get("enter_cmd") or "进入副本#{layer}"
+    # 2026-12-07 提速：状态已是「副本探索中」时跳过「结束双修/进入副本」前置
+    # （两条指令各带发送确认 + 回执窗，约 30~40 秒）。读不出状态/不在副本时
+    # 保持原流程，避免真不在副本时打怪被「请先进入副本」拦回。
+    obs = obs0 if obs0 is not None else _dd_observe(cfg, win, scale)[0]
+    if obs and obs.get("mode") == "dungeon":
+        record(cfg, "daguai_pre", step="enter", command="", ok=True,
+               note="状态=副本探索中，跳过结束双修/进入副本前置")
+    else:
+        _daguai_pre_enter(cfg, win, scale, state, dual_end_cmd, enter_tpl, now)
 
     # 1) 发「打怪」，确认指令发出去就立刻接技能（用户 2026-12-06：打怪后必须
     #    立即发送技能，不能等召唤回执慢慢 OCR，更不能因为回执读不到就整轮不打）。
