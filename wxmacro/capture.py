@@ -416,6 +416,29 @@ def window_dpi(win):
     return 96
 
 
+def reveal_window(aliases):
+    """把微信从最小化/后台拉回前台（Windows 版，与 Mac 同名接口）。
+
+    2026-12-07 用户要求：微信最小化时机器人要自己切回来，不要干等。
+    调度在 find_window 失败时先调本函数快速还原，再退回 restore_via_dock。
+    """
+    info = _matches(_query(include_minimized=True), aliases)
+    target = next((w for w in info if w.title), None) or (info[0] if info else None)
+    if target is None:
+        return False, "没找到微信窗口"
+    try:
+        user32 = _user32()
+        hwnd = wintypes.HWND(target.id)
+        restored = bool(user32.IsIconic(hwnd))
+        if restored:
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            time.sleep(0.3)
+        ok, _msg = ensure_frontmost(target)
+        return True, "已%s并激活 %r" % ("还原" if restored else "置前", target.title or target.id)
+    except Exception as exc:
+        return False, "激活窗口失败：%s" % exc
+
+
 def restore_via_dock(aliases):
     """Windows 版：还原最小化的微信窗口（保留 Mac 版同名接口）。"""
     info = _matches(_query(include_minimized=True), aliases)

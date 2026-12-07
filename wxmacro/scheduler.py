@@ -1530,19 +1530,41 @@ def _prepare_unlocked(cfg, state, pin=True):
         if not cfg.window.get("restore_if_minimized", True):
             raise
         aliases = capture.owner_aliases(cfg)
-        if capture.find_offscreen_twin(aliases) is None:
-            # 2026-12-04：微信主窗口被点关闭/藏进托盘时，窗口列表里一个都没有，
-            # 旧逻辑直接放弃，任务只能每 10 秒空转等用户手动打开（实机空了 69 分钟）。
-            # 现在也走一次 Dock 还原把它拉回来，但最多每分钟一次，防止狂点 Dock。
+        # 2026-12-07 用户要求：最小化就自己切回来，不要干等用户。
+        # 先激活 App + 取消最小化（快，不依赖 Dock 图标），再试 Dock 还原；
+        # 每次还原后短重试几次 find_window，避免刚还原还没上屏就判失败。
+        win = None
+        for attempt in (0, 1):
+            ok, msg = capture.reveal_window(aliases)
+            record(cfg, "restore_window", ok=ok, detail="reveal: " + msg)
+            for _ in range(4):
+                time.sleep(0.5)
+                try:
+                    win = capture.find_window(cfg)
+                    break
+                except capture.WindowNotFound:
+                    continue
+            if win is not None:
+                break
+            if capture.find_offscreen_twin(aliases) is not None:
+                continue
+            # 窗口整个消失（点关闭/藏进托盘）：走 Dock 还原，每分钟最多一次
             if time.time() - float(_REOPEN_STATE.get("at") or 0) < 60:
-                raise
+                break
             _REOPEN_STATE["at"] = time.time()
-        ok, msg = capture.restore_via_dock(aliases)
-        record(cfg, "restore_window", ok=ok, detail=msg)
-        if not ok:
+            ok, msg = capture.restore_via_dock(aliases)
+            record(cfg, "restore_window", ok=ok, detail=msg)
+            for _ in range(4):
+                time.sleep(0.5)
+                try:
+                    win = capture.find_window(cfg)
+                    break
+                except capture.WindowNotFound:
+                    continue
+            if win is not None:
+                break
+        if win is None:
             raise
-        time.sleep(0.8)
-        win = capture.find_window(cfg)
     img = capture.capture(win)
     scale = capture.pixel_scale(win, img)
     rect = cfg.window.get("pin_rect")
@@ -3374,11 +3396,28 @@ def _burst_send(cfg, win, scale, commands, gap=0.8):
     out = []
     with act.SEND_LOCK:
         for text in commands:
-            _guard_chat(cfg, win)
-            typed = act.type_into_composer(cfg, win, scale, text)
-            confirm = act.confirm_sent(cfg, win, scale, text)
-            out.append({"command": text, "ok": bool(confirm.get("ok")),
-                        "verified": typed["verified"]})
+            item = {"command": text, "ok": False, "verified": False}
+            # 2026-12-07 用户要求：发技能不要等、不要因为一条失败就整轮放弃。
+            # 截图偶发失败（窗口最小化/远程接管）时先把微信拉回前台再补发这条，
+            # 仍失败就记下来继续发剩下的技能，不让后面的技能被前面的异常拖死。
+            for attempt in (0, 1):
+                try:
+                    _guard_chat(cfg, win)
+                    typed = act.type_into_composer(cfg, win, scale, text)
+                    confirm = act.confirm_sent(cfg, win, scale, text)
+                    item.update(ok=bool(confirm.get("ok")),
+                                verified=typed["verified"])
+                    item.pop("why", None)
+                    break
+                except Exception as exc:
+                    item["why"] = str(exc)[:120]
+                    if attempt == 0:
+                        try:
+                            capture.reveal_window(capture.owner_aliases(cfg))
+                        except Exception:
+                            pass
+                        time.sleep(0.6)
+            out.append(item)
             if gap:
                 time.sleep(gap)
     return out

@@ -4792,7 +4792,8 @@ class TestAutoSwitchChat(unittest.TestCase):
 
 
 class TestWindowAutoRestore(unittest.TestCase):
-    """2026-12-04：微信主窗口被关掉时自动 Dock 还原，不能只每 10 秒空转。"""
+    """2026-12-04 主窗口被关掉时自动 Dock 还原；
+    2026-12-07 用户要求最小化时先激活/取消最小化，不能干等。"""
 
     def setUp(self):
         self.cfg = mock.Mock()
@@ -4802,34 +4803,41 @@ class TestWindowAutoRestore(unittest.TestCase):
     def tearDown(self):
         scheduler._REOPEN_STATE["at"] = 0.0
 
-    def _patches(self, find_window, restore=(True, "ok")):
+    def _patches(self, find_window, restore=(True, "ok"), reveal=(True, "已激活微信")):
         return [
             mock.patch.object(capture, "find_window", side_effect=find_window),
             mock.patch.object(capture, "owner_aliases", return_value=["微信"]),
             mock.patch.object(capture, "find_offscreen_twin", return_value=None),
             mock.patch.object(capture, "restore_via_dock", return_value=restore),
+            mock.patch.object(capture, "reveal_window", return_value=reveal),
             mock.patch.object(capture, "capture", return_value=object()),
             mock.patch.object(capture, "pixel_scale", return_value=2.0),
             mock.patch.object(scheduler, "record"),
             mock.patch("wxmacro.scheduler.time.sleep"),
         ]
 
-    def test_no_window_triggers_dock_restore(self):
+    def test_minimized_window_revealed_without_dock(self):
         win = object()
-        ps = self._patches([capture.WindowNotFound("没了"), win])
+        ps = self._patches([capture.WindowNotFound("最小化"), win])
         for p in ps:
             p.start()
         try:
             got, img, scale = scheduler.prepare(self.cfg, mock.Mock(), pin=False)
             self.assertIs(got, win)
-            capture.restore_via_dock.assert_called_once()
+            capture.reveal_window.assert_called_once()
+            capture.restore_via_dock.assert_not_called()
         finally:
             for p in ps:
                 p.stop()
 
+    def _always_missing(self):
+        def find_window(_cfg):
+            raise capture.WindowNotFound("没了")
+        return find_window
+
     def test_restore_throttled_to_once_per_minute(self):
         scheduler._REOPEN_STATE["at"] = time.time()
-        ps = self._patches([capture.WindowNotFound("没了")])
+        ps = self._patches(self._always_missing(), reveal=(False, "没找到微信进程"))
         for p in ps:
             p.start()
         try:
@@ -4841,12 +4849,35 @@ class TestWindowAutoRestore(unittest.TestCase):
                 p.stop()
 
     def test_restore_failure_keeps_raising(self):
-        ps = self._patches([capture.WindowNotFound("没了")], restore=(False, "Dock 没有图标"))
+        ps = self._patches(self._always_missing(), restore=(False, "Dock 没有图标"),
+                           reveal=(False, "没找到微信进程"))
         for p in ps:
             p.start()
         try:
             with self.assertRaises(capture.WindowNotFound):
                 scheduler.prepare(self.cfg, mock.Mock(), pin=False)
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_dock_restore_when_reveal_cannot_bring_window_back(self):
+        # 窗口藏进托盘（列表里完全没有）：reveal 激活了 App 但窗口仍不在，退回 Dock 还原
+        win = object()
+        calls = {"n": 0}
+
+        def find_window(_cfg):
+            calls["n"] += 1
+            if calls["n"] <= 8:
+                raise capture.WindowNotFound("没了")
+            return win
+
+        ps = self._patches(find_window)
+        for p in ps:
+            p.start()
+        try:
+            got, _, _ = scheduler.prepare(self.cfg, mock.Mock(), pin=False)
+            self.assertIs(got, win)
+            capture.restore_via_dock.assert_called_once()
         finally:
             for p in ps:
                 p.stop()
@@ -6262,6 +6293,55 @@ class TestSafePrint(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertNotIn("¥", calls[1])
         self.assertIn("暴击", calls[1])
+
+
+class TestBurstSendResilient(unittest.TestCase):
+    """2026-12-07 用户要求：发技能不要等，也不许一条失败就整轮放弃。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="burst_")
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(path)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, fake_type, commands):
+        with mock.patch.object(scheduler.act, "type_into_composer", side_effect=fake_type), \
+             mock.patch.object(scheduler.act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "_guard_chat"), \
+             mock.patch.object(scheduler.capture, "reveal_window",
+                               return_value=(True, "已激活微信")) as reveal, \
+             mock.patch.object(scheduler.time, "sleep"):
+            out = scheduler._burst_send(self.cfg, object(), 2.0, commands, gap=0)
+        return out, reveal
+
+    def test_capture_failure_retries_after_reveal_then_continues(self):
+        calls = []
+
+        def fake_type(cfg, win, scale, text, raise_app=True):
+            calls.append(text)
+            if text == "boss#q" and calls.count("boss#q") == 1:
+                raise capture.CaptureError("截图失败：could not create image from window")
+            return {"verified": True, "win": win}
+
+        out, reveal = self._run(fake_type, ["boss#e", "boss#q", "boss#a"])
+        self.assertEqual([o["ok"] for o in out], [True, True, True])
+        self.assertEqual(calls, ["boss#e", "boss#q", "boss#q", "boss#a"])
+        self.assertTrue(reveal.called)
+
+    def test_persistent_failure_does_not_block_remaining_skills(self):
+        def fake_type(cfg, win, scale, text, raise_app=True):
+            if text == "boss#w":
+                raise capture.CaptureError("截图失败：could not create image from window")
+            return {"verified": True, "win": win}
+
+        out, _ = self._run(fake_type, ["boss#w", "boss#a"])
+        self.assertFalse(out[0]["ok"])
+        self.assertIn("截图失败", out[0]["why"])
+        self.assertTrue(out[1]["ok"])
 
 
 if __name__ == "__main__":
