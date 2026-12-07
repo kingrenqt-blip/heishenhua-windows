@@ -1330,14 +1330,18 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(sent, ["双修", "结束副本", "开始副本", "进入副本#10"])
         self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dungeon")
 
-    def test_status_none_but_busy_only_duals_when_tasks_done(self):
+    def test_status_none_but_busy_enters_dungeon_when_tasks_done(self):
+        # 2026-12-08 用户：本号任务做完也不空等双修，转副本挂机 1h 后再试。
         self._seed_dd("dungeon", 1, daguai_today=8, hehuan_today=5)
-        out, sent = self._run("dungeon_loop", query_replies=(STATUS_NONE,),
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_NONE, ROLE_BLOB),
                               peeks=(DD_BUSY_BLOB,))
-        self.assertEqual(out["status"], "skipped")
-        self.assertEqual(sent, ["双修"])
-        self.assertIn("只等双修", out["why"])
-        self.assertTrue(self.state.data["dual_dungeon"].get("waiting_dual"))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["双修", "结束副本", "开始副本", "进入副本#10"])
+        dd = self.state.data["dual_dungeon"]
+        self.assertTrue(dd["busy_enter"])
+        self.assertTrue(dd["busy_dual_tried"])
+        self.assertFalse(dd["waiting_dual"])
 
     def test_waiting_dungeon_only_sends_end_dungeon(self):
         self._seed_dd("dungeon", 3600, daguai_today=8, hehuan_today=5)
@@ -1348,14 +1352,18 @@ class TestRoutines(unittest.TestCase):
         self.assertTrue(self.state.data["dual_dungeon"]["waiting_dual"])
         self.assertIn("等待对方结束副本", out["why"])
 
-    def test_waiting_none_only_sends_dual(self):
+    def test_waiting_none_busy_enters_dungeon(self):
+        # 2026-12-08 用户：等待中双修仍被对方副本占用 → 进副本挂机，不再空等。
         self._seed_dd("dungeon", 3600, daguai_today=8, hehuan_today=5)
         scheduler._dd_mark_waiting(self.state)
-        out, sent = self._run("dungeon_close", query_replies=(STATUS_NONE,),
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_NONE, ROLE_BLOB),
                               peeks=(DD_BUSY_BLOB,))
-        self.assertEqual(out["status"], "skipped")
-        self.assertEqual(sent, ["双修"])
-        self.assertTrue(self.state.data["dual_dungeon"]["waiting_dual"])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["双修", "结束副本", "开始副本", "进入副本#10"])
+        dd = self.state.data["dual_dungeon"]
+        self.assertTrue(dd["busy_dual_tried"])
+        self.assertFalse(dd["waiting_dual"])
 
     def test_waiting_dual_observation_clears_marker(self):
         self._seed_dd("dungeon", 3600, daguai_today=8, hehuan_today=5)
@@ -1394,18 +1402,57 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(sent, ["结束副本", "双修"])
         self.assertIn("打怪+合欢做完", out["why"])
 
-    def test_busy_entered_dungeon_only_duals_when_tasks_done(self):
-        # 2026-12-01 用户：打怪/合欢都满额后，结束副本只回双修；双修被拒也不进副本。
+    def test_busy_entered_dungeon_dual_busy_reenters_for_1h(self):
+        # 2026-12-08 用户：打怪/合欢满额后结束副本回双修；双修仍被对方副本占用时
+        # 不空等，重新进副本挂机 1h 后再试。
         self._seed_dd("dungeon", 13 * 3600, daguai_today=8, hehuan_today=5)
         self.state.data["dual_dungeon"]["busy_enter"] = True
         self.state.save()
         out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_13H, ROLE_BLOB),
                               peeks=(DD_BUSY_BLOB,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["结束副本", "双修", "开始副本", "进入副本#10"])
+        dd = self.state.data["dual_dungeon"]
+        self.assertTrue(dd["busy_dual_tried"])
+        self.assertFalse(dd["waiting_dual"])
+
+    def test_busy_retry_segment_waits_1h_even_when_tasks_done(self):
+        # 收尾双修被拒后转入的挂机段：1h 内即使打怪+合欢都做完也不结束副本。
+        self._seed_dd("dungeon", 10 * 60, daguai_today=8, hehuan_today=5)
+        self.state.data["dual_dungeon"].update(busy_enter=True, busy_dual_tried=True)
+        self.state.save()
+        out, sent = self._run("dungeon_close", query_replies=(STATUS_DUNGEON_SHORT,))
         self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("满 1h", out["why"])
+
+    def test_busy_retry_segment_retries_dual_after_1h(self):
+        # 挂够 1h（示例 2h）→ 结束副本重试双修；对方已结束副本则回到等待确认。
+        self._seed_dd("dungeon", 2 * 3600, daguai_today=8, hehuan_today=5)
+        self.state.data["dual_dungeon"].update(busy_enter=True, busy_dual_tried=True)
+        self.state.save()
+        status_2h = STATUS_DUNGEON_SHORT.replace("持续时长1分钟", "持续时长2小时0分钟")
+        out, sent = self._run("dungeon_close", query_replies=(status_2h,))
+        self.assertEqual(out["status"], "sent")
         self.assertEqual(sent, ["结束副本", "双修"])
-        self.assertIn("只等双修", out["why"])
-        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dungeon")
-        self.assertTrue(self.state.data["dual_dungeon"].get("waiting_dual"))
+        self.assertTrue(self.state.data["dual_dungeon"]["waiting_dual"])
+
+    def test_busy_retry_segment_still_busy_after_1h_reenters(self):
+        # 1h 后重试仍被对方副本占用 → 再转副本挂机重新计 1h，不空等。
+        self._seed_dd("dungeon", 2 * 3600, daguai_today=8, hehuan_today=5)
+        self.state.data["dual_dungeon"].update(busy_enter=True, busy_dual_tried=True)
+        self.state.save()
+        status_2h = STATUS_DUNGEON_SHORT.replace("持续时长1分钟", "持续时长2小时0分钟")
+        out, sent = self._run("dungeon_close", query_replies=(status_2h, ROLE_BLOB),
+                              peeks=(DD_BUSY_BLOB,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["结束副本", "双修", "开始副本", "进入副本#10"])
+        dd = self.state.data["dual_dungeon"]
+        self.assertTrue(dd["busy_dual_tried"])
+        self.assertFalse(dd["waiting_dual"])
+        self.assertLess(time.time() - dd["started_at"], 60)
 
     def test_dd_layer_uses_cached_level_when_role_unreadable(self):
         # 2026-11-30 截图实测：角色在秘境战斗中「角色」回执被播报顶掉读不出，
@@ -1422,17 +1469,19 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(out["layer"], 10)
         self.assertIn("进入副本#10", sent)
 
-    def test_dual_12h_redual_rejected_never_enters_when_tasks_done(self):
-        # 两项任务都完成后，重开双修被拒也只能下轮再试，绝不能转入副本挂机。
+    def test_dual_12h_redual_rejected_enters_dungeon_for_1h(self):
+        # 2026-12-08 用户：两项任务完成后，重开双修被对方副本占用也转入副本挂机
+        # 1h 后再试，不再 waiting_dual 空等。
         self._seed_dd("dual", 13 * 3600, daguai_today=8, hehuan_today=5)
-        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_13H,),
+        out, sent = self._run("dungeon_loop", query_replies=(STATUS_DUAL_13H, ROLE_BLOB),
                               peeks=(DD_BUSY_BLOB,))
-        self.assertEqual(out["status"], "skipped")
-        self.assertIn("只等双修", out["why"])
-        self.assertEqual(sent, ["结束双修", "双修"])
-        self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
-        self.assertFalse(self.state.data["dual_dungeon"].get("busy_enter", False))
-        self.assertTrue(self.state.data["dual_dungeon"].get("waiting_dual"))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(sent, ["结束双修", "双修", "开始副本", "进入副本#10"])
+        dd = self.state.data["dual_dungeon"]
+        self.assertTrue(dd["busy_enter"])
+        self.assertTrue(dd["busy_dual_tried"])
+        self.assertFalse(dd["waiting_dual"])
 
     def test_dual_12h_enter_dungeon_retries_after_ending_leftover(self):
         # 满 12h 开副本，但「进入副本」被旧副本拦住 →
