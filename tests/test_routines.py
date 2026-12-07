@@ -31,6 +31,8 @@ equip:
 zhenling: {}
 zhenfa:
   upgrade_slots: [9, 10, 1]
+# 既有用例覆盖全天流程，24 表示测试内不启用 03:00 截止；截止规则由专门用例覆盖。
+zhaixing_tower: {daily_cutoff_hour: 24}
 paiwei:
   skill: a
   max_blows: 5
@@ -2667,6 +2669,33 @@ class TestZhaixingDeathGuard(unittest.TestCase):
         burst.assert_not_called()
         self.assertNotEqual(self.state.data["zhaixing_tower"].get("done_day"),
                             time.strftime("%Y-%m-%d"))
+
+    def test_after_3am_finishes_without_query_or_skill(self):
+        # 03:00 后直接收工：连今日摘星/回血查询都不发，更不能继续技能。
+        self.cfg.raw["zhaixing_tower"]["daily_cutoff_hour"] = 3
+        after = time.struct_time((2026, 12, 8, 3, 0, 0, 1, 342, -1))
+        with mock.patch.object(scheduler.time, "localtime", return_value=after):
+            out, burst, queries = self._run(self.DEATH_BLOB, [self.CLEAR_BLOB])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("03:00", out["why"])
+        self.assertEqual(queries, [])
+        burst.assert_not_called()
+        day = time.strftime("%Y-%m-%d")
+        self.assertEqual(self.state.data["zhaixing_tower"].get("done_day"), day)
+        self.assertEqual(self.state.data["task_halt"].get("zhaixing_tower"), day)
+
+    def test_inflight_round_stops_at_3am_before_next_skill(self):
+        # 02:59 开始回血补打，进入战斗循环时已 03:00：不得再发下一轮技能。
+        self.cfg.raw["zhaixing_tower"]["daily_cutoff_hour"] = 3
+        before = time.struct_time((2026, 12, 8, 2, 59, 59, 1, 342, -1))
+        after = time.struct_time((2026, 12, 8, 3, 0, 0, 1, 342, -1))
+        with mock.patch.object(scheduler.time, "localtime", side_effect=[before, after]):
+            out, burst, queries = self._run(self.DEATH_BLOB, [self.CLEAR_BLOB])
+        self.assertIn("03:00", out["why"])
+        self.assertEqual(queries, ["今日摘星", "回血"])
+        burst.assert_not_called()
+        self.assertEqual(self.state.data["zhaixing_tower"].get("done_day"),
+                         time.strftime("%Y-%m-%d"))
 
     def test_quit_only_also_blocks_next_floor(self):
         # 主动退出没有可补打的本层战斗：仍是当日终局。
@@ -5486,9 +5515,9 @@ class TestWanlingRoutine(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="wanling_")
         self.cfg_path = os.path.join(self.dir, "config.yaml")
-        # per_round 调小、search_gap=0，让测试跑得快；search_cap 给足防呆余量
+        # per_round 调小让测试跑得快；search_cap 给足防呆余量
         with open(self.cfg_path, "w", encoding="utf-8") as fh:
-            fh.write(YAML + "\nwanling: {per_round: 2, search_gap: 0, search_cap: 4, "
+            fh.write(YAML + "\nwanling: {per_round: 2, search_cap: 4, "
                             "max_rounds_per_day: 1}\n")
         self.cfg = Config.load(self.cfg_path)
         self.state = safety.State(self.cfg)
@@ -5496,7 +5525,7 @@ class TestWanlingRoutine(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, open_reply="消耗1万灵旗，开启墟域探索", search_replies=None):
+    def _run(self, open_reply="消耗1万灵旗，开启墟域探索", search_replies=None, task=None):
         sent = []
         replies = list(search_replies or [])
 
@@ -5511,15 +5540,20 @@ class TestWanlingRoutine(unittest.TestCase):
         with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
              mock.patch.object(scheduler, "_stopped", return_value=False):
             out = scheduler._run_routine(self.cfg, None, 1.0, "wanling",
-                                         state=self.state, task={})
+                                         state=self.state, task=task or {})
         return out, sent
 
     def test_open_then_full_round(self):
-        # 开启成功 → 连发搜寻直到剩余 0 次，本轮完成
+        # 开启成功 → 本 tick 只搜寻一次（搜寻半小时冷却）；下一 tick 再搜，满 per_round 本轮完成
         out, sent = self._run(search_replies=["发现灵兽踪迹", "获得喜好物，本次探索剩余0次"])
-        self.assertEqual(sent, ["万灵驯骑", "墟域搜寻", "墟域搜寻"])
-        self.assertEqual(out["status"], "done")
+        self.assertEqual(sent, ["万灵驯骑", "墟域搜寻"])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["searched"], 1)
         self.assertEqual(self.state.data["wanling"]["rounds"], 1)
+        self.assertTrue(self.state.data["wanling"]["active"])
+        out2, sent2 = self._run(search_replies=["获得喜好物，本次探索剩余0次"])
+        self.assertEqual(sent2, ["墟域搜寻"])
+        self.assertEqual(out2["status"], "done")
         self.assertFalse(self.state.data["wanling"]["active"])
 
     def test_flag_insufficient_halts(self):
@@ -5541,10 +5575,13 @@ class TestWanlingRoutine(unittest.TestCase):
         self.state.data["wanling"] = {"day": time.strftime("%Y-%m-%d"), "rounds": 1,
                                       "active": True, "opened_at": time.time(),
                                       "searched": 0, "halt": None}
-        out, sent = self._run(search_replies=["发现神骑异象", "获得灵兽，剩余0次"])
+        out, sent = self._run(search_replies=["发现神骑异象"])
         self.assertNotIn("万灵驯骑", sent)
-        self.assertEqual(sent, ["墟域搜寻", "墟域搜寻"])
-        self.assertEqual(out["status"], "done")
+        self.assertEqual(sent, ["墟域搜寻"])
+        self.assertEqual(out["status"], "sent")
+        out2, sent2 = self._run(search_replies=["获得灵兽，剩余0次"])
+        self.assertEqual(sent2, ["墟域搜寻"])
+        self.assertEqual(out2["status"], "done")
 
     def test_battle_pauses_round(self):
         out, sent = self._run(search_replies=["遭遇灵兽袭击，气血100/100，战斗中"])
@@ -5564,6 +5601,127 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "done")
         self.assertFalse(self.state.data["wanling"]["active"])
         self.assertEqual(sent.count("墟域搜寻"), 1)
+
+    # ---- 搜寻冷却（2026-12-08 真实回执：半小时一次）----
+    def test_cd_left_parser(self):
+        f = scheduler._wanling_cd_seconds
+        self.assertEqual(f("墟域搜寻冷却中，剩余13分36秒"), 816)
+        self.assertEqual(f("墟域搜寻冷却中，剩余 45秒"), 45)
+        self.assertEqual(f("墟域搜寻冷却中，剩余13分"), 780)
+        self.assertIsNone(f("墟域搜寻冷却中"))
+        self.assertIsNone(f(""))
+
+    def test_search_cd_reply_not_counted_and_reschedules(self):
+        # 冷却回执不算一次搜寻、不走交互，按剩余 13分36秒 +10s 缓冲重排，到点重试。
+        before = time.time()
+        out, sent = self._run(
+            search_replies=["@龙霸天\n❌墟域搜寻冷却中，剩余13分36秒，墟域搜寻半小时一次"],
+            task={"name": "wanling"})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("冷却", out["why"])
+        self.assertEqual(out["searched"], 0)
+        self.assertEqual(self.state.data["wanling"]["searched"], 0)
+        self.assertTrue(self.state.data["wanling"]["active"])
+        self.assertEqual(sent, ["万灵驯骑", "墟域搜寻"])   # 只发一次搜寻，不连发
+        nfa = self.state.data["tasks"].get("wanling", {}).get("next_fire_at")
+        self.assertIsNotNone(nfa)
+        self.assertAlmostEqual(nfa - before, 13 * 60 + 36 + 10, delta=5)
+        task = {"name": "wanling", "interval_sec": 1800}
+        due, why = self.state.due(task, self.cfg, now=before)
+        self.assertFalse(due)
+        self.assertIn("冷却重试中", why)
+        due, _ = self.state.due(task, self.cfg, now=nfa + 1)
+        self.assertTrue(due)
+
+    def test_search_cd_unknown_seconds_polls_soon(self):
+        before = time.time()
+        out, _ = self._run(search_replies=["❌墟域搜寻冷却中"], task={"name": "wanling"})
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(self.state.data["wanling"]["searched"], 0)
+        nfa = self.state.data["tasks"].get("wanling", {}).get("next_fire_at")
+        self.assertAlmostEqual(nfa - before, 60, delta=5)
+
+    def test_search_success_sets_cd_override(self):
+        # 成功搜寻一次后按 search_cd_sec=1800 +10s 重排下一次，不再当轮连发。
+        before = time.time()
+        out, sent = self._run(search_replies=["发现灵兽踪迹"], task={"name": "wanling"})
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent.count("墟域搜寻"), 1)
+        nfa = self.state.data["tasks"].get("wanling", {}).get("next_fire_at")
+        self.assertIsNotNone(nfa)
+        self.assertAlmostEqual(nfa - before, 1800 + 10, delta=5)
+
+    def test_next_fire_override_consumed_on_entry(self):
+        # 到点放行后 routine 进函数即消费覆盖（retry 分支不写新覆盖，键应被清掉）。
+        self.state.data.setdefault("tasks", {}).setdefault("wanling", {})["next_fire_at"] = time.time() - 1
+        out, _ = self._run(search_replies=[""], task={"name": "wanling"})
+        self.assertEqual(out["status"], "retry")
+        self.assertNotIn("next_fire_at", self.state.data["tasks"].get("wanling", {}))
+
+    # ---- 实测交互分支（2026-12-08 真实回执）----
+    def _run2(self, script):
+        """script: {指令: [回执,...]}，按顺序弹出；没配的指令返回 ''。"""
+        sent = []
+        pool = {k: list(v) for k, v in script.items()}
+
+        def fake_query(cfg, win, scale, text, accept, timeout=30, changed=True, attempts=2):
+            sent.append(text)
+            lst = pool.get(text)
+            return lst.pop(0) if lst else ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_stopped", return_value=False):
+            out = scheduler._run_routine(self.cfg, None, 1.0, "wanling",
+                                         state=self.state, task={})
+        return out, sent
+
+    def test_bag_count_parser(self):
+        self.assertEqual(scheduler._wanling_bag_count("[105] 驯灵符 (3)"), 3)
+        self.assertEqual(scheduler._wanling_bag_count("驯灵符x2"), 2)
+        self.assertEqual(scheduler._wanling_bag_count("背包中没有名称含「驯灵符」的物品"), 0)
+        self.assertIsNone(scheduler._wanling_bag_count("背包已使用 92/210"))
+
+    def test_trace_picks_random_direction(self):
+        trace = "循迹而行 你发现三条可能的追踪路线 请发送：东 / 南 / 西"
+        out, sent = self._run2({
+            "万灵驯骑": ["消耗1万灵旗，开启墟域探索"],
+            "墟域搜寻": [trace, "发现灵兽踪迹"],
+            "东": ["发现灵兽踪迹"], "南": ["发现灵兽踪迹"], "西": ["发现灵兽踪迹"],
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(any(d in sent for d in ("东", "南", "西")), sent)
+
+    def test_feed_pauses_when_feed_cmd_empty(self):
+        beast = "【山海龙鲤】对【灵草】很感兴趣！认可度+15 当前认可度：50/100"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [beast],
+        })
+        self.assertEqual(out["status"], "paused")
+        self.assertIn("投喂", out["why"])
+        self.assertIn("灵草", out["why"])
+
+    def test_tame_uses_talisman_from_bag(self):
+        can = "已满足投喂驯服条件，可使用驯灵符签订骑契"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [can, "发现灵兽踪迹"],
+            "背包 驯灵符": ["[105] 驯灵符 (2)"],
+            "使用 驯灵符": ["签订骑契成功，获得坐骑"],
+        })
+        self.assertIn("背包 驯灵符", sent)
+        self.assertIn("使用 驯灵符", sent)
+        self.assertEqual(out["status"], "sent")
+
+    def test_tame_pauses_when_no_talisman_and_no_buy_cmd(self):
+        can = "已满足投喂驯服条件，可使用驯灵符签订骑契"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [can],
+            "背包 驯灵符": ["背包中没有名称含「驯灵符」的物品"],
+        })
+        self.assertEqual(out["status"], "paused")
+        self.assertIn("驯灵符", out["why"])
 
 
 class TestLetaiRoutine(unittest.TestCase):

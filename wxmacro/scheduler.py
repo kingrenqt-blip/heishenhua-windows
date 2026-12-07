@@ -4790,7 +4790,8 @@ def _run_zhenfa_carve(cfg, win, scale, state, task):
 #              次数用完或超时需再次消耗万灵旗。
 #   墟域搜寻 = 在已开启的探索轮次中搜寻；可能发现灵兽踪迹/神骑异象/坐骑喜好物。
 # 设计：万灵旗是消耗品，不能像世界boss 那样无脑定时刷。默认每天最多开 1 轮
-# （max_rounds_per_day，可配），一轮内连发「墟域搜寻」直到 10 次用完或回执判定散场。
+# （max_rounds_per_day，可配）。2026-12-08 实测「墟域搜寻半小时一次」：每次 tick
+# 只搜寻一次，成功后按 search_cd_sec 重排下一次；一轮 10 次约 5 小时搜完（12h 内有效）。
 # 回执措辞官方未给全，解析走保守路线 + 硬上限，宁可少发也不空耗万灵旗。
 WANLING_OPEN_CMD = "万灵驯骑"
 WANLING_SEARCH_CMD = "墟域搜寻"
@@ -4801,9 +4802,29 @@ RE_WANLING_ROUND_END = re.compile(
     r"未开启|请先.{0,6}万灵驯骑|没有进行中的探索|次数.{0,4}用完|搜寻.{0,4}用完|已结束|已超时|超过.{0,4}12")
 # 搜寻回执里的剩余次数（若印）：「本次探索剩余 X 次」「还剩 X 次」等。
 RE_WANLING_LEFT = re.compile(r"(?:剩余|还剩|剩下|余下)\s*(\d{1,2})\s*次")
+# 搜寻冷却（2026-12-08 实测）：「❌墟域搜寻冷却中，剩余13分36秒，墟域搜寻半小时一次」。
+# 冷却回执不算一次搜寻，不得计入本轮已搜次数，也不走后续交互。
+RE_WANLING_SEARCH_CD = re.compile(r"墟域搜寻.{0,4}冷却中|搜寻冷却中")
+RE_WANLING_CD_LEFT = re.compile(r"剩余\s*(?:(\d{1,3})\s*分)?\s*(?:(\d{1,2})\s*秒)?")
 # 搜寻触发战斗的兜底检测：墟域战斗技能前缀官方没写，检测到就先停手记台账，
 # 不硬打（避免战斗中卡死连发搜寻）。实测若是纯领奖不会命中这些词。
 RE_WANLING_BATTLE = re.compile(r"气血|生命值|战斗中|敌方|攻击你|请使用技能")
+
+# ---- 墟域探索实测交互（用户 2026-12-08 提供真实回执）----
+# 搜寻后不是直接出结果，而是多步交互：
+#   ①「循迹而行」：给三条路线（东/南/西 + 描述），要回方向 → 用户要求「方向随机」。
+#   ② 发现灵兽：「【山海龙鲤】对【灵草】很感兴趣！认可度+15 当前认可度 50/100」，
+#      反复投喂提认可度，到阈值后印「已满足投喂驯服条件，可使用驯灵符签订骑契」。
+#   ③ 驯服：发「使用 驯灵符」签订骑契；没有驯灵符就先查背包、不够去金币商店买。
+RE_WANLING_TRACE = re.compile(r"循迹而行|请发送[：:].{0,12}东|追踪路线")
+RE_WANLING_DIRS = ("东", "南", "西")  # 循迹方向池，随机选
+RE_WANLING_BEAST = re.compile(r"对[【\[]?.{1,8}?[】\]]?很感兴趣|认可度|灵兽|神骑")
+RE_WANLING_CAN_TAME = re.compile(r"已满足投喂驯服条件|可使用驯灵符|签订骑契")
+RE_WANLING_APPROVAL = re.compile(r"认可度[：:\s]*(\d{1,3})\s*/\s*(\d{1,3})")
+# 投喂对象：「对【灵草】很感兴趣」→ 投喂物名称。
+RE_WANLING_FEED_ITEM = re.compile(r"对[【\[]([^】\]]{1,8})[】\]]很感兴趣")
+RE_WANLING_TAME_OK = re.compile(r"签订骑契|驯服成功|获得坐骑|收服|骑契成功|已收入")
+RE_WANLING_NO_TALISMAN = re.compile(r"驯灵符.*(不足|没有|缺少|需要)|(?:不足|没有|缺少|需要).*驯灵符")
 
 
 def _wanling_sec(cfg):
@@ -4811,17 +4832,132 @@ def _wanling_sec(cfg):
     return sec
 
 
+def _wanling_cd_seconds(blob):
+    """搜寻冷却回执 → 剩余秒数；读不出返回 None（调用方退到 60s 短轮询，同西行）。"""
+    s = ocr.normalize(blob or "")
+    m = RE_WANLING_CD_LEFT.search(s)
+    if not m:
+        return None
+    mm, ss = m.group(1), m.group(2)
+    if mm is None and ss is None:
+        return None
+    return int(mm or 0) * 60 + int(ss or 0)
+
+
+def _wanling_bag_count(blob):
+    """「背包 驯灵符」回执 → 持有数。括号/ xN / 没有=0；读不出返回 None（必须停手，不猜）。"""
+    s = ocr.normalize(blob or "")
+    if not s:
+        return None
+    if any(k in s for k in ("没有", "暂无", "未找到", "背包为空", "无物品")) and "驯灵符" in s:
+        return 0
+    m = re.search(r"驯灵符[】\]\s]*[(（x×*]\s*(\d{1,4})", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{1,4})\s*个?驯灵符", s)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _wanling_tame(cfg, win, scale, sec):
+    """满足驯服条件后：查背包驯灵符 → 没有就按 buy_cmd 买 → 发「使用 驯灵符」。
+    返回 (outcome, note)：next=本次搜寻收尾 / pause=缺料或没配指令停手 / retry=读不出。"""
+    bag_cmd = str(sec.get("bag_cmd") or "背包 驯灵符")
+    use_cmd = str(sec.get("use_cmd") or "使用 驯灵符")
+    buy_cmd = str(sec.get("buy_cmd") or "")
+    blob = _query_reply(cfg, win, scale, bag_cmd,
+                        accept=lambda b: ("驯灵符" in b or "背包" in b or "暂无" in b or "没有" in b),
+                        timeout=12, changed=False)
+    have = _wanling_bag_count(blob)
+    record_ledger(cfg, "wanling", event="bag", have=have, reply=(blob or "")[:200])
+    if have is None:
+        return ("retry", "背包驯灵符数量读不出，停手")
+    if have <= 0:
+        if not buy_cmd:
+            return ("pause", "没有驯灵符，且未配置 buy_cmd（金币商店购买指令），停手等你补")
+        bb = _query_reply(cfg, win, scale, buy_cmd,
+                          accept=lambda b: ("驯灵符" in b or "购买" in b or "金币" in b or "获得" in b),
+                          timeout=15, changed=False)
+        bn = ocr.normalize(bb or "")
+        record_ledger(cfg, "wanling", event="buy", reply=(bb or "")[:200])
+        if any(k in bn for k in ("金币不足", "购买失败", "无法购买", "不够")):
+            return ("pause", "购买驯灵符失败（%s）" % bn[:30])
+    blob2 = _query_reply(cfg, win, scale, use_cmd,
+                         accept=lambda b: ("驯灵符" in b or "骑契" in b or "驯服" in b or "坐骑" in b or "收服" in b),
+                         timeout=15, changed=False)
+    n2 = ocr.normalize(blob2 or "")
+    record_ledger(cfg, "wanling", event="tame", reply=(blob2 or "")[:200])
+    if RE_WANLING_NO_TALISMAN.search(n2):
+        return ("pause", "驯灵符仍不足，无法签订骑契")
+    return ("next", "已发使用驯灵符（%s）" % (n2[:30] or "驯服流程走完"))
+
+
+def _wanling_interact(cfg, win, scale, sec, blob, budget):
+    """驱动一次搜寻后的多步交互，直到本次搜寻可收尾。
+    返回 (outcome, note)：next=继续下一次搜寻 / round_end=本轮结束 /
+    battle=触发战斗 / pause=缺料或没配指令 / retry=回执读不出。"""
+    import random
+    feed_cmd = str(sec.get("feed_cmd") or "")
+    dirs = tuple(sec.get("directions") or WANLING_DIRS_DEFAULT)
+    step = 0
+    norm = ocr.normalize(blob or "")
+    while step < budget:
+        step += 1
+        if not norm:
+            return ("retry", "搜寻回执读不出")
+        if RE_WANLING_ROUND_END.search(norm):
+            return ("round_end", norm[:40])
+        if RE_WANLING_BATTLE.search(norm) and not RE_WANLING_CAN_TAME.search(norm):
+            return ("battle", "搜寻触发战斗，墟域战斗技能未配置，已暂停")
+        # 已满足驯服条件 → 查背包/买/用驯灵符
+        if RE_WANLING_CAN_TAME.search(norm):
+            return _wanling_tame(cfg, win, scale, sec)
+        # 循迹而行：随机选方向
+        if RE_WANLING_TRACE.search(norm):
+            d = random.choice(dirs)
+            blob = _query_reply(cfg, win, scale, d,
+                                accept=lambda b: any(k in b for k in ("循迹", "灵兽", "神骑", "踪迹", "异象", "认可度", "很感兴趣", "获得", "搜寻")),
+                                timeout=12, changed=False)
+            record_ledger(cfg, "wanling", event="trace", dir=d, reply=(blob or "")[:200])
+            norm = ocr.normalize(blob or "")
+            continue
+        # 发现灵兽、对某物感兴趣、还没满足驯服条件 → 需要投喂
+        if RE_WANLING_FEED_ITEM.search(norm) and not RE_WANLING_CAN_TAME.search(norm):
+            item = RE_WANLING_FEED_ITEM.search(norm).group(1)
+            if not feed_cmd:
+                return ("pause", "发现灵兽需投喂【%s】，但未配置 feed_cmd（投喂指令），停手等你补" % item)
+            cmd = feed_cmd.replace("{item}", item)
+            blob = _query_reply(cfg, win, scale, cmd,
+                                accept=lambda b: any(k in b for k in ("认可度", "很感兴趣", "驯服", "骑契", "获得", "灵兽")),
+                                timeout=12, changed=False)
+            record_ledger(cfg, "wanling", event="feed", item=item, reply=(blob or "")[:200])
+            norm = ocr.normalize(blob or "")
+            continue
+        # 普通发现（灵兽踪迹/神骑异象等，无需交互）→ 本次搜寻收尾
+        return ("next", norm[:40])
+    return ("pause", "单次搜寻交互步数超预算（%d 步），停手防死循环" % budget)
+
+
+WANLING_DIRS_DEFAULT = ("东", "南", "西")
+
+
 def _run_wanling(cfg, win, scale, state, task=None):
     """万灵驯骑 → 墟域搜寻 自动探索。每次 tick 推进当前轮次。"""
     if state is None:
         return {"status": "failed", "why": "缺状态"}
+    # 上一轮搜寻冷却写的 tasks[name].next_fire_at 把本轮放行了：进来先消费掉，
+    # 避免残留影响后续调度（due 只读不删，同西行）。
+    tname = (task or {}).get("name")
+    if tname:
+        state.data.setdefault("tasks", {}).setdefault(tname, {}).pop("next_fire_at", None)
     sec = _wanling_sec(cfg)
     open_cmd = str(sec.get("open_cmd") or WANLING_OPEN_CMD)
     search_cmd = str(sec.get("search_cmd") or WANLING_SEARCH_CMD)
     per_round = int(sec.get("per_round") or 10)
     max_rounds = int(sec.get("max_rounds_per_day") or 1)
-    search_cap = int(sec.get("search_cap") or (per_round + 2))  # 单轮搜寻硬上限，防 OCR 读不出剩余次数死循环
-    search_gap = float(sec.get("search_gap") or 1.0)
+    search_cap = int(sec.get("search_cap") or (per_round + 2))  # 单次搜寻的交互步数硬上限，防死循环
+    search_cd_sec = float(sec.get("search_cd_sec") or 1800)  # 搜寻冷却：游戏固定半小时
     ttl_sec = float(sec.get("round_ttl_sec") or 12 * 3600)
 
     day = time.strftime("%Y-%m-%d")
@@ -4866,70 +5002,64 @@ def _run_wanling(cfg, win, scale, state, task=None):
         record_ledger(cfg, "wanling", event="open", already=already,
                       rounds=data["rounds"], reply=(blob or "")[:200])
 
-    # 2) 当前轮次内逐次搜寻。
+    # 2) 当前轮次每次 tick 只搜寻一次（2026-12-08 实测：墟域搜寻半小时一次，
+    #    连发只会吃冷却回执）。成功后按 search_cd_sec 写 next_fire_at 重排下一次，
+    #    到点由 safety.due 放行；每次搜寻可能是多步交互（循迹选方向→投喂→驯服）。
     searched = int(data.get("searched") or 0)
-    fired = 0
-    unread = 0
-    last_reply = ""
-    while searched < per_round and fired < search_cap:
-        if _stopped():
-            break
-        blob = _query_reply(cfg, win, scale, search_cmd,
-                            accept=lambda b: ("墟域" in b or "搜寻" in b or "灵兽" in b or "神骑" in b
-                                              or "踪迹" in b or "异象" in b or "喜好" in b or "获得" in b
-                                              or "万灵" in b or "探索" in b or "气血" in b),
-                            timeout=12, changed=False)
-        norm = ocr.normalize(blob or "")
-        fired += 1
-        last_reply = (blob or "")[:200]
-        record_ledger(cfg, "wanling", event="search", n=searched + 1, reply=last_reply)
+    if _stopped():
+        return {"status": "skipped", "searched": searched, "why": "已停止"}
+    blob = _query_reply(cfg, win, scale, search_cmd,
+                        accept=lambda b: ("墟域" in b or "搜寻" in b or "灵兽" in b or "神骑" in b
+                                          or "踪迹" in b or "异象" in b or "喜好" in b or "获得" in b
+                                          or "万灵" in b or "探索" in b or "循迹" in b or "认可度" in b
+                                          or "冷却" in b),
+                        timeout=12, changed=False)
+    last_reply = (blob or "")[:200]
+    record_ledger(cfg, "wanling", event="search", n=searched + 1, reply=last_reply)
 
-        # 触发战斗：技能前缀未知，停手记台账，不在战斗中盲目连发搜寻。
-        if RE_WANLING_BATTLE.search(norm):
-            state.save()
-            record_ledger(cfg, "wanling", event="battle_pause", reply=last_reply)
-            return {"status": "paused", "fired": fired, "searched": searched,
-                    "why": "搜寻触发战斗，墟域战斗技能未配置，已暂停（请把回执发我补技能连发）"}
+    # 冷却回执：不计入已搜次数、不走交互，按游戏报的剩余时间到点重试。
+    norm = ocr.normalize(blob or "")
+    if RE_WANLING_SEARCH_CD.search(norm):
+        cd = _wanling_cd_seconds(norm)
+        wait = cd + 10 if cd else 60  # 读不出剩余秒数退到 60s 轮询，尽快抓空窗（同西行）
+        if tname:
+            state.data.setdefault("tasks", {}).setdefault(tname, {})["next_fire_at"] = time.time() + wait
+        state.save()
+        record_ledger(cfg, "wanling", event="search_cd", cd=cd, wait=wait, reply=last_reply)
+        return {"status": "skipped", "searched": searched,
+                "why": "墟域搜寻冷却中（%s），%ds 后重试" % (("%ds" % cd) if cd else "剩余读不出", wait)}
 
-        # 本轮结束/未开启回执：关掉当前轮次，不再发。
-        if RE_WANLING_ROUND_END.search(norm):
-            data.update(active=False, searched=0)
-            state.save()
-            record_ledger(cfg, "wanling", event="round_end", reply=last_reply, fired=fired)
-            return {"status": "done", "fired": fired,
-                    "why": "本轮墟域探索结束（%s）" % (norm[:40] or "回执判定")}
+    # 驱动本次搜寻的后续交互（选方向/投喂/驯服），直到可收尾或需停手。
+    outcome, info = _wanling_interact(cfg, win, scale, sec, blob, budget=search_cap)
+    record_ledger(cfg, "wanling", event="interact", outcome=outcome, info=info[:200])
 
+    if outcome == "next":
         searched += 1
         data["searched"] = searched
-        # 回执里读到剩余 0 次 → 本轮自然用完。
-        m = RE_WANLING_LEFT.search(norm)
-        if m and int(m.group(1)) <= 0:
+        if searched >= per_round:
+            # 跑满 per_round：本轮完成。
             data.update(active=False, searched=0)
             state.save()
-            record_ledger(cfg, "wanling", event="round_end", why="剩余0", fired=fired)
-            return {"status": "done", "fired": fired, "why": "本轮 10 次搜寻用完"}
-
-        # 连续读不出回执就暂停本轮，避免 OCR 抖动时盲发完整轮。
-        if not norm:
-            unread += 1
-            if unread >= 2:
-                state.save()
-                return {"status": "retry", "fired": fired, "searched": searched,
-                        "why": "连续 %d 次搜寻回执读不出，暂停防盲发" % unread}
-        else:
-            unread = 0
+            record_ledger(cfg, "wanling", event="round_done", searched=searched)
+            return {"status": "done", "searched": searched, "why": "本轮搜寻完成"}
+        wait = search_cd_sec + 10
+        if tname:
+            state.data.setdefault("tasks", {}).setdefault(tname, {})["next_fire_at"] = time.time() + wait
         state.save()
-        time.sleep(search_gap)
-
-    # 达到 per_round 或 search_cap：本轮视为跑完。
-    done_round = searched >= per_round
-    if done_round:
+        record_ledger(cfg, "wanling", event="search_ok", searched=searched,
+                      per_round=per_round, wait=wait)
+        return {"status": "sent", "searched": searched,
+                "why": "本次搜寻完成（%d/%d），%ds 后下一次" % (searched, per_round, wait)}
+    if outcome == "round_end":
         data.update(active=False, searched=0)
+        state.save()
+        record_ledger(cfg, "wanling", event="round_end", why=info[:60])
+        return {"status": "done", "searched": searched,
+                "why": "本轮墟域探索结束（%s）" % info[:40]}
+    # battle / pause / retry：保留 active 与 searched，下一轮 tick 续，不重头开（不重复耗旗）。
     state.save()
-    record_ledger(cfg, "wanling", event="round_done" if done_round else "round_cap",
-                  searched=searched, fired=fired, reply=last_reply)
-    return {"status": "done" if done_round else "sent", "fired": fired, "searched": searched,
-            "why": "本轮搜寻完成" if done_round else "达搜寻硬上限，暂停防呆"}
+    status = "retry" if outcome == "retry" else "paused"
+    return {"status": status, "searched": searched, "why": info}
 
 
 def _run_routine(cfg, win, scale, kind, state=None, task=None):
@@ -6472,6 +6602,7 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     ttl = int(sec.get("active_ttl_sec", 1800) or 1800)
     step_wait = int(sec.get("step_wait_sec", 20) or 20)
     max_steps = int(sec.get("max_steps", 40) or 40)
+    daily_cutoff_hour = int(sec.get("daily_cutoff_hour", 3))
     deadline = time.time() + int(sec.get("max_round_sec", 2400) or 2400)
     ledger = sec.get("log_to") or "zhaixing"
     day = time.strftime("%Y-%m-%d")
@@ -6570,6 +6701,10 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     if data.get("done_day") == day:
         return {"status": "skipped",
                 "why": "今日摘星楼已收工：%s" % (data.get("done_reason") or "")}
+
+    # 每日 03:00 起通常已打完：不再查询、回血或补打，直接收工，次日自动重置。
+    if time.localtime().tm_hour >= daily_cutoff_hour:
+        return finish("已过 %02d:00，今日摘星任务停止" % daily_cutoff_hour)
 
     # 0.5) 当日暂停（用户 2026-11-30）：00:02 轮回流水线判定「无摘星令且轮回石
     #      0 无法兑换」时写 paused_day，之后每 15 分钟不再空查背包，次日自动解除。
@@ -6774,6 +6909,9 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     misses = 0
     steps = 0
     for _ in range(max_steps):
+        # 跨 03:00 的在途轮次也在下一次出手前收工，不继续发技能。
+        if time.localtime().tm_hour >= daily_cutoff_hour:
+            return finish("已过 %02d:00，今日摘星任务停止" % daily_cutoff_hour)
         if _stopped():
             set_zhaixing_active(cfg, False)
             return {"status": "stopped", "why": "已点停止"}
