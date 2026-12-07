@@ -543,8 +543,8 @@ const CARD_GROUPS = [
    tasks:['liujie_support','liujie_record']},
   {id:'daily',    icon:'🎁', title:'签到领奖',   desc:'每日签到 · 每日领奖 · 十级奖励',
    tasks:['daily_sign','daily_rewards','daily_level10']},
-  {id:'resource', icon:'💎', title:'副本与资源', desc:'副本挂机 · 寻宝摘星 · 财富台账 · 黑市 · 灵植园',
-   tasks:['dungeon_loop','dungeon_close','spend_treasure','spend_zhaixing','zhaixing_tower','lunhui_boss','wealth_snapshot','heishi_scan','garden_care']},
+  {id:'resource', icon:'💎', title:'副本与资源', desc:'副本挂机 · 寻宝摘星 · 财富台账 · 黑市 · 灵植园 · 万灵探索',
+   tasks:['dungeon_loop','dungeon_close','spend_treasure','spend_zhaixing','zhaixing_tower','lunhui_boss','wealth_snapshot','heishi_scan','garden_care','wanling']},
   {id:'zhenfa',   icon:'🔮', title:'阵法系统',   desc:'阵法检查 · 乾天阵材料 · 阵灵 · 一键觉醒 · 刻画 · 升级',
    tasks:['zhenfa_check','zhenfa_mats','zhenling_awaken','zhenfa_carve','zhenfa_upgrade']},
   {id:'growth',   icon:'⬆️', title:'养成升级',   desc:'一键升级 · 装备升级 · 经验卡',
@@ -1143,6 +1143,65 @@ function paintMissionStats(st, m){
   const pr = (m.zhenfa_priority || []).join(' → ');
   set('zhenfa-hint', '优先界域：' + (pr || '—')
       + '　缺料多的界排前面，进秘境时按这个顺序挑，缺料补完再按配置轮换。', 'kv dim');
+  paintWealthHourly(st);
+}
+
+// 金币收支（按小时）：相邻「财富」快照余额差值聚合，赚/花/净 + 攒到1亿估算
+function fmtHours(h){
+  if (h === null || h === undefined) return '—';
+  if (h < 1) return Math.round(h * 60) + ' 分钟';
+  if (h < 48) return h.toFixed(1) + ' 小时';
+  return (h / 24).toFixed(1) + ' 天';
+}
+function paintWealthHourly(st){
+  const w = (st && st.wealth_hourly) || {};
+  const noData = () => {
+    set('wh-current', '—', 'value');
+    set('wh-today-earn', '—', 'value');
+    set('wh-today-spend', '—', 'value');
+    set('wh-today-net', '—', 'value');
+    set('wh-rate', '', 'kv dim');
+    set('wh-recent-note', '', 'kv dim');
+    const b = document.getElementById('wh-hours-body');
+    if (b) b.innerHTML = '<tr><td colspan="4" class="dim">暂无数据</td></tr>';
+  };
+  if (!w.has_data){
+    set('wh-note', '还没有财富快照：wealth_snapshot 任务每小时发一次「财富」拍余额，拍够两次才开始算差值。', 'kv dim');
+    noData();
+    return;
+  }
+  const t = w.today || {};
+  const l = w.last24h || {};
+  const e = w.eta || {};
+  set('wh-note', '口径：相邻两次「财富」快照的余额差值，正增量记赚、负增量记花，归属到后一条快照所在小时；余额下降含消费/押注等所有支出。', 'kv dim');
+  set('wh-current', fmtMoney(w.current) + '（' + String(w.current_ts || '').slice(5, 16) + '）', 'value');
+  set('wh-today-earn', '+' + fmtMoney(t.earned || 0), 'value ok');
+  set('wh-today-spend', '-' + fmtMoney(t.spent || 0), 'value bad');
+  const net = t.net || 0;
+  set('wh-today-net', (net >= 0 ? '+' : '') + fmtMoney(net), 'value ' + (net >= 0 ? 'ok' : 'bad'));
+  let rate = '近24h：赚 ' + fmtMoney(l.earned) + ' · 花 ' + fmtMoney(l.spent)
+    + ' · 净 ' + fmtMoney(l.net) + '　毛收入速率 ' + fmtMoney(l.earn_rate) + '/h';
+  if (e.gross_hours != null) rate += '　不花钱攒到1亿约 ' + fmtHours(e.gross_hours);
+  if (e.net_hours != null) rate += '　维持当前消费约 ' + fmtHours(e.net_hours);
+  else if ((l.net || 0) <= 0) rate += '　（净速率≤0，按当前消费节奏攒不到1亿）';
+  set('wh-rate', rate, 'kv dim');
+  const recent = w.recent || [];
+  set('wh-recent-note', recent.length
+    ? '最近 ' + recent.length + ' 个有数据的小时：' + recent.map(r =>
+        r.label + '（赚' + fmtMoney(r.earned) + '/花' + fmtMoney(r.spent) + '）').join('　')
+    : '', 'kv dim');
+  const body = document.getElementById('wh-hours-body');
+  if (body){
+    const rows = (t.hours || []).map(h => {
+      const has = h.snapshots > 0;
+      return '<tr' + (has ? '' : ' class="dim"') + '><td class="nw">' + String(h.hour).padStart(2, '0') + ' 时</td>'
+        + '<td class="nw">' + (has ? fmtMoney(h.earned) : '—') + '</td>'
+        + '<td class="nw">' + (has ? fmtMoney(h.spent) : '—') + '</td>'
+        + '<td class="nw ' + (h.net > 0 ? 'ok' : (h.net < 0 ? 'bad' : '')) + '">'
+        + (has ? (h.net >= 0 ? '+' : '') + fmtMoney(h.net) : '—') + '</td></tr>';
+    }).join('');
+    body.innerHTML = rows || '<tr><td colspan="4" class="dim">暂无数据</td></tr>';
+  }
 }
 
 // 独立统计页：阵灵掉落 / 觉醒进度 / 秘境收益 / 阵法缺料（2026-11-24）
@@ -1286,6 +1345,22 @@ function missionHtml(){
    <button onclick="onApi('/api/mission/start', this, '秘境已启动')">重启秘境（清停机标记）</button>
    <button onclick="askGain(this)">查今日收益</button>
    <button onclick="askToday(this)">查今日探索</button>
+  </div>
+  <div class="panel" style="margin-top:14px">
+   <h2>金币收支（按小时）</h2>
+   <div class="kv dim" id="wh-note">—</div>
+   <div class="cards">
+    <div class="card"><div class="label">当前余额</div><div class="value" id="wh-current">—</div></div>
+    <div class="card"><div class="label">今日赚</div><div class="value" id="wh-today-earn">—</div></div>
+    <div class="card"><div class="label">今日花</div><div class="value" id="wh-today-spend">—</div></div>
+    <div class="card"><div class="label">今日净</div><div class="value" id="wh-today-net">—</div></div>
+   </div>
+   <div class="kv dim" id="wh-rate">—</div>
+   <table class="stat-table">
+    <thead><tr><th>小时</th><th>赚</th><th>花</th><th>净</th></tr></thead>
+    <tbody id="wh-hours-body"><tr><td colspan="4" class="dim">—</td></tr></tbody>
+   </table>
+   <div class="kv dim" id="wh-recent-note"></div>
   </div>
   <div class="panel" style="margin-top:14px">
    <h2>今日秘境收益</h2>
@@ -2433,6 +2508,7 @@ class Control:
                 "liujie": stats.liujie_stats(self.cfg.state_dir, multiplier=mult),
                 "zhenling": zl,
                 "gain": stats.gain_stats(self.cfg.state_dir, state_gain=state_gain),
+                "wealth_hourly": stats.wealth_hourly_stats(self.cfg.state_dir),
             }
         except Exception as exc:      # 台账坏了也不能让整个状态接口 500
             out = {"error": str(exc)}

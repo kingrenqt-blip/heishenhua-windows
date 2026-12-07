@@ -5480,6 +5480,92 @@ class TestLuandouRoutine(unittest.TestCase):
         self.assertEqual([f["skill"] for f in out["fired"]], ["a", "e"])
 
 
+class TestWanlingRoutine(unittest.TestCase):
+    """万灵驯骑 / 墟域探索（2026-12-08）：开启→逐次墟域搜寻，旗子不足/战斗/超时各分支。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="wanling_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        # per_round 调小、search_gap=0，让测试跑得快；search_cap 给足防呆余量
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + "\nwanling: {per_round: 2, search_gap: 0, search_cap: 4, "
+                            "max_rounds_per_day: 1}\n")
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, open_reply="消耗1万灵旗，开启墟域探索", search_replies=None):
+        sent = []
+        replies = list(search_replies or [])
+
+        def fake_query(cfg, win, scale, text, accept, timeout=30, changed=True, attempts=2):
+            sent.append(text)
+            if text == "万灵驯骑":
+                return open_reply
+            if text == "墟域搜寻":
+                return replies.pop(0) if replies else ""
+            return ""
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_stopped", return_value=False):
+            out = scheduler._run_routine(self.cfg, None, 1.0, "wanling",
+                                         state=self.state, task={})
+        return out, sent
+
+    def test_open_then_full_round(self):
+        # 开启成功 → 连发搜寻直到剩余 0 次，本轮完成
+        out, sent = self._run(search_replies=["发现灵兽踪迹", "获得喜好物，本次探索剩余0次"])
+        self.assertEqual(sent, ["万灵驯骑", "墟域搜寻", "墟域搜寻"])
+        self.assertEqual(out["status"], "done")
+        self.assertEqual(self.state.data["wanling"]["rounds"], 1)
+        self.assertFalse(self.state.data["wanling"]["active"])
+
+    def test_flag_insufficient_halts(self):
+        out, sent = self._run(open_reply="万灵旗不足，无法开启探索")
+        self.assertEqual(sent, ["万灵驯骑"])
+        self.assertEqual(out["status"], "halted")
+        self.assertIn("万灵旗不足", self.state.data["wanling"]["halt"])
+
+    def test_max_rounds_per_day(self):
+        self.state.data["wanling"] = {"day": time.strftime("%Y-%m-%d"), "rounds": 1,
+                                      "active": False, "searched": 0, "halt": None}
+        out, sent = self._run()
+        self.assertEqual(sent, [])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("达上限", out["why"])
+
+    def test_already_active_resumes_without_reopen(self):
+        # 已有进行中的轮次（重启/手动开过）→ 不再发万灵驯骑，直接接着搜寻
+        self.state.data["wanling"] = {"day": time.strftime("%Y-%m-%d"), "rounds": 1,
+                                      "active": True, "opened_at": time.time(),
+                                      "searched": 0, "halt": None}
+        out, sent = self._run(search_replies=["发现神骑异象", "获得灵兽，剩余0次"])
+        self.assertNotIn("万灵驯骑", sent)
+        self.assertEqual(sent, ["墟域搜寻", "墟域搜寻"])
+        self.assertEqual(out["status"], "done")
+
+    def test_battle_pauses_round(self):
+        out, sent = self._run(search_replies=["遭遇灵兽袭击，气血100/100，战斗中"])
+        self.assertEqual(out["status"], "paused")
+        self.assertIn("战斗", out["why"])
+        # 只发了一条搜寻就停下，不在战斗中盲发
+        self.assertEqual(sent.count("墟域搜寻"), 1)
+
+    def test_unread_replies_pause(self):
+        # 连续读不出回执 → 暂停防盲发
+        out, sent = self._run(search_replies=["", ""])
+        self.assertEqual(out["status"], "retry")
+        self.assertIn("读不出", out["why"])
+
+    def test_round_end_reply_stops_round(self):
+        out, sent = self._run(search_replies=["本轮探索次数已用完"])
+        self.assertEqual(out["status"], "done")
+        self.assertFalse(self.state.data["wanling"]["active"])
+        self.assertEqual(sent.count("墟域搜寻"), 1)
+
+
 class TestLetaiRoutine(unittest.TestCase):
     """擂台赛（2026-11-29）：报名 + 进攻（技能 CD 独立）+ 战况查询。"""
 

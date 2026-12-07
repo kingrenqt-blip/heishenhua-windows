@@ -307,3 +307,117 @@ def gain_summary_line(gain):
     if items:
         parts.append("%d 种材料" % len(items))
     return "·".join(parts) or "回复里没读到数字"
+
+
+# ---------------------------------------------------------------- 财富快照：每小时赚/花
+
+def wealth_hourly_stats(state_dir, hours=24):
+    """读 wealth.jsonl 财富快照，按相邻快照差值聚合每小时金币赚/花。
+
+    口径：wealth_snapshot 任务约每小时发一次「财富」，parsed.金币 是当时余额快照。
+    相邻两条快照的差值 = 这段时间的净变化：正增量记「赚」，负增量记「花」，
+    差值归属到「后一条快照所在的小时」（变化在该小时内被观测到）。
+    余额下降不一定全是消费（也可能是应援押注等），这里按余额变化如实反映。
+
+    返回：当前余额、今日 0~23 点每小时赚/花/净、近 24h 合计与速率、
+    按近 24h 毛收入速率估算攒到 1 亿的耗时。
+    """
+    from datetime import datetime, timedelta
+    snaps = []
+    for row in _iter_rows(os.path.join(state_dir, "wealth.jsonl")):
+        p = row.get("parsed") or {}
+        g = p.get("金币")
+        if g is None:
+            continue
+        try:
+            ts = datetime.fromisoformat(str(row.get("ts") or "").replace("Z", ""))
+        except Exception:
+            continue
+        snaps.append((ts, _int(g)))
+    snaps.sort(key=lambda x: x[0])
+
+    today_str = time.strftime("%Y-%m-%d")
+    today_hours = [{"hour": h, "earned": 0, "spent": 0, "net": 0, "snapshots": 0}
+                   for h in range(24)]
+
+    # 差值归属桶：(date_str, hour) -> earned/spent
+    buckets = {}
+    for i in range(1, len(snaps)):
+        prev_ts, prev_g = snaps[i - 1]
+        cur_ts, cur_g = snaps[i]
+        diff = cur_g - prev_g
+        key = (cur_ts.strftime("%Y-%m-%d"), cur_ts.hour)
+        b = buckets.setdefault(key, {"earned": 0, "spent": 0, "net": 0, "snapshots": 0})
+        if diff > 0:
+            b["earned"] += diff
+        elif diff < 0:
+            b["spent"] += -diff
+        b["net"] += diff
+        b["snapshots"] += 1
+
+    for h in range(24):
+        b = buckets.get((today_str, h))
+        if b:
+            today_hours[h] = dict(b, hour=h)
+    today_earned = sum(x["earned"] for x in today_hours)
+    today_spent = sum(x["spent"] for x in today_hours)
+
+    # 近 24h：最后一条快照往前推 24 小时内的所有差值
+    last24 = {"earned": 0, "spent": 0, "net": 0}
+    covered_hours = set()
+    if snaps:
+        cutoff = snaps[-1][0] - timedelta(hours=24)
+        for i in range(1, len(snaps)):
+            prev_ts, prev_g = snaps[i - 1]
+            cur_ts, cur_g = snaps[i]
+            if cur_ts <= cutoff:
+                continue
+            diff = cur_g - prev_g
+            if diff > 0:
+                last24["earned"] += diff
+            elif diff < 0:
+                last24["spent"] += -diff
+            last24["net"] += diff
+            covered_hours.add(cur_ts.strftime("%Y-%m-%d %H"))
+    covered_n = max(1, len(covered_hours))
+    earn_rate = last24["earned"] // covered_n      # 毛收入/小时（按有变化的小时摊）
+    net_rate = last24["net"] // 24                 # 净变化/小时（按 24h 摊）
+
+    current = snaps[-1][1] if snaps else 0
+    current_ts = snaps[-1][0].strftime("%Y-%m-%d %H:%M:%S") if snaps else None
+
+    target = 100_000_000
+    remain = max(0, target - current)
+    eta_gross = remain / earn_rate if earn_rate > 0 else None
+    eta_net = remain / net_rate if net_rate > 0 else None
+
+    # 最近 N 个有数据的小时（倒序取再翻正，给面板画趋势用）
+    recent = []
+    for key in sorted(buckets, reverse=True):
+        b = buckets[key]
+        recent.append({
+            "label": key[0][5:] + " " + str(key[1]).zfill(2),
+            "earned": b["earned"], "spent": b["spent"], "net": b["net"],
+            "snapshots": b["snapshots"],
+        })
+        if len(recent) >= hours:
+            break
+    recent.reverse()
+
+    return {
+        "has_data": bool(snaps),
+        "current": current,
+        "current_ts": current_ts,
+        "today": {
+            "date": today_str,
+            "earned": today_earned,
+            "spent": today_spent,
+            "net": today_earned - today_spent,
+            "hours": today_hours,
+        },
+        "last24h": dict(last24, covered_hours=len(covered_hours),
+                        earn_rate=earn_rate, net_rate=net_rate),
+        "eta": {"target": target, "remain": remain,
+                "gross_hours": eta_gross, "net_hours": eta_net},
+        "recent": recent,
+    }
