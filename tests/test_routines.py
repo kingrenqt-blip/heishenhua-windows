@@ -5427,6 +5427,30 @@ class TestLuandouRoutine(unittest.TestCase):
         out, sent = self._run()
         self.assertEqual(sent, ["乱斗#a"])
 
+    def test_probe_round_stops_without_spamming_when_no_brawl(self):
+        # 2026-12-07 好运气实测：乱斗没开时不再连发 4 条，先单条探路
+        out, sent = self._run(burst_blob="❌ 当前没有进行中的乱斗")
+        self.assertEqual(sent, ["乱斗#a"])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("尚未开始", out["why"])
+        self.assertFalse(self.state.data["luandou"].get("halt"))
+        out2, sent2 = self._run(burst_blob="❌ 当前没有进行中的乱斗")
+        self.assertEqual(sent2, ["乱斗#a"])
+
+    def test_probe_halts_after_grace_when_still_no_brawl(self):
+        # 超过 5 分钟仍然没有乱斗：判定散场/未参加，当天停机
+        self.state.data["luandou"] = {"day": time.strftime("%Y-%m-%d"),
+                                      "probe_at": time.time() - 400}
+        out, sent = self._run(burst_blob="❌ 当前没有进行中的乱斗")
+        self.assertEqual(sent, ["乱斗#a"])
+        self.assertEqual(out["status"], "halted")
+        self.assertIn("没有进行中的乱斗", self.state.data["luandou"]["halt"])
+
+    def test_probe_passed_then_full_burst(self):
+        _, sent = self._run()
+        self.assertTrue(self.state.data["luandou"].get("probe_passed"))
+        self.assertEqual(sent, ["乱斗#a", "乱斗#q", "乱斗#w", "乱斗#e"])
+
     def test_pool_cooling_only_blocks_cooling_skill(self):
         self.state.data["skill_cd"] = {"q": time.time() + 120}
         out, sent = self._run()
@@ -5434,6 +5458,9 @@ class TestLuandouRoutine(unittest.TestCase):
         self.assertEqual(out["cooling"], ["q"])
 
     def test_halt_on_no_match(self):
+        # 超过开场宽限期仍报没有乱斗 → 当天停机，不再空刷
+        self.state.data["luandou"] = {"day": time.strftime("%Y-%m-%d"),
+                                      "probe_at": time.time() - 400}
         out, sent = self._run("当前没有进行中的乱斗")
         self.assertEqual(out["status"], "halted")
         self.assertTrue(self.state.data["luandou"]["halt"])

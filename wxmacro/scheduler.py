@@ -5740,10 +5740,52 @@ def _run_luandou(cfg, win, scale, state):
                 "why": "技能都在共用冷却里（最快 %d 秒后可发）" % int(left or 0),
                 "cooling": [k for k, _ in cooling]}
 
-    cmds = ["乱斗#%s" % s for s in ready]
+    # 2026-12-07 用户实测（好运气）：乱斗没开/已散场时照常连发 4 条，白刷一串
+    # 「没有进行中的乱斗」。当天第一轮改成先发 1 条探路，确认还在进行再把剩余
+    # 技能发完；探路命中散场回执就立即停下。
+    probe = not data.get("probe_passed")
     pre = _pre_sky_block(cfg, win)
-    sends = _burst_send(cfg, win, scale, cmds)
-    blob = _collect_burst_replies(cfg, win, pre, want=len(cmds), tail=3)
+    if probe:
+        first = ready[:1]
+        sends = _burst_send(cfg, win, scale, ["乱斗#%s" % s for s in first])
+        blob = _collect_burst_replies(cfg, win, pre, want=1, tail=3)
+        hit = RE_LUANDOU_STOP.search(ocr.normalize(blob))
+        if hit:
+            why_txt = hit.group(1)
+            first_at = float(data.get("probe_at") or 0)
+            if not first_at:
+                data["probe_at"] = first_at = time.time()
+            # 开赛可能晚几十秒：5 分钟内遇到「没有进行中的乱斗」只当未开始，
+            # 下一轮再用单条探路，不写 halt 把一整天判死。
+            if "没有进行中的乱斗" in why_txt and time.time() - first_at < 300:
+                state.save()
+                record(cfg, "luandou", action="retry", why=why_txt,
+                       reply=(blob or "")[:160])
+                return {"status": "skipped",
+                        "why": "乱斗尚未开始（%s），5 分钟内继续探路" % why_txt}
+            data["halt"] = why_txt
+            state.save()
+            _mark_skill_cd(state, cfg, first, kind="luandou")
+            fired = [{"skill": first[0], "ok": sends[0]["ok"]}]
+            record(cfg, "luandou", action="halt", why=why_txt,
+                   fired=fired, reply=(blob or "")[:200])
+            record_ledger(cfg, "luandou", event="halt", why=why_txt,
+                          cmds=["乱斗#%s" % s for s in first],
+                          reply=(blob or "")[:200])
+            return {"status": "halted", "fired": fired,
+                    "why": "回复「%s」，今日乱斗停止（散场/未报名/已淘汰）" % why_txt}
+        rest = ready[1:]
+        cmds = ["乱斗#%s" % s for s in ready]
+        if rest:
+            pre2 = _pre_sky_block(cfg, win)
+            sends += _burst_send(cfg, win, scale, ["乱斗#%s" % s for s in rest])
+            blob = (blob or "") + "\n" + (_collect_burst_replies(
+                cfg, win, pre2, want=len(rest), tail=3) or "")
+        data["probe_passed"] = True
+    else:
+        cmds = ["乱斗#%s" % s for s in ready]
+        sends = _burst_send(cfg, win, scale, cmds)
+        blob = _collect_burst_replies(cfg, win, pre, want=len(cmds), tail=3)
     _mark_skill_cd(state, cfg, ready, kind="luandou")
     fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(ready, sends)]
 
