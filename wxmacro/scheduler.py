@@ -4825,6 +4825,10 @@ RE_WANLING_APPROVAL = re.compile(r"认可度[：:\s]*(\d{1,3})\s*/\s*(\d{1,3})")
 RE_WANLING_FEED_ITEM = re.compile(r"对[【\[]([^】\]]{1,8})[】\]]很感兴趣")
 RE_WANLING_TAME_OK = re.compile(r"签订骑契|驯服成功|获得坐骑|收服|骑契成功|已收入")
 RE_WANLING_NO_TALISMAN = re.compile(r"驯灵符.*(不足|没有|缺少|需要)|(?:不足|没有|缺少|需要).*驯灵符")
+# 投喂回执「没有草/草不足」：用户 2026-12-08「背包有草就可以投喂，不用买」。
+# 没草就暂停本轮记台账，不自动买草、不盲目空发投喂。
+RE_WANLING_NO_FEED = re.compile(
+    r"(没有|不足|缺少|暂无).{0,6}(凡草|灵草|仙草|喜好物|该物品|材料)|没有可投喂的物品")
 
 
 def _wanling_sec(cfg):
@@ -4922,6 +4926,9 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget):
             record_ledger(cfg, "wanling", event="trace", dir=d, reply=(blob or "")[:200])
             norm = ocr.normalize(blob or "")
             continue
+        # 投喂回执「没有草/草不足」→ 没草就暂停本轮，不自动买草、不空发投喂。
+        if RE_WANLING_NO_FEED.search(norm):
+            return ("pause", "背包没有草（凡草/灵草/仙草），无法投喂，本轮暂停（按你要求不自动买草）")
         # 发现灵兽、还没满足驯服条件 → 需要投喂。
         # 触发条件=回执印「对【X】很感兴趣」，或「认可度 X/Y」且 X<Y（投喂后的回执
         # 可能只印认可度、不再重复喜好物，2026-12-08 全链路测试暴露）。
@@ -4935,7 +4942,7 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget):
                 return ("pause", "发现灵兽需投喂【%s】，但未配置 feed_cmd（投喂指令），停手等你补" % item)
             cmd = feed_cmd.replace("{item}", item)
             blob = _query_reply(cfg, win, scale, cmd,
-                                accept=lambda b: any(k in b for k in ("认可度", "很感兴趣", "驯服", "骑契", "获得", "灵兽")),
+                                accept=lambda b: any(k in b for k in ("认可度", "很感兴趣", "驯服", "骑契", "获得", "灵兽", "没有", "不足", "草")),
                                 timeout=12, changed=False)
             record_ledger(cfg, "wanling", event="feed", item=item, reply=(blob or "")[:200])
             norm = ocr.normalize(blob or "")

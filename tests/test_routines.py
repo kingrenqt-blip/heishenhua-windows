@@ -5741,6 +5741,18 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertIn("金币购买#初阶驯灵符", sent)
         self.assertIn("使用 驯灵符", sent)
 
+    def test_feed_pauses_when_no_grass(self):
+        # 背包没草：只发一次投喂就暂停，不空发、不自动买草
+        self.cfg.wanling["feed_cmd"] = "投喂 凡草"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": ["【山海龙鲤】对【灵草】很感兴趣 当前认可度：50/100"],
+            "投喂 凡草": ["背包没有凡草"],
+        })
+        self.assertEqual(out["status"], "paused")
+        self.assertIn("草", out["why"])
+        self.assertEqual(sent.count("投喂 凡草"), 1)
+
 
 class TestLetaiRoutine(unittest.TestCase):
     """擂台赛（2026-11-29）：报名 + 进攻（技能 CD 独立）+ 战况查询。"""
