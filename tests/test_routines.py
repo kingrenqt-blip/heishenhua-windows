@@ -5723,6 +5723,24 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "paused")
         self.assertIn("驯灵符", out["why"])
 
+    def test_full_tame_flow_with_configured_cmds(self):
+        # 全链路：发现灵兽→投喂凡草到满足→背包没符→买初阶符→驯服成功
+        self.cfg.wanling["per_round"] = 1
+        self.cfg.wanling["feed_cmd"] = "投喂 凡草"
+        self.cfg.wanling["buy_cmd"] = "金币购买#初阶驯灵符"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": ["【山海龙鲤】对【灵草】很感兴趣！当前认可度：50/100"],
+            "投喂 凡草": ["认可度+15 当前认可度：65/100", "已满足投喂驯服条件，可使用驯灵符签订骑契"],
+            "背包 驯灵符": ["背包中没有名称含「驯灵符」的物品"],
+            "金币购买#初阶驯灵符": ["购买成功 初阶驯灵符x1"],
+            "使用 驯灵符": ["签订骑契成功，获得坐骑"],
+        })
+        self.assertEqual(out["status"], "done")
+        self.assertEqual(sent.count("投喂 凡草"), 2)
+        self.assertIn("金币购买#初阶驯灵符", sent)
+        self.assertIn("使用 驯灵符", sent)
+
 
 class TestLetaiRoutine(unittest.TestCase):
     """擂台赛（2026-11-29）：报名 + 进攻（技能 CD 独立）+ 战况查询。"""

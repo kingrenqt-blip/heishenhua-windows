@@ -4922,9 +4922,15 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget):
             record_ledger(cfg, "wanling", event="trace", dir=d, reply=(blob or "")[:200])
             norm = ocr.normalize(blob or "")
             continue
-        # 发现灵兽、对某物感兴趣、还没满足驯服条件 → 需要投喂
-        if RE_WANLING_FEED_ITEM.search(norm) and not RE_WANLING_CAN_TAME.search(norm):
-            item = RE_WANLING_FEED_ITEM.search(norm).group(1)
+        # 发现灵兽、还没满足驯服条件 → 需要投喂。
+        # 触发条件=回执印「对【X】很感兴趣」，或「认可度 X/Y」且 X<Y（投喂后的回执
+        # 可能只印认可度、不再重复喜好物，2026-12-08 全链路测试暴露）。
+        appr = RE_WANLING_APPROVAL.search(norm)
+        needs_feed = bool(RE_WANLING_FEED_ITEM.search(norm)) or (
+            appr is not None and int(appr.group(1)) < int(appr.group(2)))
+        if needs_feed and not RE_WANLING_CAN_TAME.search(norm):
+            mitem = RE_WANLING_FEED_ITEM.search(norm)
+            item = mitem.group(1) if mitem else "喜好物"
             if not feed_cmd:
                 return ("pause", "发现灵兽需投喂【%s】，但未配置 feed_cmd（投喂指令），停手等你补" % item)
             cmd = feed_cmd.replace("{item}", item)

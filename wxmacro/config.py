@@ -43,6 +43,7 @@ class Config:
         self.jiuzhou = raw.get("jiuzhou", {}) or {}
         self.luandou = raw.get("luandou", {}) or {}
         self.letai = raw.get("letai", {}) or {}   # 擂台赛（2026-11-29 用户）
+        self.wanling = raw.get("wanling", {}) or {}  # 万灵墟域探索（2026-12-08）
 
     @classmethod
     def load(cls, path, _depth=0):
