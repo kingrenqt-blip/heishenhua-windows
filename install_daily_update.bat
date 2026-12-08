@@ -1,6 +1,6 @@
 @echo off
 rem Register or refresh the scheduled auto-update task (2026-12-06).
-rem Supports daily, weekly, monthly and one-time schedules. The PowerShell
+rem Supports hourly, daily, weekly, monthly and one-time schedules. The PowerShell
 rem installer reads .wxmacro\auto_update_schedule.json, migrates the legacy
 rem auto_update_time.txt, enables StartWhenAvailable, and verifies the task.
 setlocal

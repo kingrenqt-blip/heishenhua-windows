@@ -11,13 +11,18 @@ function Read-UpdateSchedule {
     $schedule = [ordered]@{
         frequency = 'daily'
         time = '04:00'
+        minute = 0
         weekday = 1
         month_day = 1
         once_at = ''
     }
     if (Test-Path -LiteralPath $legacyTimeFile) {
         $legacy = (Get-Content -LiteralPath $legacyTimeFile -Raw).Trim()
-        if ($legacy -match '^\d{1,2}:\d{1,2}$') { $schedule.time = $legacy }
+        $legacyMatch = [regex]::Match($legacy, '^(\d{1,2}):(\d{1,2})$')
+        if ($legacyMatch.Success) {
+            $schedule.time = $legacy
+            $schedule.minute = [int]$legacyMatch.Groups[2].Value
+        }
     }
     if (Test-Path -LiteralPath $scheduleFile) {
         try {
@@ -26,6 +31,11 @@ function Read-UpdateSchedule {
                 if ($saved.PSObject.Properties.Name -contains $key) {
                     $schedule[$key] = $saved.$key
                 }
+            }
+            # Legacy schedule has no minute field: fall back to the minute of time.
+            if (-not ($saved.PSObject.Properties.Name -contains 'minute')) {
+                $timeMatch = [regex]::Match(([string]$schedule.time).Trim(), '^(\d{1,2}):(\d{1,2})$')
+                if ($timeMatch.Success) { $schedule.minute = [int]$timeMatch.Groups[2].Value }
             }
         } catch {
             Write-Warning ('Invalid auto_update_schedule.json; using defaults/legacy time: ' + $_.Exception.Message)
@@ -37,6 +47,12 @@ function Read-UpdateSchedule {
 function Get-NextDaily([datetime]$now, [timespan]$at) {
     $candidate = $now.Date.Add($at)
     if ($candidate -le $now) { $candidate = $candidate.AddDays(1) }
+    return $candidate
+}
+
+function Get-NextHourly([datetime]$now, [int]$minute) {
+    $candidate = $now.Date.AddHours($now.Hour).AddMinutes($minute)
+    if ($candidate -le $now) { $candidate = $candidate.AddHours(1) }
     return $candidate
 }
 
@@ -64,7 +80,7 @@ try {
     if (-not (Test-Path -LiteralPath $runner)) { throw ('Missing runner: ' + $runner) }
     $schedule = Read-UpdateSchedule
     $frequency = ([string]$schedule.frequency).ToLowerInvariant()
-    if (@('daily', 'weekly', 'monthly', 'once') -notcontains $frequency) {
+    if (@('hourly', 'daily', 'weekly', 'monthly', 'once') -notcontains $frequency) {
         throw ('Unsupported frequency: ' + $frequency)
     }
     $timeMatch = [regex]::Match(([string]$schedule.time).Trim(), '^(\d{1,2}):(\d{1,2})$')
@@ -75,8 +91,10 @@ try {
     $at = New-TimeSpan -Hours $hour -Minutes $minute
     $weekday = [int]$schedule.weekday
     $monthDay = [int]$schedule.month_day
+    $minute = [int]$schedule.minute
     if ($weekday -lt 1 -or $weekday -gt 7) { throw 'Weekday must be 1-7 (Monday-Sunday).' }
     if ($monthDay -lt 1 -or $monthDay -gt 31) { throw 'Month day must be 1-31.' }
+    if ($minute -lt 0 -or $minute -gt 59) { throw 'Minute must be 0-59.' }
 
     $now = Get-Date
     $onceAt = $null
@@ -91,6 +109,8 @@ try {
             exit 0
         }
         $start = $onceAt
+    } elseif ($frequency -eq 'hourly') {
+        $start = Get-NextHourly $now $minute
     } elseif ($frequency -eq 'weekly') {
         $start = Get-NextWeekly $now $at $weekday
     } elseif ($frequency -eq 'monthly') {
@@ -103,6 +123,8 @@ try {
     $monthElements = '<January /><February /><March /><April /><May /><June /><July /><August /><September /><October /><November /><December />'
     if ($frequency -eq 'once') {
         $triggerXml = '<TimeTrigger><StartBoundary>' + $startBoundary + '</StartBoundary><Enabled>true</Enabled></TimeTrigger>'
+    } elseif ($frequency -eq 'hourly') {
+        $triggerXml = '<TimeTrigger><Repetition><Interval>PT1H</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>' + $startBoundary + '</StartBoundary><Enabled>true</Enabled></TimeTrigger>'
     } elseif ($frequency -eq 'daily') {
         $triggerXml = '<CalendarTrigger><StartBoundary>' + $startBoundary + '</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>'
     } elseif ($frequency -eq 'weekly') {

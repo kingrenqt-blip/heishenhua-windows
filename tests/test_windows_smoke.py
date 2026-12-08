@@ -300,6 +300,7 @@ class TestWindowsPackage(unittest.TestCase):
                   encoding="ascii") as fh:
             register = fh.read()
         for token in ("ScheduleByDay", "ScheduleByWeek", "ScheduleByMonth", "TimeTrigger",
+                      "PT1H", "Get-NextHourly", "minute",
                       "StartWhenAvailable", "InteractiveToken", "WorkingDirectory",
                       "Register-ScheduledTask", "Get-ScheduledTaskInfo",
                       "auto_update_schedule.json", "auto_update_time.txt",

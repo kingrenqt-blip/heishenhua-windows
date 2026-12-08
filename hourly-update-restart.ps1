@@ -1,4 +1,4 @@
-﻿# Scheduled maintenance for the Windows VM (daily/weekly/monthly/one-time).
+﻿# Scheduled maintenance for the Windows VM (hourly/daily/weekly/monthly/one-time).
 #
 # Runs 拉取代码并重启.bat --quiet:
 #   1) pull the latest code from GitHub (git fetch + reset, zip fallback)
