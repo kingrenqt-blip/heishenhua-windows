@@ -1802,7 +1802,9 @@ class Mission:
         if text not in dynamic and not SAFE_RE.match(ocr.normalize(text)):
             raise MissionError("指令 %r 不在白名单，拒绝发送" % text)
         win, img, scale = scheduler.prepare(self.cfg, None)
-        safety.verify_target(self.cfg, capture.title_crops(img, self.cfg))
+        # 发送前校验当前会话是不是目标群；不在就切回默认群再重验（与定时任务
+        # 同一套闸门）。切不过去仍抛 GuardError 拒绝发送，绝不把指令发错群。
+        scheduler._ensure_chat(self.cfg, win, None, img)
         act.type_into_composer(self.cfg, win, scale, text)
         self.log("已发送：%s" % text)
 

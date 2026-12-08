@@ -3630,5 +3630,47 @@ class TestTurninTask(unittest.TestCase):
         self.assertIn("提交物品", calls)
 
 
+class TestSendChecksTargetGroup(unittest.TestCase):
+    """2026-12-08 用户：发送前必须检验在不在目标群。
+
+    秘境线程原来只校验不切群，切到别的会话后一直「会话校验失败」空转；
+    现在走与定时任务相同的闸门：不在目标群就切回默认群再重验，切不过去
+    仍然拒绝发送，绝不把指令发错群。
+    """
+
+    def _mk(self):
+        import tempfile
+
+        class Cfg:
+            raw = {"mission": {}}
+            state_dir = tempfile.mkdtemp(prefix="mission_target_")
+
+        return Mission(Cfg())
+
+    def test_type_switches_back_to_target_group(self):
+        m = self._mk()
+        with mock.patch.object(mission_mod.scheduler, "prepare",
+                               return_value=(object(), "IMG", 1.0)), \
+                mock.patch.object(mission_mod.scheduler, "_ensure_chat",
+                                  return_value=({"title_text": "部落4~15本2群"},
+                                                "IMG2")) as guard, \
+                mock.patch.object(mission_mod.act, "type_into_composer") as typ:
+            m._type("秘境")
+        guard.assert_called_once()
+        typ.assert_called_once_with(m.cfg, mock.ANY, 1.0, "秘境")
+
+    def test_type_refuses_when_switch_fails(self):
+        m = self._mk()
+        err = mission_mod.safety.GuardError("标题区没命中目标会话")
+        with mock.patch.object(mission_mod.scheduler, "prepare",
+                               return_value=(object(), "IMG", 1.0)), \
+                mock.patch.object(mission_mod.scheduler, "_ensure_chat",
+                                  side_effect=err), \
+                mock.patch.object(mission_mod.act, "type_into_composer") as typ:
+            with self.assertRaises(mission_mod.safety.GuardError):
+                m._type("秘境")
+        typ.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
