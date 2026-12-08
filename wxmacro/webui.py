@@ -646,6 +646,26 @@ function render(){
   refreshDynamic();
 }
 
+// 2026-12-09 用户：取消分组，首页每个任务一张卡。CARD_GROUPS 只用来排顺序
+// （沿用旧分组里的先后，方便老用户找），不再渲染分组卡片。
+function allTaskNames(){
+  const names = [];
+  for (const g of CARD_GROUPS) for (const n of g.tasks){ if (names.indexOf(n) < 0) names.push(n); }
+  for (const t of TASKS){ if (names.indexOf(t.name) < 0) names.push(t.name); }  // 没进任何分组的任务也不能丢
+  return names;
+}
+function taskCardHtml(n){
+  const r = rowByName(n);
+  if (!r) return '';
+  const off = r.enabled === false;
+  return `<div class="group-task${off?' off':''}" onclick="switchTab('${n}')">
+    <div class="gt-name">${esc(r.label||r.name)} <span class="${off?'bad':'ok'}">${off?'停用':'启用'}</span></div>
+    <div class="gt-cmd">${esc(r.command)}</div>
+    <div class="gt-plan">${esc(r.plan)}</div>
+    <div class="gt-status" id="gt-due-${n}">${r.due?'可发送':esc(r.due_why)}${r.cap?' · 上限 '+r.cap:''} · 今日 ${r.today}</div>
+  </div>`;
+}
+
 function homeHtml(){
   const pageCards = HOME_PAGES.map(x => `
     <div class="home-card page" onclick="switchTab('${x.id}')">
@@ -653,27 +673,14 @@ function homeHtml(){
       <div class="hc-body"><div class="hc-title">${x.title}</div><div class="hc-desc">${x.desc}</div></div>
       <div class="hc-arrow">›</div>
     </div>`).join('');
-  const groupCards = CARD_GROUPS.map(g => {
-    const ts = g.tasks.map(n => TASKS.find(t => t.name === n)).filter(Boolean);
-    const on = ts.filter(t => t.enabled).length;
-    const due = ts.filter(t => t.due).length;
-    return `
-    <div class="home-card" onclick="switchTab('${g.id}')">
-      <div class="hc-icon">${g.icon}</div>
-      <div class="hc-body">
-        <div class="hc-title">${g.title}</div>
-        <div class="hc-desc">${g.desc}</div>
-        <div class="hc-meta">${ts.length} 项任务 · <span class="ok">${on} 启用</span>${due ? ` · <b>${due} 可发</b>` : ''}</div>
-      </div>
-      <div class="hc-arrow">›</div>
-    </div>`;
-  }).join('');
   return `<div class="home-head">
-    <div><h2>功能导航</h2><div class="kv dim">点开一张卡片进入详情；37 个任务已按功能收进分组，顶部不再堆一排小标签。</div></div>
+    <div><h2>功能导航</h2><div class="kv dim">上面是功能页；下面每个任务一张卡（不分组），点卡片进详情：改时间点、启用开关、立即执行。</div></div>
     <div><button onclick="onApi('/api/scheduler/start', this, '已启动：定时循环 + 秘境')">启动定时循环</button>
     <button class="stop" onclick="onApi('/api/scheduler/stop', this, '已停止：定时循环 + 秘境')">停止</button></div>
   </div>
-  <div class="home-grid">${pageCards}${groupCards}</div>
+  <div class="home-grid">${pageCards}</div>
+  <h2 style="margin:18px 0 10px">全部任务（${TASKS.length} 个，每个一张卡）</h2>
+  <div class="group-grid">${allTaskNames().map(taskCardHtml).join('')}</div>
   <div class="panel" style="margin-top:14px">
     <div class="kv"><b>定时循环</b> <span id="sched">—</span> · <b>今日已发</b> <span id="sentToday">—</span></div>
     <div class="kv dim">秘境任务随「启动定时循环」自动开跑，点「停止」会一起停（含正在发的指令）；停完再点启动即可恢复，不用单独去秘境页。更多批量操作与目标群设置见「总览与设置」卡片。</div>
@@ -683,17 +690,7 @@ function homeHtml(){
 function groupHtml(gid){
   const g = CARD_GROUPS.find(x => x.id === gid);
   if (!g) return '<div class="panel">分组不存在</div>';
-  const rows = g.tasks.map(n => {
-    const r = rowByName(n);
-    if (!r) return '';
-    const off = r.enabled === false;
-    return `<div class="group-task${off?' off':''}" onclick="switchTab('${n}')">
-      <div class="gt-name">${esc(r.label||r.name)} <span class="${off?'bad':'ok'}">${off?'停用':'启用'}</span></div>
-      <div class="gt-cmd">${esc(r.command)}</div>
-      <div class="gt-plan">${esc(r.plan)}</div>
-      <div class="gt-status" id="gt-due-${n}">${r.due?'可发送':esc(r.due_why)}${r.cap?' · 上限 '+r.cap:''} · 今日 ${r.today}</div>
-    </div>`;
-  }).join('');
+  const rows = g.tasks.map(taskCardHtml).join('');
   return `<div class="group-head">
     <button class="ghost" onclick="switchTab('home')">← 返回首页</button>
     <h2 style="display:inline-block;margin-left:10px">${g.icon} ${g.title}</h2>
@@ -2056,8 +2053,11 @@ async function refreshDynamic(){
     if (CUR === 'liujie'){ paintLjStats(s.stats); fetchLiujie(); }
     if (CUR === 'mission'){ paintMissionStats(s.stats, m); }
     if (CUR === 'stats'){ paintStatsPage(s.stats, m); }
-    if (isGroup(CUR)){
-      for (const n of (CARD_GROUPS.find(g=>g.id===CUR)||{tasks:[]}).tasks){
+    if (CUR === 'home' || isGroup(CUR)){
+      // 首页现在直接平铺所有任务卡，状态一样要每 2 秒刷新
+      const names = (CUR === 'home') ? allTaskNames()
+                                     : (CARD_GROUPS.find(g=>g.id===CUR)||{tasks:[]}).tasks;
+      for (const n of names){
         const r = rowByName(n);
         if (r) set('gt-due-'+n, (r.due?'可发送':r.due_why)+(r.cap?' · 上限 '+r.cap:'')+' · 今日 '+r.today, null);
       }
