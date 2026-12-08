@@ -5201,6 +5201,11 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             have = max(cap, _hehuan_summons(state, today))
             state.data["hehuan_day"] = {"date": today, "summons": have}
             state.data["hehuan_halt"] = today
+            # 2026-12-08 用户：台账已 5/5 却还在每半小时发「合欢魔主」撞「已用尽」。
+            # 次数用尽还能收到这条拒绝，说明当前没有 boss（有 boss 会回 boss 面板/
+            # 你已有合欢魔主），旧的待打标记必须清掉，否则 flagged 会绕过 halt 闸门
+            # 每轮再发一次召唤。
+            state.data.pop("hehuan_boss_alive", None)
             state.save()
             record_ledger(cfg, "hehuan", event="exhausted", date=today,
                           summons=have, cap=cap, source=source,
@@ -5216,6 +5221,13 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                                "当天停发防刷屏；请检查游戏侧召唤次数，或等明日重置"
                                % gone_streak()}
             flagged = (state.data.get("hehuan_boss_alive") or "") == today
+            if flagged and (state.data.get("hehuan_halt") or "") == today:
+                # halt 只会在游戏明确「今日次数已用尽」后写入，而那时没有 boss；
+                # 待打标记必然已失效，清掉并直接停发，不再每轮撞一次拒绝回执。
+                state.data.pop("hehuan_boss_alive", None)
+                state.save()
+                return {"status": "skipped",
+                        "why": "今日召唤次数已用尽且无待打 boss，等明日 0 点重置"}
             if not flagged:
                 if (state.data.get("hehuan_halt") or "") == today:
                     have = _hehuan_summons(state, today)

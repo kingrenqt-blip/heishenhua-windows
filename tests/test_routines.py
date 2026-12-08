@@ -1643,6 +1643,40 @@ class TestRoutines(unittest.TestCase):
         self.assertIn("用尽", out2["why"])
         self.assertEqual(sent2, [])
 
+    def test_hehuan_exhausted_clears_stale_alive_flag_so_no_repeat_send(self):
+        # 2026-12-08 用户：台账明明已满 5 次，却还在发「合欢魔主」撞「已用尽」。
+        # 根因是旧的待打标记未清，flagged 绕过 halt 闸门每轮再发一次；用尽回执
+        # 说明当前没有 boss（有 boss 会回面板/你已有合欢魔主），必须同时清标记。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 4}
+        self.state.data["hehuan_boss_alive"] = day
+        self.state.save()
+        with mock.patch.object(scheduler, "_sync_counter"), \
+             mock.patch.object(scheduler, "record_ledger"):
+            out, _ = self._run("hehuan_mozhu", query_replies=(
+                "@龙霸天徒弟king ❌ ⚠️今日合欢魔主召唤次数已用尽（上限5次），请明日0点重置后再来！",
+            ))
+        self.assertEqual(out["status"], "skipped")
+        self.assertNotIn("hehuan_boss_alive", self.state.data)
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)
+        self.assertEqual(self.state.data.get("hehuan_halt"), day)
+        out2, sent2 = self._run("hehuan_mozhu", query_replies=())
+        self.assertEqual(out2["status"], "skipped")
+        self.assertEqual(sent2, [])
+
+    def test_hehuan_halt_with_stale_alive_flag_does_not_send(self):
+        # 游戏已确认次数用尽后，遗留的待打标记直接作废：不得再发召唤指令。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 5}
+        self.state.data["hehuan_halt"] = day
+        self.state.data["hehuan_boss_alive"] = day
+        self.state.save()
+        out, sent = self._run("hehuan_mozhu", query_replies=())
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("用尽", out["why"])
+        self.assertNotIn("hehuan_boss_alive", self.state.data)
+
     def test_hehuan_legacy_halt_backfills_counter(self):
         # 旧版收到次数用尽只写 halt、没改 summons；升级后首轮应补齐历史台账。
         day = datetime.now().strftime("%Y-%m-%d")
