@@ -870,17 +870,19 @@ class TestWindowsPackage(unittest.TestCase):
             self.assertIn("name: wealth_snapshot", src)
             self.assertIn("name: progress_probe", src)
 
-    def test_batch_run_and_target_override_wired_both_sides(self):
-        # 2026-11-22 用户：任务 2 秒间隔轮流发 + 群名网页可改。
-        # 覆盖文件在 .wxmacro 内，同步脚本 /XD .wxmacro 排除，不会被冲掉。
+    def test_target_override_wired_both_sides(self):
+        # 2026-11-22 用户：群名网页可改。覆盖文件在 .wxmacro 内，
+        # 同步脚本 /XD .wxmacro 排除，不会被冲掉。
+        # 2026-12-09 用户：总览勾选与批量操作区（batch-run / batch-cfg /
+        # /api/batch/status）已删除，这里不再校验批量入口。
         for root in (WIN_ROOT, MAC_ROOT):
             with open(os.path.join(root, "wxmacro", "webui.py"), encoding="utf-8") as fh:
                 web = fh.read()
             with open(os.path.join(root, "wxmacro", "safety.py"), encoding="utf-8") as fh:
                 safety_src = fh.read()
-            self.assertIn("def batch_run(self, names, execute=True, gap=None):", web, root)
-            self.assertIn("BATCH_GAP_SEC = 2.0", web, root)
-            self.assertIn('"/api/tasks/batch-run"', web, root)
+            self.assertNotIn("/api/tasks/batch-run", web, root)
+            self.assertNotIn("/api/tasks/batch-cfg", web, root)
+            self.assertNotIn("def batch_run(", web, root)
             self.assertIn("async function saveTarget()", web, root)
             self.assertIn("def set_target(self, needles, default=None, auto_switch=None):",
                           web, root)

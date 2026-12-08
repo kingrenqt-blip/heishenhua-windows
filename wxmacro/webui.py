@@ -20,11 +20,6 @@ from . import safety, scheduler, stats
 from .config import Config
 from .mission import Mission
 
-# 批量任务之间的间隔单独引出：测试要 patch 掉等待，如果直接 patch
-# webui.time.sleep，会连 act 输入看门狗那个 0.5s 无限循环一起打成空转
-# （调用次数瞬间上百万），用例随之随机失败。
-_batch_sleep = time.sleep
-
 
 def _fmt_ts(ts):
     dt = datetime.fromtimestamp(ts)
@@ -646,7 +641,7 @@ function render(){
   else if (CUR === 'mission') p.innerHTML = missionHtml();
   else if (CUR === 'stats') p.innerHTML = statsPageHtml();
   else p.innerHTML = taskHtml(rowByName(CUR));
-  if (CUR === 'overview'){ syncPickAll(); loadTarget(); loadAutoUpdate(); }
+  if (CUR === 'overview'){ loadTarget(); loadAutoUpdate(); }
   refreshDynamic();
 }
 
@@ -757,22 +752,6 @@ function overviewHtml(){
    <div class="kv dim" id="tn-note"></div>
   </div>
   <div class="panel" style="margin-top:10px">
-   <h2>批量操作（先在下表勾选任务）</h2>
-   <div class="kv dim">勾选后可批量启用/停用，或按顺序一个接一个轮流发指令，间隔
-     <select id="batch-gap" class="tiny">${[0.5,1,2,3,5,10,30].map(v=>`<option value="${v}"${v===2?' selected':''}>${v} 秒</option>`).join('')}</select>
-     仍走禁发名单 / 每日上限 / 目标群校验，不会绕过安全闸门。</div>
-   <div class="row">
-    <button class="ghost" onclick="pickAll(true)">全选</button>
-    <button class="ghost" onclick="pickAll(false)">全不选</button>
-    <button class="ghost" onclick="pickInvert()">反选</button>
-    <button class="ghost" onclick="batchSetEnabled(true)">批量启用</button>
-    <button class="ghost" onclick="batchSetEnabled(false)">批量停用</button>
-    <button onclick="batchRun()">批量轮流执行（真的发消息）</button>
-    <span class="dim" id="pick-count"></span>
-   </div>
-   <pre id="batch-res" class="res"></pre>
-  </div>
-  <div class="panel" style="margin-top:10px">
    <h2>目标群（发送前校验）</h2>
    <div class="kv dim">标题区命中任一勾选的群名才发送。勾选结果存在本机 .wxmacro 覆盖文件里，VM 同步代码不会冲掉。勾一个为「默认群」后，当前会话不在目标群时会自动切过去，切完重新校验，对不上仍然不发。</div>
    <div id="target-body"><span class="dim">加载中…</span></div>
@@ -820,11 +799,11 @@ function overviewHtml(){
    <pre id="au-res" class="res"></pre>
   </div>
   <table id="tasks">
-   <thead><tr><th style="width:34px"><input type="checkbox" id="pick-all" title="全选/全不选" onclick="pickAll(this.checked)"></th><th>任务</th><th>指令</th><th style="width:210px">计划</th><th class="nw">今日</th><th class="nw">上限</th><th class="nw">上次</th><th class="nw">开关</th><th style="width:100%">状态</th></tr></thead>
+   <thead><tr><th>任务</th><th>指令</th><th style="width:210px">计划</th><th class="nw">今日</th><th class="nw">上限</th><th class="nw">上次</th><th class="nw">开关</th><th style="width:100%">状态</th></tr></thead>
    <tbody>${TASKS.map(r => {
      let st = r.due ? '<span class="ok">可发送</span>' : esc(r.due_why);
      if (r.gate) st += ' · 门禁:' + esc(r.gate);
-     return `<tr><td><input type="checkbox" class="batch-check" value="${esc(r.name)}" onchange="syncPickAll()"></td>` +
+     return `<tr>` +
        `<td><a style="color:#93c5fd;cursor:pointer" onclick="switchTab('${r.name}')">${esc(r.label||r.name)}</a></td>` +
        `<td class="cmd">${esc(r.command)}</td><td>${esc(r.plan)}</td>` +
        `<td class="nw">${r.today}</td><td class="nw">${r.cap==null?'—':r.cap}</td><td class="nw">${esc(r.last||'—')}</td>` +
@@ -1707,64 +1686,6 @@ async function runNow(name){
   await loadTasks();
 }
 
-function selectedTasks(){
-  return Array.from(document.querySelectorAll('.batch-check:checked')).map(el => el.value);
-}
-function pickAll(checked){
-  document.querySelectorAll('.batch-check').forEach(el => { el.checked = !!checked; });
-  syncPickAll();
-}
-
-function pickInvert(){
-  document.querySelectorAll('.batch-check').forEach(el => { el.checked = !el.checked; });
-  syncPickAll();
-}
-
-function syncPickAll(){
-  const boxes = Array.from(document.querySelectorAll('.batch-check'));
-  const all = document.getElementById('pick-all');
-  const cnt = document.getElementById('pick-count');
-  const on = boxes.filter(el => el.checked).length;
-  if (all){
-    all.checked = boxes.length > 0 && on === boxes.length;
-    all.indeterminate = on > 0 && on < boxes.length;
-  }
-  if (cnt) cnt.textContent = on ? ('已选 ' + on + ' / ' + boxes.length) : '';
-}
-
-async function batchSetEnabled(enabled){
-  const names = selectedTasks();
-  const res = document.getElementById('batch-res');
-  if (!names.length){ toast('请先勾选任务'); return; }
-  if (res) res.textContent = (enabled ? '启用' : '停用') + ' ' + names.length + ' 个任务…';
-  const r = await post('/api/tasks/batch-cfg', {names, enabled});
-  if (res) res.textContent = JSON.stringify(r, null, 2);
-  toast((enabled ? '已启用 ' : '已停用 ') + (r.count != null ? r.count : names.length) + ' 个任务');
-  await loadTasks();
-}
-
-async function batchRun(){
-  const names = selectedTasks();
-  const gapEl = document.getElementById('batch-gap');
-  const gap = gapEl ? parseFloat(gapEl.value) : 2;
-  const res = document.getElementById('batch-res');
-  if (!names.length){ toast('请先勾选要执行的任务'); return; }
-  res.textContent = '启动批量执行 ' + names.length + ' 个任务…';
-  const r = await post('/api/tasks/batch-run', {names, execute:true, gap: isNaN(gap)?2:gap});
-  res.textContent = JSON.stringify(r, null, 2);
-}
-function paintBatch(b){
-  const res = document.getElementById('batch-res');
-  if (!res || !b) return;
-  if (!b.total && !(b.results||[]).length){ res.textContent = ''; return; }
-  let s = b.running ? '执行中' : '已完成';
-  s += '：' + (b.index||0) + ' / ' + b.total;
-  if (b.error) s += ' · 错误:' + b.error;
-  for (const r of (b.results||[])){
-    s += '\\n  ' + r.name + ' → ' + r.status + (r.why ? '（' + r.why + '）' : '');
-  }
-  res.textContent = s;
-}
 let TARGET = null, targetDirty = false;
 
 function targetChecked(){
@@ -2032,7 +1953,6 @@ async function refreshDynamic(){
     set('sentToday', s.sent_today == null ? '—' : s.sent_today, 'value');
     set('ov-exclude', s.liujie_exclude || '暂无榜单', 'value');
     if (CUR === 'overview'){
-      paintBatch(s.batch);
       loadTarget();
       loadCounters();
       loadTaskNotes();
@@ -2385,10 +2305,6 @@ class Control:
         self.sched_stop = threading.Event()
         self.sched_thread = None
         self.sched_lock = threading.Lock()
-        # 批量轮流执行：后台线程串行跑，前端轮询这个快照看进度
-        self.batch_lock = threading.Lock()
-        self.batch = {"running": False, "names": [], "index": 0, "total": 0,
-                      "results": [], "error": None}
         # 旧版解析不了「xx.xx亿」积分，历史 liujie.jsonl 里 ranked 全是空。
         # 服务一启动就从台账补算最近一场榜首到 state，让重启后的第一场应援
         # 也能排除榜首（幂等；控制台「争霸榜首」页与调度读的是同一份状态）。
@@ -2597,7 +2513,6 @@ class Control:
             # 总览卡片：最近一场榜单榜首（下一场应援会排除它）
             "liujie_exclude": scheduler.FACTION_FULL.get(winner) if winner else None,
             "stats": self.stats_report(),
-            "batch": self.batch_status(),
             "target": self.get_target(),
         }
 
@@ -2739,85 +2654,6 @@ class Control:
                          detail="手动执行 %s：%s" % (name, out.get("status")))
         return out
 
-    # ---- 批量轮流执行（用户 2026-11-22：每个任务间隔 2 秒轮流发）----
-    BATCH_GAP_SEC = 2.0
-
-    def batch_status(self):
-        with self.batch_lock:
-            return dict(self.batch, results=list(self.batch["results"]))
-
-    def batch_run(self, names, execute=True, gap=None):
-        """按给定顺序串行执行多个任务，每个之间隔 gap 秒（默认 2 秒）。
-
-        要点：
-        - 后台线程跑：单个任务「发指令+读回复」可能 10~60 秒，不能卡住 HTTP；
-        - 仍走 run_task 的原有门禁（禁发名单/静默/每日上限/目标群校验），不绕过安全；
-        - 同一个任务名重复勾选也照发（用户想连发就允许），由各任务自身 daily_max 兜底；
-        - 执行中的定时任务与本批量由 act.SEND_LOCK 串行，不会两条指令交错。
-        """
-        names = [str(x).strip() for x in (names or []) if str(x).strip()]
-        try:
-            gap = float(gap) if gap is not None else self.BATCH_GAP_SEC
-        except (TypeError, ValueError):
-            gap = self.BATCH_GAP_SEC
-        gap = max(0.0, min(gap, 60.0))
-        with self.batch_lock:
-            if self.batch["running"]:
-                return {"ok": False, "why": "上一批还在执行，请等它跑完"}
-            if not names:
-                return {"ok": False, "why": "没有勾选任何任务"}
-            state = safety.State(self.cfg)
-            unknown = [n for n in names if scheduler.find_effective(self.cfg, state, n) is None]
-            if unknown:
-                return {"ok": False, "why": "任务不存在：%s" % "、".join(unknown)}
-            self.batch.update(running=True, names=list(names), index=0,
-                              total=len(names), results=[], error=None)
-        threading.Thread(target=self._batch_worker,
-                         args=(names, execute, gap), daemon=True,
-                         name="web-batch").start()
-        scheduler.record(self.cfg, "ui", action="batch_start", detail="批量 %d 个任务，间隔 %gs" % (len(names), gap))
-        return {"ok": True, "total": len(names), "gap": gap}
-
-    def _batch_worker(self, names, execute, gap):
-        try:
-            for i, name in enumerate(names):
-                with self.batch_lock:
-                    self.batch["index"] = i + 1
-                try:
-                    out = self.run_task(name, execute)
-                    result = {"name": name, "status": (out or {}).get("status", "missing"),
-                              "why": (out or {}).get("why")}
-                except Exception as exc:
-                    result = {"name": name, "status": "error",
-                              "why": "%s: %s" % (type(exc).__name__, exc)}
-                    scheduler.record(self.cfg, "batch_error", task=name, why=str(exc))
-                with self.batch_lock:
-                    self.batch["results"].append(result)
-                scheduler.record(self.cfg, "batch_step", task=name, index=i + 1,
-                                 total=len(names), status=result["status"])
-                if i + 1 < len(names) and gap:
-                    _batch_sleep(gap)
-        finally:
-            with self.batch_lock:
-                self.batch["running"] = False
-            scheduler.record(self.cfg, "ui", action="batch_done",
-                             detail="批量结束，共 %d 个" % len(names))
-
-    # ---- 批量开关：任务表勾选后一键启用/停用 ----
-    def set_tasks_enabled(self, names, enabled):
-        state = safety.State(self.cfg)
-        changed = []
-        for raw in (names or []):
-            name = str(raw).strip()
-            if not name:
-                continue
-            state.set_task_cfg(name, {"enabled": bool(enabled)})
-            changed.append(name)
-        scheduler.record(self.cfg, "ui",
-                         action="batch_enable" if enabled else "batch_disable",
-                         detail="%s %d 个任务" % ("启用" if enabled else "停用", len(changed)))
-        return {"ok": True, "enabled": bool(enabled), "changed": changed, "count": len(changed)}
-
     # ---- 目标群白名单：网页可改，写进 .wxmacro 覆盖文件 ----
     def get_target(self):
         state = safety.State(self.cfg)
@@ -2930,8 +2766,6 @@ def make_handler(control):
                 self._json(control.get_target())
             elif self.path == "/api/update":
                 self._json(control.get_auto_update())
-            elif self.path == "/api/batch/status":
-                self._json(control.batch_status())
             elif self.path == "/api/liujie/rounds":
                 self._json(liujie_rounds_payload(control.cfg))
             elif self.path.startswith("/api/counters"):
@@ -2995,17 +2829,6 @@ def make_handler(control):
                 return
             if self.path == "/api/mission/today":
                 self._json(control.read_today())
-                return
-            if self.path == "/api/tasks/batch-run":
-                body = self._body_json()
-                self._json(control.batch_run(body.get("names"),
-                                             execute=body.get("execute", True),
-                                             gap=body.get("gap")))
-                return
-            if self.path == "/api/tasks/batch-cfg":
-                body = self._body_json()
-                self._json(control.set_tasks_enabled(body.get("names"),
-                                                     bool(body.get("enabled"))))
                 return
             # /api/tasks/<name>/cfg 与 /api/tasks/<name>/run
             if len(parts) == 4 and parts[0] == "api" and parts[1] == "tasks":
