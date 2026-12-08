@@ -2767,8 +2767,11 @@ def parse_zhaixing_tower(blob):
         out["floor"] = int(m.group(1))
     # 2026-11-30 00:14 真实回执：进场成功是「摘星楼•1层|•枉死山魈【进入战斗】…
     # 发送【摘星#技能】开战」——层数格式是「摘星楼•N层」不带「第」字。
+    # 2026-12-09 实测再补两种 OCR 形态：「摘星楼.2层」（• 被识成句点）和
+    # 「摘星楼6层」（无分隔符），此前都解析不到 floor，导致本地层数卡在旧值、
+    # 真实已爬到更高层却没同步，属性斩杀线/停层判断全错。分隔符做成可选并兼容 .
     if out["floor"] is None:
-        m2 = re.search(r"摘星楼[•·・]\s*(\d{1,2})\s*层", text)
+        m2 = re.search(r"摘星楼[•·・.]?\s*(\d{1,2})\s*层", text)
         if m2:
             out["floor"] = int(m2.group(1))
     out["died"] = any(k in text for k in ZX_TOWER_DIED)
@@ -6963,6 +6966,13 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                         floor=data.get("floor"))
     misses = 0
     steps = 0
+
+    def _skill_accept(b):
+        # 2026-12-06 实测：OCR 抖动会让上一条「今日摘星」面板混进技能回执，
+        # 其「曾阵亡/不可进下一层」不是新战报，必须排除，否则会反复回血。
+        return (not any(k in b for k in ("今日摘星", "今日挑战层数", "今日可扫最高"))
+                and any(k in b for k in ("摘星", "层", "阵亡", "气血", "轮回石")))
+
     for _ in range(max_steps):
         # 跨 03:00 的在途轮次也在下一次出手前收工，不继续发技能。
         if time.localtime().tm_hour >= daily_cutoff_hour:
@@ -6980,18 +6990,28 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         ready, cooling = _shared_skills_ready(cfg, ("e", "w", "q"), now=now)
         order = [k for k in ("e", "w", "q") if k in ready] + ["a"]
         cmds = [prefix + k for k in order]
+        # 2026-12-09 用户反馈：上层被（手动清场/上一轮残留伤害）打掉后，一轮连发
+        # 2~4 条技能会全撞「上一层已通关」拒绝。先单发一条探针技能，命中
+        # need_enter/阵亡/通关/额度不足/已结束就立刻走对应分支，不再把这一轮剩
+        # 下的技能也发出去刷屏；只有探针回执显示本层仍在战斗才发完剩余技能。
         pre = _pre_sky_block(cfg, win)
-        sends = _burst_send(cfg, win, scale, cmds)
-        blob = _collect_burst_replies(
-            cfg, win, pre, want=len(cmds),
-            accept=lambda b: (
-                # 2026-12-06 实测：OCR 抖动会让上一条「今日摘星」面板混进技能回执，
-                # 其「曾阵亡/不可进下一层」不是新战报，必须排除，否则会反复回血。
-                not any(k in b for k in ("今日摘星", "今日挑战层数", "今日可扫最高"))
-                and any(k in b for k in ("摘星", "层", "阵亡", "气血", "轮回石"))))
-        _mark_shared_skill_cd(cfg, order, now=now)
-        _apply_shared_skill_board(cfg, blob)
+        sends = _burst_send(cfg, win, scale, [cmds[0]], gap=0)
+        blob = _collect_burst_replies(cfg, win, pre, want=1, accept=_skill_accept)
         info = parse_zhaixing_tower(blob)
+        sent_keys = [order[0]]
+        floor_live = not (info["need_enter"] or info["died"] or info["cleared"]
+                          or info["no_quota"] or info["ended"])
+        if floor_live and len(cmds) > 1:
+            pre2 = _pre_sky_block(cfg, win)
+            sends2 = _burst_send(cfg, win, scale, cmds[1:])
+            blob2 = _collect_burst_replies(cfg, win, pre2, want=len(cmds) - 1,
+                                           accept=_skill_accept)
+            sends = sends + sends2
+            blob = (blob or "") + (blob2 or "")
+            info = parse_zhaixing_tower(blob)
+            sent_keys = order[:]
+        _mark_shared_skill_cd(cfg, sent_keys, now=now)
+        _apply_shared_skill_board(cfg, blob)
         steps += 1
         data["steps"] = steps
         sent = [s["command"] for s in sends if s["ok"]]
@@ -7014,10 +7034,24 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                 return finish("进第 %s 层无回复，停在上一层" % (data.get("floor") or "?"),
                               status="sent-unconfirmed")
             if ninfo["need_enter"]:
-                # 重发进入后仍提示「须先进入」→ 单纯重发解决不了，停手避免每步刷屏
-                return finish("重发「%s」后仍需先进入第 %s 层，停手待人工确认"
-                              % (next_cmd, ninfo.get("floor") or "?"),
-                              status="sent-unconfirmed")
+                # 2026-12-09：重发进入后若仍提示「上一层已通关」，说明目标层也被
+                # （手动清场/上一轮残留伤害）打掉了——不是「进不去」，而是要继续
+                # 往下一层推进。循环重发进入直到真正进场（回执不再是 need_enter），
+                # 限 5 次防异常死循环（指令格式错/账号状态异常时停手）。
+                reenter_tries = 0
+                while ninfo["need_enter"] and reenter_tries < 5:
+                    if ninfo.get("floor"):
+                        data["floor"] = ninfo["floor"]
+                    reenter_tries += 1
+                    nxt, ninfo = _enter_with_refill(next_cmd, "tower_reenter")
+                    if not nxt:
+                        return finish("连续推进时进第 %s 层无回复，停在上一层"
+                                      % (data.get("floor") or "?"),
+                                      status="sent-unconfirmed")
+                if ninfo["need_enter"]:
+                    return finish("连续重发进入 5 次仍需先进入第 %s 层，停手待人工确认"
+                                  % (ninfo.get("floor") or data.get("floor") or "?"),
+                                  status="sent-unconfirmed")
             if ninfo["died"] or ninfo["ended"] or ninfo["no_quota"]:
                 why = ("阵亡" if ninfo["died"] else
                        "摘星令不足" if ninfo["token_short"] else

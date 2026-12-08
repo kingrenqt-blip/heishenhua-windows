@@ -346,6 +346,22 @@ class TestParsers(unittest.TestCase):
             "当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开")
         self.assertTrue(done["ended"])
 
+    def test_parse_zhaixing_tower_floor_dot_and_no_separator(self):
+        # 2026-12-09 实测台账：OCR 把「摘星楼•N层」识成「摘星楼.N层」（•→句点）
+        # 或干脆丢分隔符成「摘星楼N层」，此前都解析不到 floor，导致本地层数卡在
+        # 旧值、真实已爬到更高层却没同步。三种分隔形态都要能取出层数。
+        for blob, want in [
+            ("@龙霸天摘星楼.2层|•尸骨刑天残兵【进入战斗】", 2),   # 句点分隔
+            ("@龙霸天摘星楼6层|•不周石灵巨灵【进入战斗】", 6),     # 无分隔符
+            ("@龙霸天摘星楼•4层|•玄铁镇山甲卫【进入战斗】", 4),    # 原有 • 分隔
+            ("摘星楼·3层boss", 3),                                 # 中点分隔
+        ]:
+            self.assertEqual(scheduler.parse_zhaixing_tower(blob)["floor"], want,
+                             msg=blob)
+        # 「第N层」仍优先：含「挑战第5层」时 floor=5（目标层），不被后面格式覆盖
+        self.assertEqual(scheduler.parse_zhaixing_tower(
+            "@龙霸天x上一层已通关,请先发送【进入#摘星楼】挑战第5层")["floor"], 5)
+
     def test_parse_zhaixing_progress_death(self):
         # 2026-11-27 用户要求：发「今日摘星」看今天有没有阵亡、死在哪层，
         # 死过就不能进下一层。实测回执（2026-11-26 台账原文）：
@@ -3124,6 +3140,108 @@ class TestZhaixingTokenRecoverable(unittest.TestCase):
         # 关键回归点：不写 done_day / task_halt，当天可续
         self.assertIsNone(zt.get("done_day"))
         self.assertNotIn("zhaixing_tower", self.state.data.get("task_halt") or {})
+
+
+class TestZhaixingProbeAndReenter(unittest.TestCase):
+    """2026-12-09：上层被（手动清场/上一轮残留伤害）打掉后——
+    ①先发一条探针技能，命中 need_enter 就不再连发剩余技能撞拒绝；
+    ②重发进入若目标层也已通关（再报 need_enter），继续往下推进而不是停手。"""
+
+    DAY_BLOB = ("@龙霸天今日挑战层数:3/50历史最高通关:第9层"
+                "当前进度:第3层(战斗中)轮回石额度:0/1(每层消耗10)")
+    BAG_HAS_TOKEN = "［24］摘星令（3）"
+    NEED_ENTER_4 = ("@龙霸天x上一层已通关,请先发送【进入#摘星楼】挑战第4层"
+                    "(每层须先进入再发送【摘星#技能】)")
+    NEED_ENTER_5 = ("@龙霸天x上一层已通关,请先发送【进入#摘星楼】挑战第5层"
+                    "(每层须先进入再发送【摘星#技能】)")
+    ENTER_LIVE_5 = "@龙霸天摘星楼5层|•不周石灵巨灵【进入战斗】防守方120,000/120,000"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhaixing_probe_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.cfg.raw.setdefault("zhaixing_tower", {}).update({
+            "use_token": True, "status_cmd": "背包 摘星", "step_wait_sec": 0})
+        self.state = safety.State(self.cfg)
+        self.day = time.strftime("%Y-%m-%d")
+        zt = self.state.data.setdefault("zhaixing_tower", {})
+        zt.update(day=self.day, entered_day=self.day, floor=3)
+        self.state.save()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, skill_replies, enter_replies):
+        burst_cmds = []
+        queries = []
+        skill_iter = iter(skill_replies)
+        enter_iter = iter(enter_replies)
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            queries.append(cmd)
+            if "今日摘星" in cmd:
+                return self.DAY_BLOB
+            if "背包" in cmd:
+                return self.BAG_HAS_TOKEN
+            if "进入#摘星楼" in cmd:
+                return next(enter_iter, "")
+            return ""
+
+        def fake_burst(cfg, win, scale, commands, **kw):
+            burst_cmds.append(list(commands))
+            return [{"command": c, "ok": True} for c in commands]
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               side_effect=lambda *a, **k: next(skill_iter, "")), \
+             mock.patch.object(scheduler, "_shared_skills_ready",
+                               return_value=(["e", "w"], [])), \
+             mock.patch.object(scheduler, "_mark_shared_skill_cd"), \
+             mock.patch.object(scheduler, "_apply_shared_skill_board"), \
+             mock.patch.object(scheduler, "_send_plain"), \
+             mock.patch.object(scheduler, "_stopped", return_value=False), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"), \
+             mock.patch.object(scheduler, "set_zhaixing_active"), \
+             mock.patch.object(scheduler.time, "sleep"):
+            out = scheduler._run_zhaixing_tower(
+                self.cfg, object(), 1.0, self.state, {"name": "zhaixing_tower"})
+        return out, burst_cmds, queries
+
+    def test_probe_skill_only_when_need_enter(self):
+        # 探针回执命中 need_enter：这一轮只发 1 条（探针），不再把 w/a 也发出去撞拒绝。
+        out, burst_cmds, queries = self._run(
+            [self.NEED_ENTER_4] * 100, [self.ENTER_LIVE_5])
+        self.assertTrue(burst_cmds, "技能连发未触发")
+        self.assertTrue(all(len(c) == 1 for c in burst_cmds),
+                        "need_enter 时仍连发了多条技能: %r" % burst_cmds)
+        self.assertEqual(burst_cmds[0], ["摘星#e"])
+        self.assertTrue(any("进入#摘星楼" in q for q in queries))
+        self.assertNotIn("停手待人工确认", out.get("why", ""))
+
+    def test_live_floor_still_bursts_rest(self):
+        # 回归：本层仍在战斗时探针后要把剩余技能发完（不能因探针逻辑把整轮砍成 1 条）。
+        out, burst_cmds, queries = self._run(
+            [self.ENTER_LIVE_5] * 100, [])
+        # 至少有一轮发了 >1 条（探针 + 剩余）
+        self.assertTrue(any(len(c) > 1 for c in burst_cmds),
+                        "本层存活时剩余技能未发出: %r" % burst_cmds[:3])
+
+    def test_reenter_advances_when_target_floor_also_cleared(self):
+        # 探针→need_enter(目标4)；重发进入→目标4也已通关→need_enter(目标5)；
+        # 再重发进入→真正进场5层。旧逻辑在第一次重发仍 need_enter 时直接停手。
+        out, burst_cmds, queries = self._run(
+            [self.NEED_ENTER_4] + [self.ENTER_LIVE_5] * 100,
+            [self.NEED_ENTER_5, self.ENTER_LIVE_5])
+        self.assertNotIn("停手待人工确认", out.get("why", ""))
+        enter_cmds = [q for q in queries if "进入#摘星楼" in q]
+        self.assertGreaterEqual(len(enter_cmds), 2,
+                                "目标层也已通关时没有继续推进: %r" % enter_cmds)
+        self.assertEqual(self.state.data["zhaixing_tower"].get("floor"), 5)
 
 
 class TestZhaixingAttrGate(unittest.TestCase):
