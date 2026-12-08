@@ -543,8 +543,8 @@ const CARD_GROUPS = [
    tasks:['liujie_support','liujie_record']},
   {id:'daily',    icon:'🎁', title:'签到领奖',   desc:'每日签到 · 每日领奖 · 十级奖励',
    tasks:['daily_sign','daily_rewards','daily_level10']},
-  {id:'resource', icon:'💎', title:'副本与资源', desc:'副本挂机 · 寻宝摘星 · 财富台账 · 黑市 · 灵植园 · 万灵探索',
-   tasks:['dungeon_loop','dungeon_close','spend_treasure','spend_zhaixing','zhaixing_tower','lunhui_boss','wealth_snapshot','heishi_scan','garden_care','wanling']},
+  {id:'resource', icon:'💎', title:'副本与资源', desc:'副本挂机 · 寻宝 · 轮回 · 财富台账 · 黑市 · 灵植园 · 万灵探索',
+   tasks:['dungeon_loop','dungeon_close','spend_treasure','lunhui_boss','wealth_snapshot','heishi_scan','garden_care','wanling']},
   {id:'zhenfa',   icon:'🔮', title:'阵法系统',   desc:'阵法检查 · 乾天阵材料 · 阵灵 · 一键觉醒 · 刻画 · 升级',
    tasks:['zhenfa_check','zhenfa_mats','zhenling_awaken','zhenfa_carve','zhenfa_upgrade']},
   {id:'growth',   icon:'⬆️', title:'养成升级',   desc:'一键升级 · 装备升级 · 经验卡',
@@ -646,14 +646,9 @@ function render(){
   refreshDynamic();
 }
 
-// 2026-12-09 用户：取消分组，首页每个任务一张卡。CARD_GROUPS 只用来排顺序
-// （沿用旧分组里的先后，方便老用户找），不再渲染分组卡片。
-function allTaskNames(){
-  const names = [];
-  for (const g of CARD_GROUPS) for (const n of g.tasks){ if (names.indexOf(n) < 0) names.push(n); }
-  for (const t of TASKS){ if (names.indexOf(t.name) < 0) names.push(t.name); }  // 没进任何分组的任务也不能丢
-  return names;
-}
+// 2026-12-09 用户：摘星任务从「副本与资源」里拿出来，每个任务单独一张卡；
+// 其余归属同一功能的任务仍然合并成分组卡（全部拆开太细、不好找）。
+const SOLO_TASKS = ['spend_zhaixing','zhaixing_tower'];
 function taskCardHtml(n){
   const r = rowByName(n);
   if (!r) return '';
@@ -673,14 +668,43 @@ function homeHtml(){
       <div class="hc-body"><div class="hc-title">${x.title}</div><div class="hc-desc">${x.desc}</div></div>
       <div class="hc-arrow">›</div>
     </div>`).join('');
+  const groupCards = CARD_GROUPS.map(g => {
+    const ts = g.tasks.map(n => TASKS.find(t => t.name === n)).filter(Boolean);
+    const on = ts.filter(t => t.enabled).length;
+    const due = ts.filter(t => t.due).length;
+    return `
+    <div class="home-card" onclick="switchTab('${g.id}')">
+      <div class="hc-icon">${g.icon}</div>
+      <div class="hc-body">
+        <div class="hc-title">${g.title}</div>
+        <div class="hc-desc">${g.desc}</div>
+        <div class="hc-meta">${ts.length} 项任务 · <span class="ok">${on} 启用</span>${due ? ` · <b>${due} 可发</b>` : ''}</div>
+      </div>
+      <div class="hc-arrow">›</div>
+    </div>`;
+  }).join('');
+  // 摘星任务不归任何分组：每个任务单独一张卡，直接点进该任务详情页
+  const soloCards = SOLO_TASKS.map(n => {
+    const r = rowByName(n);
+    if (!r) return '';
+    const off = r.enabled === false;
+    return `
+    <div class="home-card" onclick="switchTab('${n}')">
+      <div class="hc-icon">${n==='zhaixing_tower'?'🗼':'⭐'}</div>
+      <div class="hc-body">
+        <div class="hc-title">${esc(r.label||r.name)} <span class="${off?'bad':'ok'}">${off?'停用':'启用'}</span></div>
+        <div class="hc-desc">${esc(r.command)} · ${esc(r.plan)}</div>
+        <div class="hc-meta" id="gt-due-${n}">${r.due?'可发送':esc(r.due_why)}${r.cap?' · 上限 '+r.cap:''} · 今日 ${r.today}</div>
+      </div>
+      <div class="hc-arrow">›</div>
+    </div>`;
+  }).join('');
   return `<div class="home-head">
-    <div><h2>功能导航</h2><div class="kv dim">上面是功能页；下面每个任务一张卡（不分组），点卡片进详情：改时间点、启用开关、立即执行。</div></div>
+    <div><h2>功能导航</h2><div class="kv dim">摘星两个任务各自单独一张卡；其余任务按功能合并成分组卡，点卡片进详情。</div></div>
     <div><button onclick="onApi('/api/scheduler/start', this, '已启动：定时循环 + 秘境')">启动定时循环</button>
     <button class="stop" onclick="onApi('/api/scheduler/stop', this, '已停止：定时循环 + 秘境')">停止</button></div>
   </div>
-  <div class="home-grid">${pageCards}</div>
-  <h2 style="margin:18px 0 10px">全部任务（${TASKS.length} 个，每个一张卡）</h2>
-  <div class="group-grid">${allTaskNames().map(taskCardHtml).join('')}</div>
+  <div class="home-grid">${pageCards}${soloCards}${groupCards}</div>
   <div class="panel" style="margin-top:14px">
     <div class="kv"><b>定时循环</b> <span id="sched">—</span> · <b>今日已发</b> <span id="sentToday">—</span></div>
     <div class="kv dim">秘境任务随「启动定时循环」自动开跑，点「停止」会一起停（含正在发的指令）；停完再点启动即可恢复，不用单独去秘境页。更多批量操作与目标群设置见「总览与设置」卡片。</div>
@@ -2054,8 +2078,8 @@ async function refreshDynamic(){
     if (CUR === 'mission'){ paintMissionStats(s.stats, m); }
     if (CUR === 'stats'){ paintStatsPage(s.stats, m); }
     if (CUR === 'home' || isGroup(CUR)){
-      // 首页现在直接平铺所有任务卡，状态一样要每 2 秒刷新
-      const names = (CUR === 'home') ? allTaskNames()
+      // 首页只平铺摘星两张独立任务卡，其余在分组页里，各自刷新状态
+      const names = (CUR === 'home') ? SOLO_TASKS
                                      : (CARD_GROUPS.find(g=>g.id===CUR)||{tasks:[]}).tasks;
       for (const n of names){
         const r = rowByName(n);
