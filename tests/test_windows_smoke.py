@@ -135,7 +135,7 @@ class TestWindowsPackage(unittest.TestCase):
             "assert m.raw['skills']['free_skills'] == ['a']\n"
             "assert m.raw['worldboss']['skill_cd_sec'] == w.raw['worldboss']['skill_cd_sec']\n"
             "assert by['luandou_a']['routine'] == 'luandou'\n"
-            "assert by['luandou_a']['window'] == ['19:00-19:30']\n"
+            "assert by['luandou_a']['window'] == ['19:00-19:10']\n"
             "assert by['luandou_signup']['enabled'] is True\n"
             # 2026-11-26 摘星楼爬塔：两端一致，50 层/每层 10 点额度，爬塔压过扫荡
             "assert m.raw['zhaixing_tower'] == w.raw['zhaixing_tower']\n"

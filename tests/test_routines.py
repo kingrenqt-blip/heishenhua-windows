@@ -6672,6 +6672,91 @@ class TestLuandouPriority(unittest.TestCase):
         self.assertIsNone(scheduler._luandou_priority_block(self.cfg, self.state, "daguai"))
 
 
+class TestLuandouRestoreChat(unittest.TestCase):
+    """2026-12-09 用户：乱斗散场/窗口结束后把群从百级群切回默认群，只切一次。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ldrestore_")
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(LEVEL10_YAML)
+        self.cfg = Config.load(path)
+        self.state = safety.State(self.cfg)
+        self.day = time.strftime("%Y-%m-%d")
+        self.state.data["luandou"] = {"day": self.day}
+        self.default = "部落4~15本2群"
+        # _GROUP_STATE 是模块级共享，每个用例前清干净（假定当前在百级群）
+        scheduler._GROUP_STATE.update(name="部落常驻", silent_since=0.0)
+
+    def tearDown(self):
+        scheduler._GROUP_STATE.update(name="", silent_since=0.0)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _set_window(self, start_dt, end_dt):
+        span = "%s-%s" % (start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M"))
+        for t in self.cfg.tasks:
+            if t["name"] == "luandou_a":
+                t["window"] = [span]
+
+    def _run(self):
+        calls = []
+
+        def fake_switch(cfg, win, target):
+            calls.append(target)
+
+        with mock.patch.object(scheduler.act, "switch_chat", side_effect=fake_switch), \
+             mock.patch.object(scheduler.safety, "default_target", return_value=self.default), \
+             mock.patch.object(scheduler.safety, "verify_target",
+                               return_value={"matched": self.default, "title_text": self.default}), \
+             mock.patch.object(scheduler.capture, "capture", return_value=object()), \
+             mock.patch.object(scheduler.capture, "title_crops", return_value=[]), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"):
+            ok = scheduler._luandou_restore_chat_if_done(self.cfg, object(), self.state)
+        return ok, calls
+
+    def test_halt_triggers_restore(self):
+        self.state.data["luandou"]["halt"] = "没有进行中的乱斗"
+        ok, calls = self._run()
+        self.assertTrue(ok)
+        self.assertEqual(calls, [self.default])
+        self.assertEqual(self.state.data["luandou"].get("restored"), self.day)
+
+    def test_window_past_triggers_restore(self):
+        now = datetime.now()
+        self._set_window(now - timedelta(hours=3), now - timedelta(hours=2))
+        ok, calls = self._run()
+        self.assertTrue(ok)
+        self.assertEqual(calls, [self.default])
+
+    def test_in_window_no_restore(self):
+        now = datetime.now()
+        self._set_window(now - timedelta(hours=1), now + timedelta(hours=1))
+        ok, calls = self._run()
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+
+    def test_only_once_per_day(self):
+        self.state.data["luandou"].update(halt="已结束", restored=self.day)
+        ok, calls = self._run()
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+
+    def test_already_on_default_no_switch(self):
+        scheduler._GROUP_STATE["name"] = self.default
+        self.state.data["luandou"]["halt"] = "已结束"
+        ok, calls = self._run()
+        self.assertFalse(ok)  # 已在默认群，不再切，但会标 restored
+        self.assertEqual(calls, [])
+        self.assertEqual(self.state.data["luandou"].get("restored"), self.day)
+
+    def test_other_day_no_restore(self):
+        self.state.data["luandou"] = {"day": "1999-01-01", "halt": "已结束"}
+        ok, calls = self._run()
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+
+
 class TestLevel10AndLuandouConfig(unittest.TestCase):
     """真实 config.yaml：十级奖励 08:00 读台账，乱斗报名 13:00 且限百级群。"""
 
@@ -6697,7 +6782,8 @@ class TestLevel10AndLuandouConfig(unittest.TestCase):
 
     def test_luandou_skills_group_and_window(self):
         t = self._task("luandou_a")
-        self.assertEqual(t["window"], ["19:00-19:30"])
+        # 2026-12-09 用户：乱斗超过 19:10 就结束，窗口收窄到 19:00-19:10
+        self.assertEqual(t["window"], ["19:00-19:10"])
         self.assertEqual(scheduler._task_group(self.cfg, t)[0], ["百级群"])
 
     def test_zhengba_five_minute_rhythm(self):
