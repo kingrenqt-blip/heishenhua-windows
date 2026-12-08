@@ -2335,6 +2335,8 @@ def open_console(url):
 class Control:
     def __init__(self, cfg):
         self.cfg = cfg
+        # 新建控制台按「未停止」对待：只有点过「停止」才关闭抢前台
+        scheduler.act.set_activation_allowed(True)
         self.mission = Mission(cfg)
         self.sched_stop = threading.Event()
         self.sched_thread = None
@@ -2371,6 +2373,8 @@ class Control:
         return self.start_mission(auto=True)
 
     def start_mission(self, auto=False):
+        # 与定时循环一致：启动秘境才恢复抢前台（自动带起时启动入口已恢复过）
+        scheduler.act.set_activation_allowed(True)
         # 可与定时循环并行（act.SEND_LOCK 串行「发指令+读回复」事务）
         ok = self.mission.start()
         if auto:
@@ -2384,6 +2388,9 @@ class Control:
         # 2026-11-23 用户：「停止按钮不起作用」。旧版把 mission.stop() 丢进后台线程
         # 就返回 —— 页面立刻翻成「已停止」，线程却还在「发指令+读回复」里继续操作
         # 微信。改成同步等它退场（Mission.stop 内部最多 8 秒），页面状态和实际一致。
+        # 2026-12-08：定时循环没在跑时，停秘境就等于全部停了，也不再抢前台。
+        if not (self.sched_thread and self.sched_thread.is_alive()):
+            scheduler.act.set_activation_allowed(False)
         done = self.mission.stop()
         detail = "停止秘境任务" if done else "停止秘境任务（当前动作收尾中）"
         scheduler.record(self.cfg, "ui", action="mission", detail=detail)
@@ -2408,7 +2415,20 @@ class Control:
             self.mission.cfg = fresh
         return True
 
+    def _bring_wechat_front(self):
+        """点「启动」时把微信切回前台（停止后默认不再自动抢前台）。
+        失败只记台账，不影响启动。"""
+        try:
+            ok, msg = scheduler.capture.reveal_window(
+                scheduler.capture.owner_aliases(self.cfg))
+        except Exception as exc:
+            ok, msg = False, str(exc)
+        scheduler.record(self.cfg, "ui", action="wechat_front",
+                         ok=bool(ok), detail=msg)
+
     def start_scheduler(self):
+        # 2026-12-08 用户：只有点「启动」才重新允许把微信切回前台。
+        scheduler.act.set_activation_allowed(True)
         with self.sched_lock:
             if self.sched_thread and self.sched_thread.is_alive():
                 # 用户「停止→马上启动」：旧循环还没退场，撤销停止标志让它继续跑，
@@ -2450,6 +2470,11 @@ class Control:
         一起起、一起停。follow_scheduler=false 时仍只停调度（旧行为）。
         「停止→立刻启动」的竞态已由 Mission.start 的退场等待解决。
         """
+        # 2026-12-08 用户：停止后不要再把微信切回前台（在途的技能连发/收尾也
+        # 不许抢前台）；只有点「启动」才恢复。手动执行任务仍临时放行。
+        # follow_scheduler=false 时秘境还在跑，仍要抢前台，不能一起关掉。
+        if self.mission_follows_scheduler() or not self.mission.snapshot().get("running"):
+            scheduler.act.set_activation_allowed(False)
         # 先落磁盘广播，再置本进程 Event：其它实例/已派发的后台线程也会读到，
         # 旧版只置内存 Event，请求落到哪个进程就只停哪个进程（两端都点了没用）。
         sig = scheduler.request_global_stop(self.cfg, by="webui")
@@ -2649,7 +2674,13 @@ class Control:
     def _mission_query(self, fn, label):
         if not self.mission.snapshot().get("running"):
             return {"ok": False, "why": "秘境没在跑（发送要落在秘境线程），先点「重启秘境」"}
-        threading.Thread(target=fn, daemon=True).start()
+
+        def _run():
+            # 手动查询是用户明确点的：临时放行抢前台，查完恢复停止后的开关
+            with scheduler.act.activation_allowed_for_action():
+                fn()
+
+        threading.Thread(target=_run, daemon=True).start()
         return {"ok": True, "started": True, "cmd": label}
 
     def run_task(self, name, execute):
@@ -2657,7 +2688,9 @@ class Control:
         task = scheduler.find_effective(self.cfg, state, name)
         if task is None:
             return None
-        out = scheduler.execute_task(self.cfg, state, task, execute, reason="manual-web")
+        # 手动执行单个任务是用户明确点的：临时放行抢前台（自动任务停止后仍不抢）
+        with scheduler.act.activation_allowed_for_action():
+            out = scheduler.execute_task(self.cfg, state, task, execute, reason="manual-web")
         scheduler.record(self.cfg, "ui", action="run",
                          detail="手动执行 %s：%s" % (name, out.get("status")))
         return out
@@ -2879,6 +2912,10 @@ def make_handler(control):
             parts = [p for p in self.path.split("/") if p]
             if self.path in routes:
                 out = routes[self.path]()
+                # 2026-12-08 用户：只有点「启动」才把微信切回前台；点「停止」后
+                # 在途的连发/收尾也不再抢前台（act.activation_allowed 闸门）。
+                if self.path in ("/api/scheduler/start", "/api/mission/start") and out:
+                    control._bring_wechat_front()
                 # 停止类接口返回 {ok, running, mission_stopped}：页面据 running
                 # 判断是否真的停了（旧版只回 ok，前端看不到真实状态）
                 payload = {"ok": bool(out)}

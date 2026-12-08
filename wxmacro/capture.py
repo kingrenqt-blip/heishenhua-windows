@@ -99,6 +99,16 @@ def _foreground_pid():
     return int(pid.value)
 
 
+def _activation_allowed():
+    """控制台点过「停止」后不再抢前台；这里惰性引用 act，避免循环导入。"""
+    try:
+        from . import act
+
+        return act.activation_allowed()
+    except Exception:
+        return True
+
+
 def ensure_frontmost(win, tries=2):
     """尽力把微信置到前台，返回 (是否成功, 说明)。
 
@@ -112,6 +122,8 @@ def ensure_frontmost(win, tries=2):
     仍失败也不抛异常（由 capture() 尽力截图 + 会话校验兜底），绝不能带走调度。
     Mac 版按窗口 ID 抓图不受遮挡影响，所以这段只放在 Windows 平台模块里。
     """
+    if not _activation_allowed():
+        return False, "控制台已停止：不把微信置前"
     _ensure_dpi()
     u = _user32()
     try:
@@ -422,6 +434,8 @@ def reveal_window(aliases):
     2026-12-07 用户要求：微信最小化时机器人要自己切回来，不要干等。
     调度在 find_window 失败时先调本函数快速还原，再退回 restore_via_dock。
     """
+    if not _activation_allowed():
+        return False, "控制台已停止：不把微信切回前台"
     info = _matches(_query(include_minimized=True), aliases)
     target = next((w for w in info if w.title), None) or (info[0] if info else None)
     if target is None:
@@ -441,6 +455,8 @@ def reveal_window(aliases):
 
 def restore_via_dock(aliases):
     """Windows 版：还原最小化的微信窗口（保留 Mac 版同名接口）。"""
+    if not _activation_allowed():
+        return False, "控制台已停止：不把微信切回前台"
     info = _matches(_query(include_minimized=True), aliases)
     target = next((w for w in info if w.title), None) or (info[0] if info else None)
     if target is None:

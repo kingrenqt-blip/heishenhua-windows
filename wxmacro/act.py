@@ -8,6 +8,8 @@ composer_blob → _outgoing_blob 的全部业务逻辑原样复用。差异：
 """
 import atexit
 import collections
+import contextlib
+import contextvars
 import ctypes
 import os
 import re
@@ -418,8 +420,41 @@ def press_return():
     key(KEY_RETURN)
 
 
+# ---- 控制台启停与抢前台开关 --------------------------------------------------
+# 2026-12-08 用户：控制台点「停止」后不要再把微信切回前台——停止时还有在途的
+# 技能连发/收尾动作，一抢前台就把用户正在用的窗口顶掉；只有点「启动」才恢复。
+# 手动执行任务由 webui 用 activation_allowed_for_action 临时放行。
+_ACTIVATION_DEFAULT = {"allowed": True}
+_activation_ctx = contextvars.ContextVar("act_activation", default=None)
+
+
+def set_activation_allowed(allowed):
+    """全局开关：控制台停止置 False，启动置 True。"""
+    _ACTIVATION_DEFAULT["allowed"] = bool(allowed)
+
+
+def activation_allowed():
+    """当前线程是否允许把微信抢到前台（线程内临时放行优先）。"""
+    local = _activation_ctx.get()
+    if local is not None:
+        return bool(local)
+    return bool(_ACTIVATION_DEFAULT["allowed"])
+
+
+@contextlib.contextmanager
+def activation_allowed_for_action():
+    """手动执行任务时临时允许抢前台，结束后恢复停止前的开关。"""
+    token = _activation_ctx.set(True)
+    try:
+        yield
+    finally:
+        _activation_ctx.reset(token)
+
+
 def focus_app(pid):
     """Windows 版按 pid 找到顶层窗口并激活（保留 Mac 版同名接口）。"""
+    if not activation_allowed():
+        return False
     try:
         from . import capture
 
@@ -474,6 +509,8 @@ def ensure_frontmost(win, tries=2):
     Windows 前台锁定下照样抢不到焦点，每次发送都在 focus_and_type 里 ActError。
     这里统一委托给 capture 的强置前实现；保留旧路径仅作异常兜底。
     """
+    if not activation_allowed():
+        return False
     try:
         from . import capture
 
@@ -1011,6 +1048,8 @@ def focus_and_type(cfg, win, scale, text, raise_app=True):
     from . import ocr
     from .capture import rect_from_region, size_of
 
+    if not activation_allowed():
+        raise ActError("控制台已停止：不再把微信切到前台")
     if not ax_trusted():
         raise ActError(
             "「%s」没有辅助功能权限，点击/键盘事件发不出去："
