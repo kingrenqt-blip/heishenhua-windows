@@ -783,6 +783,8 @@ tasks:
     ignore_quiet: true
     record_reply: true
     reply_wait_sec: 8
+    reply_retry: 2
+    reply_retry_gap_sec: 20
     parse_reply: wealth
     log_to: wealth
   # 每日白拿（不花钻石/轮回石）：签到、一键日领（月令/境界/称号宝石——称号奖励已含在内，无需单发）、每满10级奖励

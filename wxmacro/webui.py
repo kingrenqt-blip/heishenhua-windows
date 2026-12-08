@@ -715,11 +715,13 @@ function overviewHtml(){
    <button class="stop" onclick="onApi('/api/scheduler/stop', this, '已停止：定时循环 + 秘境')">停止定时循环</button>
   </div>
   <div class="kv dim">秘境任务随「启动定时循环」自动开跑，无需单独启动；今日已跑完停机后不会反复拉起。点「停止定时循环」会同时停秘境（等当前动作收尾后才返回，按钮会短暂显示「停止中…」）。只想保留秘境：停完再去秘境页点「重启秘境」。</div>
-  <div class="panel" style="margin-top:10px">
+  <div class="panel" style="margin-top:10px;max-width:none">
    <h2>各微信号今日次数（共享库）</h2>
    <div class="kv dim">每台按配置的<b>微信号昵称</b>把当日所有「有上限」的次数（打怪 / 合欢 / 世界boss召唤 / 摘星兑换 / 乱斗 / 西行 / 飞升 / 九州等）写进 <b>game.task_counter</b>，这里合并显示（次数 / 上限）。列随实际上报的计数自动增减；更新时间一直在动说明那个号还在跑。</div>
+   <div style="overflow-x:auto">
    <table class="stat-table"><thead><tr><th>微信号</th><th class="nw">更新时间</th></tr></thead>
     <tbody id="cnt-body"><tr><td colspan="4" class="dim">加载中…</td></tr></tbody></table>
+   </div>
    <div class="kv dim" id="cnt-note"></div>
   </div>
   <div class="panel" style="margin-top:10px">

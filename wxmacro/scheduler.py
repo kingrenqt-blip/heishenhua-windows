@@ -8284,31 +8284,55 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
         reply = None
         if task.get("record_reply"):
             wait = float(task.get("reply_wait_sec", 8))
-            time.sleep(wait)
-            blob = " ".join(
-                ocr.normalize(l.text)
-                for l in ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
-            )
-            shot = snapshot(cfg, win, "reply-" + name)
-            reply = {"blob": blob, "winner_hint": parse_winner_hint(blob), "shot": shot}
+            # 2026-12-08：群刷屏会把「财富」这类面板回执顶掉，单次读不到就丢一整小时
+            # 的快照（金币收支小时表出现空档）。配置 reply_retry 后，解析不出关键
+            # 字段时重发再读；未配置时保持原来的单次行为。
+            retries = max(0, int(task.get("reply_retry") or 0))
+            gap = float(task.get("reply_retry_gap_sec", 20))
             parser = REPLY_PARSERS.get(task.get("parse_reply") or "")
-            if parser:
-                reply["parsed"] = parser(blob)
-            record(cfg, "reply", task=name, **reply)
-            # 邪族这类世界 boss：回复说「已结束」就今天停机，别继续发到窗口末尾
-            halted = apply_reply_halt(cfg, state, task, blob, now)
-            if halted:
-                reply["halted"] = halted
-            if task.get("log_to") == "liujie":
-                # 每场榜单都存档：写 liujie_last、判输赢、三档阶梯、记台账。
-                # 和「被动收集别人发的榜单」共用 archive_liujie_board，口径一致。
-                arch = archive_liujie_board(cfg, state, task, blob, shot, now,
-                                            winner_hint=reply["winner_hint"], command=text,
-                                            source="reply")
-                reply["archived"] = arch
-            elif task.get("log_to"):
-                record_ledger(cfg, task["log_to"], event="reply", task=name, command=text,
-                              blob=blob, parsed=reply.get("parsed"), shot=shot)
+            for attempt in range(retries + 1):
+                if attempt:
+                    time.sleep(gap)
+                    try:
+                        typed = act.type_into_composer(cfg, win, scale, text)
+                        result = act.confirm_sent(cfg, win, scale, text)
+                        record(cfg, "sent", task=name, command=text,
+                               verified=typed["verified"], confirm=result, retry=attempt)
+                    except act.ActError as exc:
+                        record(cfg, "act_failed", task=name, reason=str(exc), retry=attempt)
+                        break
+                time.sleep(wait)
+                blob = " ".join(
+                    ocr.normalize(l.text)
+                    for l in ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+                )
+                shot = snapshot(cfg, win, "reply-" + name)
+                reply = {"blob": blob, "winner_hint": parse_winner_hint(blob), "shot": shot,
+                         "attempt": attempt}
+                if parser:
+                    reply["parsed"] = parser(blob)
+                record(cfg, "reply", task=name, **reply)
+                # 邪族这类世界 boss：回复说「已结束」就今天停机，别继续发到窗口末尾
+                halted = apply_reply_halt(cfg, state, task, blob, now)
+                if halted:
+                    reply["halted"] = halted
+                if task.get("log_to") == "liujie":
+                    # 每场榜单都存档：写 liujie_last、判输赢、三档阶梯、记台账。
+                    # 和「被动收集别人发的榜单」共用 archive_liujie_board，口径一致。
+                    arch = archive_liujie_board(cfg, state, task, blob, shot, now,
+                                                winner_hint=reply["winner_hint"], command=text,
+                                                source="reply")
+                    reply["archived"] = arch
+                elif task.get("log_to"):
+                    record_ledger(cfg, task["log_to"], event="reply", task=name, command=text,
+                                  blob=blob, parsed=reply.get("parsed"), shot=shot)
+                parsed_now = reply.get("parsed")
+                got_data = bool(parsed_now) and (
+                    not isinstance(parsed_now, dict)
+                    or any(bool(v) or isinstance(v, (int, float)) for v in parsed_now.values())
+                )
+                if halted or not parser or got_data:
+                    break
 
     parsed = (reply or {}).get("parsed")
     reply_confirmed = bool(parsed) and (
