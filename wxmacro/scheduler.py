@@ -6043,6 +6043,60 @@ def _luandou_priority_block(cfg, state, name):
     return None
 
 
+def _luandou_restore_chat_if_done(cfg, win, state):
+    """乱斗散场/窗口结束后，把群从百级群切回默认群（用户 2026-12-09）。
+
+    乱斗任务锁百级群（group=部落常驻）；散场后默认白名单里也含「部落常驻」，
+    后续任务的 _ensure_chat 校验会命中、不再切走，群整夜卡在百级群。这里在
+    「今天乱斗已结束」（routine 写了 halt，或当前时间已过 luandou_a 窗口最晚
+    结束时刻）时主动切回 default_target；只切一次（state.luandou.restored
+    记当天日期），成败都不每 tick 重试。当前已是默认群就直接标 restored 跳过。
+    只在乱斗今天真正跑过（state.luandou.day==今天）才生效，没打的日子不动群。
+    """
+    if state is None:
+        return False
+    day = time.strftime("%Y-%m-%d")
+    d = state.data.get("luandou") or {}
+    if d.get("day") != day or d.get("restored") == day:
+        return False
+    done = bool(d.get("halt"))
+    if not done:
+        task = next((t for t in cfg.tasks if t.get("name") == "luandou_a"), None)
+        windows = (task or {}).get("window") or []
+        now = datetime.now()
+        last_end = None
+        for w in windows:
+            try:
+                _s, e = str(w).split("-", 1)
+                eh, em = (int(x) for x in e.split(":"))
+            except Exception:
+                continue
+            end_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+            if last_end is None or end_dt > last_end:
+                last_end = end_dt
+        if last_end is None or now < last_end:
+            return False
+    target = safety.default_target(cfg)
+    cur = _GROUP_STATE.get("name") or ""
+    if not target or (cur and target in cur):
+        d["restored"] = day
+        state.save()
+        return False
+    try:
+        act.switch_chat(cfg, win, target)
+        info = safety.verify_target(cfg, capture.title_crops(capture.capture(win), cfg),
+                                    needles=[target])
+        _GROUP_STATE.update(name=info.get("matched") or target, silent_since=time.time())
+        ok, why = True, ""
+    except Exception as exc:
+        ok, why = False, str(exc)[:160]
+    d["restored"] = day
+    state.save()
+    record(cfg, "luandou", action="restore_chat", ok=ok, to=target, why=why)
+    record_ledger(cfg, "luandou", event="restore_chat", ok=ok, to=target, why=why)
+    return ok
+
+
 def _run_luandou(cfg, win, scale, state):
     """乱斗：19:00 开打，冷却好的技能连发（乱斗#a/q/w/e），散场立即停机。
 
@@ -6060,7 +6114,8 @@ def _run_luandou(cfg, win, scale, state):
     day = time.strftime("%Y-%m-%d")
     data = state.data.setdefault("luandou", {})
     if data.get("day") != day:
-        data.update(day=day, halt=None, rounds=0, last=None)
+        data.update(day=day, halt=None, rounds=0, last=None,
+                    probe_passed=False, probe_at=0)
         state.save()
     if data.get("halt"):
         return {"status": "skipped", "why": "今日乱斗已停：%s" % data["halt"]}
@@ -6110,6 +6165,11 @@ def _run_luandou(cfg, win, scale, state):
             record_ledger(cfg, "luandou", event="halt", why=why_txt,
                           cmds=["乱斗#%s" % s for s in first],
                           reply=(blob or "")[:200])
+            # 散场立即切回默认群，不让百级群占着后续任务（用户 2026-12-09）
+            try:
+                _luandou_restore_chat_if_done(cfg, win, state)
+            except Exception:
+                pass
             return {"status": "halted", "fired": fired,
                     "why": "回复「%s」，今日乱斗停止（散场/未报名/已淘汰）" % why_txt}
         rest = ready[1:]
@@ -6135,6 +6195,11 @@ def _run_luandou(cfg, win, scale, state):
                fired=fired, reply=blob[:200])
         record_ledger(cfg, "luandou", event="halt", why=hit.group(1),
                       cmds=cmds, reply=blob[:200])
+        # 散场立即切回默认群，不让百级群占着后续任务（用户 2026-12-09）
+        try:
+            _luandou_restore_chat_if_done(cfg, win, state)
+        except Exception:
+            pass
         return {"status": "halted", "fired": fired,
                 "why": "回复「%s」，今日乱斗停止（散场/未报名/已淘汰）" % hit.group(1)}
 
@@ -8448,6 +8513,11 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                 state.refresh_task_cfg()
                 win = capture.find_window(cfg)
                 img = capture.capture(win)
+                # 乱斗散场/窗口结束后切回默认群（用户 2026-12-09）；失败不阻塞主循环
+                try:
+                    _luandou_restore_chat_if_done(cfg, win, state)
+                except Exception:
+                    pass
                 if state.data.pop("sched_error", None) is not None:
                     state.save()
                 fp = safety.fingerprint(ocr.recognize(capture.crop_ratio(img, cfg.region("messages"))))
