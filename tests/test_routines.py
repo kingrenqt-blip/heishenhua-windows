@@ -87,6 +87,11 @@ ZHENFA_BLOB = (
 )
 ZHENFA_UNCARVED_BLOB = ZHENFA_BLOB.replace("项链：精卫衔石链 艮•1级",
                                             "项链：精卫衔石链 乾 未刻画")
+# 2026-12-09 用户：先刻武器（面板第 1 件），刻完再查「我的阵法」才提示其他装备卦位
+ZHENFA_WEAPON_UNCARVED_BLOB = (
+    ZHENFA_BLOB.replace("武器：刑天断首刃 乾•1级", "武器：刑天断首刃 乾 未刻画")
+               .replace("项链：精卫衔石链 艮•1级", "项链：精卫衔石链 艮 未刻画")
+)
 ZHENFA_CARVE_HINT = "❌ 【精卫衔石链】尚未刻画，请先【刻画#7#乾】"
 QIANTIAN_BLOB = (
     "乾天阵．乾天界主 基础： 百炼玄铁 ×54 天金砂 ×92 乾纹石 x286 稀有： "
@@ -3891,6 +3896,19 @@ class TestZhenfaCarveRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "sent")
         self.assertTrue(out["auto_disabled"])
         self.assertEqual(queries, ["我的阵法", "刻画#7#乾", "我的阵法"])
+        self.assertTrue(self._disabled())
+
+    def test_carves_weapon_first_then_requeries(self):
+        """用户 2026-12-09：先刻武器，刻完重查「我的阵法」再刻其他装备。"""
+        out, queries = self._run([], reply_for={
+            "我的阵法": [ZHENFA_WEAPON_UNCARVED_BLOB, ZHENFA_UNCARVED_BLOB, ZHENFA_BLOB],
+            "刻画#1#乾": "刻画成功",
+            "刻画#7#乾": "刻画成功",
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(out["auto_disabled"])
+        self.assertEqual(queries, ["我的阵法", "刻画#1#乾", "我的阵法",
+                                   "刻画#7#乾", "我的阵法"])
         self.assertTrue(self._disabled())
 
     def test_unreadable_panel_does_not_disable(self):

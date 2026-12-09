@@ -4773,7 +4773,10 @@ def _run_zhenfa_carve(cfg, win, scale, state, task):
     """阵法刻画独立开关（用户 2026-12-06）：控制台启用后查「我的阵法」，把所有
     未刻画的槽位逐个「刻画#N#卦位」；全部刻画完成后自动把本任务开关关掉
     （task_cfg enabled=False），避免一直空发。面板读不出 / 仍有未刻画（缺材料等）
-    时不关，下一轮 interval 到点再试。与 zhenfa_upgrade 升级前补刻相互独立。"""
+    时不关，下一轮 interval 到点再试。与 zhenfa_upgrade 升级前补刻相互独立。
+
+    2026-12-09 用户：面板第 1 件固定是武器，先刻武器；刻完武器再发一次「我的阵法」，
+    游戏这时才会提示其余装备要刻什么卦位，按提示继续刻其他装备。"""
     if state is None:
         return {"status": "failed", "why": "缺状态"}
     name = (task or {}).get("name") or "zhenfa_carve"
@@ -4786,29 +4789,64 @@ def _run_zhenfa_carve(cfg, win, scale, state, task):
                 and isinstance(p.get("slot"), int) and 1 <= p["slot"] <= 10
                 and p.get("mark") in ZHENFA_MARKS]
 
+    def hinted(blob):
+        """回执里游戏直接给出的补刻指令（刻画#N#X），用于武器刻完后的其他装备。"""
+        out = []
+        for slot, mark in re.findall(
+                r"刻画#(\d{1,2})#(%s)" % _ZHENFA_MARK_RE, (blob or "").replace(" ", "")):
+            slot = int(slot)
+            if 1 <= slot <= 10:
+                out.append({"slot": slot, "mark": mark})
+        return out
+
+    def pending(blob):
+        """待刻清单：按槽位排序；游戏明确提示的卦位覆盖面板同槽位的卦位。"""
+        todo = {}
+        for p in uncarved(blob):
+            todo[p["slot"]] = {"slot": p["slot"], "mark": p["mark"], "name": p.get("name")}
+        for p in hinted(blob):
+            todo[p["slot"]] = dict(todo.get(p["slot"]) or {}, **p)
+        return [todo[s] for s in sorted(todo)]
+
+    items = []
+
+    def carve_one(p):
+        cmd = "刻画#%d#%s" % (p["slot"], p["mark"])
+        reply = _query_reply(cfg, win, scale, cmd, accept=carve_accept,
+                             timeout=20, changed=False)
+        items.append({"slot": p["slot"], "mark": p["mark"], "name": p.get("name"),
+                      "reply": (reply or "")[:160], "ok": bool(reply)})
+
     panel = _query_reply(cfg, win, scale, "我的阵法", accept=panel_accept,
                          timeout=20, changed=False)
     pieces = parse_zhenfa(panel).get("pieces") or []
     if not pieces:
         # 面板读不出绝不关开关：防止 OCR 抖动把「还没刻完」误判成「全部刻完」。
         return {"status": "failed", "why": "我的阵法面板读不出，不刻画（防误判自动关闭）"}
-    todo = uncarved(panel)
+    todo = pending(panel)
     if not todo:
         state.set_task_cfg(name, {"enabled": False})
         record_ledger(cfg, "zhenfa", event="carve", action="auto_disable",
                       why="全部已刻画", panel=(panel or "")[:160])
         return {"status": "skipped", "why": "全部已刻画，已自动关闭刻画开关"}
-    items = []
-    for p in todo:
-        cmd = "刻画#%d#%s" % (p["slot"], p["mark"])
-        reply = _query_reply(cfg, win, scale, cmd, accept=carve_accept,
+    weapon = next((p for p in todo if p["slot"] == 1), None)
+    if weapon is not None:
+        carve_one(weapon)
+        # 武器刻完重查面板：其余装备的卦位提示此时才出现。
+        panel = _query_reply(cfg, win, scale, "我的阵法", accept=panel_accept,
                              timeout=20, changed=False)
-        items.append({"slot": p["slot"], "mark": p["mark"], "name": p.get("name"),
-                      "reply": (reply or "")[:160], "ok": bool(reply)})
+        if parse_zhenfa(panel).get("pieces"):
+            rest = [p for p in pending(panel) if p["slot"] != 1]
+        else:
+            rest = [p for p in todo if p["slot"] != 1]
+    else:
+        rest = todo
+    for p in rest:
+        carve_one(p)
     # 复查询确认是否刻画完成：完成才关开关；缺材料等没完成就下一轮 interval 继续。
     panel2 = _query_reply(cfg, win, scale, "我的阵法", accept=panel_accept,
                           timeout=20, changed=False)
-    done = bool(parse_zhenfa(panel2).get("pieces")) and not uncarved(panel2)
+    done = bool(parse_zhenfa(panel2).get("pieces")) and not pending(panel2)
     if done:
         state.set_task_cfg(name, {"enabled": False})
     record_ledger(cfg, "zhenfa", event="carve", items=items, auto_disabled=done,
