@@ -532,14 +532,17 @@ const HOME_PAGES = [
   {id:'overview',  icon:'⚙️', title:'总览与设置', desc:'定时循环 · 批量操作 · 目标群校验'}
 ];
 const CARD_GROUPS = [
-  {id:'combat',   icon:'⚔️', title:'战斗挑战',   desc:'世界boss · 打怪 · 合欢魔主 · 进度探测 · 争霸 · 乱斗',
-   tasks:['worldboss_loop','daguai','hehuan_mozhu','progress_probe','zhengba_a','luandou_signup','luandou_a']},
-  {id:'liujie2',  icon:'🤝', title:'六界应援',   desc:'实时榜选阵营 · 榜单记录',
-   tasks:['liujie_support','liujie_record']},
+  // 2026-12-09 用户：按玩法归类，争霸、副本、世界boss、资源分别入口。
+  {id:'zhengba',  icon:'🏆', title:'争霸任务',   desc:'争霸交战 · 六界应援 · 六界榜单 · 乱斗报名与四技能',
+   tasks:['zhengba_a','liujie_support','liujie_record','luandou_signup','luandou_a']},
+  {id:'dungeon',  icon:'🗝️', title:'副本任务',   desc:'双修/副本轮换 · 副本收尾 · 打怪 · 合欢魔主 · 进度探测',
+   tasks:['dungeon_loop','dungeon_close','daguai','hehuan_mozhu','progress_probe']},
+  {id:'worldboss',icon:'⚔️', title:'世界Boss',  desc:'世界boss循环',
+   tasks:['worldboss_loop']},
   {id:'daily',    icon:'🎁', title:'签到领奖',   desc:'每日签到 · 每日领奖 · 十级奖励',
    tasks:['daily_sign','daily_rewards','daily_level10']},
-  {id:'resource', icon:'💎', title:'副本与资源', desc:'副本挂机 · 寻宝 · 轮回 · 财富台账 · 黑市 · 灵植园 · 万灵探索',
-   tasks:['dungeon_loop','dungeon_close','spend_treasure','lunhui_boss','wealth_snapshot','heishi_scan','garden_care','wanling']},
+  {id:'resource', icon:'💎', title:'资源任务',   desc:'寻宝 · 轮回 · 财富台账 · 黑市 · 灵植园 · 万灵探索',
+   tasks:['spend_treasure','lunhui_boss','wealth_snapshot','heishi_scan','garden_care','wanling']},
   {id:'zhenfa',   icon:'🔮', title:'阵法系统',   desc:'阵法检查 · 乾天阵材料 · 阵灵 · 一键觉醒 · 刻画 · 升级',
    tasks:['zhenfa_check','zhenfa_mats','zhenling_awaken','zhenfa_carve','zhenfa_upgrade']},
   {id:'growth',   icon:'⬆️', title:'养成升级',   desc:'一键升级 · 装备升级 · 经验卡',
