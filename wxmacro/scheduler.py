@@ -7457,6 +7457,13 @@ def _run_lunhui_boss(cfg, win, scale, state, task=None):
 # 【boss#a】普攻 【boss#q/w/e】技能 【逃跑】」）和世界boss 是同一组 boss#a/q/w/e
 # 技能、共用一份冷却池。用户 2026-11-27：发完「打怪」必须接着发技能把怪打掉，
 # 不能像以前只发一条召唤就结束（08:01 召唤出龙骨守卫后 3 分钟没发技能，怪一直挂着）。
+def _is_daguai_exhausted(blob):
+    """游戏回执「今日打怪次数已达上限」→ 打怪当天已满额。"""
+    compact = ocr.normalize(blob or "").replace(" ", "")
+    return "打怪" in compact and any(k in compact
+                                     for k in ("已达上限", "次数已用", "次数用尽", "已用完"))
+
+
 def _is_daguai_summon_reply(blob):
     """打怪召唤成功的回复：出现怪物档案/普攻提示/boss#a。"""
     if not blob:
@@ -7466,12 +7473,13 @@ def _is_daguai_summon_reply(blob):
 
 
 def _is_daguai_summon_result(blob):
-    """打怪召唤只收怪物档案/副本拒回，排除采集与世界 BOSS 消息。"""
+    """打怪召唤只收怪物档案/副本拒回/已达上限，排除采集与世界 BOSS 消息。"""
     compact = ocr.normalize(blob or "")
     if parse_boss_not_in_group(compact) or any(k in compact for k in WORLDBOSS_REPLY_HINTS):
         return False
     return (any(k in compact for k in ("怪物档案", "凶兽", "拦住了你的去路", "已有怪"))
-            or ("请先发送" in compact and "副本" in compact))
+            or ("请先发送" in compact and "副本" in compact)
+            or _is_daguai_exhausted(blob))
 
 
 def _is_daguai_attack_reply(blob):
@@ -7632,6 +7640,17 @@ def _run_daguai(cfg, win, scale, state, task=None):
         summoned = _is_daguai_summon_reply(blob)
         record(cfg, "daguai_summon", ok=bool(summon.get("ok")), summoned=summoned,
                raw=(blob or "")[:200])
+        # 游戏回执「今日打怪次数已达上限」→ 打怪当天已满额。旧逻辑只认
+        # 「今日打怪 X/8」，读不到就继续空召唤，副本永远收不了尾
+        # （用户 2026-12-10 打怪 4 小时做不完，实际游戏侧已达上限 8 次）。
+        if _is_daguai_exhausted(blob):
+            cap = int((task or {}).get("daily_max") or 8)
+            state.data["daguai_game"] = {"date": day, "count": cap, "cap": cap}
+            state.save()
+            record(cfg, "daguai_exhausted", cap=cap, raw=(blob or "")[:200])
+            return {"status": "skipped", "command": "打怪", "summoned": False,
+                    "skills": [],
+                    "why": "游戏回执今日打怪已达上限，校准 %d/%d 满，当天停止" % (cap, cap)}
         # 角色根本不在打怪副本：这条打怪必然无效，返回 skipped 不计入 daily_max
         # （用户 2026-11-29：早上 8 次全被拦回却把配额烧满，游戏侧额度没用）。
         if "请先发送" in (blob or "") and "副本" in (blob or ""):

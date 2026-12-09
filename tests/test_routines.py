@@ -2647,6 +2647,15 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         self.assertIn("已满", out2["why"])
         self.assertEqual(self.plains, [])
 
+    def test_game_reply_reaches_limit_calibrates_full(self):
+        # 游戏回执「今日打怪次数已达上限（8次）」→ 识别满额信号，当天停止空召唤
+        out = self._run(summon_blob="今日打怪次数已达上限（8次），请明日0点后再来")
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("已达上限", out["why"])
+        self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
+        self.assertEqual(self.bursts, [])  # 满额不再连发技能空打
+        self.assertEqual(scheduler._daguai_game_progress(self.state, time.time()), (8, 8))
+
     def test_pre_cmds_configurable(self):
         # 命令可被任务级配置覆盖；enter_cmd 写死（无 {layer}）按原文发，不查角色
         task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
