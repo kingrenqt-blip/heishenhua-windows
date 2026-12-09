@@ -421,3 +421,41 @@ def wealth_hourly_stats(state_dir, hours=24):
                 "gross_hours": eta_gross, "net_hours": eta_net},
         "recent": recent,
     }
+
+
+# ---------------------------------------------------------------- 金币商店购买
+
+def goldshop_stats(state_dir, day=None, limit=30):
+    """金币商店购买台账：每次「金币购买#N / 购买灵植#…」成功记一笔。
+
+    goldshop.jsonl 一行一次购买：
+      {"ts","event":"buy","item":"秘境通行令","qty":1,"gold":10000000,"cmd":"金币购买#33"}
+    gold 为 None 表示该笔金币金额未知（如灵植种子价格不固定），合计时不计入。
+    """
+    today = day or time.strftime("%Y-%m-%d")
+    rows = []
+    for row in _iter_rows(os.path.join(state_dir, "goldshop.jsonl")):
+        if row.get("event") != "buy":
+            continue
+        g = row.get("gold")
+        rows.append({
+            "day": _day_of(row), "ts": row.get("ts"),
+            "item": row.get("item") or "物品",
+            "qty": _int(row.get("qty")) or 1,
+            "gold": _int(g) if g is not None else None,
+            "cmd": row.get("cmd"),
+        })
+
+    def _sum(rs):
+        return sum(r["gold"] for r in rs if r["gold"] is not None)
+
+    todays = [r for r in rows if r["day"] == today]
+    return {
+        "day": today,
+        "has_data": bool(rows),
+        "count_today": len(todays),
+        "count_total": len(rows),
+        "gold_today": _sum(todays),
+        "gold_total": _sum(rows),
+        "purchases": list(reversed(rows))[:limit],
+    }

@@ -4676,6 +4676,10 @@ def _garden_buy_seed(cfg, win, scale, plant, tier, qty, executed, steps):
     executed.add(cmd)
     r = _send_plain(cfg, win, scale, cmd, wait=2.0)
     steps.append({"step": "seed_buy", "cmd": cmd, "ok": bool(r.get("ok"))})
+    if r.get("ok"):
+        # 灵植种子价格不固定，gold 记 None（统计不并入合计）。
+        record_ledger(cfg, "goldshop", event="buy", item=plant, qty=qty,
+                      gold=None, cmd=cmd)
 
 
 def _run_garden(cfg, win, scale, state=None, task=None):
@@ -4982,6 +4986,10 @@ def _wanling_tame(cfg, win, scale, sec):
         record_ledger(cfg, "wanling", event="buy", reply=(bb or "")[:200])
         if any(k in bn for k in ("金币不足", "购买失败", "无法购买", "不够")):
             return ("pause", "购买驯灵符失败（%s）" % bn[:30])
+        if bb:
+            # 驯灵符价格不固定，gold 记 None（统计不并入合计）。
+            record_ledger(cfg, "goldshop", event="buy", item="驯灵符", qty=1,
+                          gold=None, cmd=buy_cmd)
     blob2 = _query_reply(cfg, win, scale, use_cmd,
                          accept=lambda b: ("驯灵符" in b or "骑契" in b or "驯服" in b or "坐骑" in b or "收服" in b),
                          timeout=15, changed=False)
@@ -5589,6 +5597,10 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         record_ledger(cfg, "xpcard", event="buy_and_use", buy_cmd=buy_cmd, use_cmd=use_cmd,
                       confirmed=bool(buy), used=bool(use), reply=(buy or "")[:160],
                       use_reply=(use or "")[:160])
+        if buy:
+            # 金币商店购买台账：双倍经验卡 50万/张，一次买 10 张共 500 万。
+            record_ledger(cfg, "goldshop", event="buy", item="双倍经验卡", qty=10,
+                          gold=5000000, cmd=buy_cmd)
         record(cfg, "xp_card", action="buy_and_use", confirmed=bool(buy), used=bool(use),
                reply=(buy or "")[:160], use_reply=(use or "")[:160])
         why = "经验卡不足/已无，已发 %s（10张）+ %s（用掉）" % (buy_cmd, use_cmd)

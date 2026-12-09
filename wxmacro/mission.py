@@ -3236,6 +3236,9 @@ class Mission:
             return False
         used["count"] = int(used.get("count") or 0) + 1
         self._save()
+        # 金币商店购买台账：秘境通行令 1000 万/张（指令默认 金币购买#33）。
+        scheduler.record_ledger(self.cfg, "goldshop", event="buy", item="秘境通行令",
+                                qty=1, gold=10000000, cmd=self.buy_pass_command)
         if self.pass_daily_max > 0:
             self.log("已购买通行令（今日 %d/%d）：%s" % (
                 used["count"], self.pass_daily_max, b[:60]))

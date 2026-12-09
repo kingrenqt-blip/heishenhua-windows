@@ -1161,6 +1161,7 @@ function paintMissionStats(st, m){
   set('zhenfa-hint', '优先界域：' + (pr || '—')
       + '　缺料多的界排前面，进秘境时按这个顺序挑，缺料补完再按配置轮换。', 'kv dim');
   paintWealthHourly(st);
+  paintGoldshop(st);
 }
 
 // 金币收支（按小时）：相邻「财富」快照余额差值聚合，赚/花/净 + 攒到1亿估算
@@ -1218,6 +1219,29 @@ function paintWealthHourly(st){
         + (r.net >= 0 ? '+' : '') + fmtMoney(r.net) + '</td></tr>';
     }).join('');
     body.innerHTML = rows || '<tr><td colspan="4" class="dim">暂无数据</td></tr>';
+  }
+}
+
+// 金币商店购买记录：每次「金币购买#N / 购买灵植#…」成功记一笔（金额未知记 —）
+function paintGoldshop(st){
+  const s = (st && st.goldshop) || {};
+  const body = document.getElementById('wh-shop-body');
+  if (!s.has_data){
+    set('wh-shop-line', '还没有购买记录（秘境通行令/双倍卡/灵植种子/驯灵符等购买成功后自动记）', 'kv dim');
+    if (body) body.innerHTML = '<tr><td colspan="4" class="dim">暂无数据</td></tr>';
+    return;
+  }
+  set('wh-shop-line', '今日 ' + (s.count_today || 0) + ' 笔'
+      + (s.gold_today != null ? '　金币 ' + fmtMoney(s.gold_today) : '')
+      + '　累计 ' + (s.count_total || 0) + ' 笔'
+      + (s.gold_total != null ? ' · ' + fmtMoney(s.gold_total) : ''), 'kv dim');
+  if (body){
+    body.innerHTML = (s.purchases || []).map(r => {
+      return '<tr><td class="nw">' + esc((r.ts || '').slice(0, 16)) + '</td>'
+        + '<td>' + esc(r.item) + '</td>'
+        + '<td class="nw">' + r.qty + '</td>'
+        + '<td class="nw">' + (r.gold != null ? fmtMoney(r.gold) : '—') + '</td></tr>';
+    }).join('') || '<tr><td colspan="4" class="dim">暂无数据</td></tr>';
   }
 }
 
@@ -1378,6 +1402,12 @@ function missionHtml(){
     <tbody id="wh-hours-body"><tr><td colspan="4" class="dim">—</td></tr></tbody>
    </table>
    <div class="kv dim" id="wh-recent-note"></div>
+   <h2 style="margin-top:14px">金币商店购买记录</h2>
+   <div class="kv dim" id="wh-shop-line">—</div>
+   <table class="stat-table">
+    <thead><tr><th>时间</th><th>物品</th><th>数量</th><th>金币</th></tr></thead>
+    <tbody id="wh-shop-body"><tr><td colspan="4" class="dim">—</td></tr></tbody>
+   </table>
   </div>
   <div class="panel" style="margin-top:14px">
    <h2>今日秘境收益</h2>
@@ -2563,6 +2593,7 @@ class Control:
                 "zhenling": zl,
                 "gain": stats.gain_stats(self.cfg.state_dir, state_gain=state_gain),
                 "wealth_hourly": stats.wealth_hourly_stats(self.cfg.state_dir),
+                "goldshop": stats.goldshop_stats(self.cfg.state_dir),
             }
         except Exception as exc:      # 台账坏了也不能让整个状态接口 500
             out = {"error": str(exc)}
