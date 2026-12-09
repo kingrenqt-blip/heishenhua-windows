@@ -1882,6 +1882,30 @@ def classify_boss_status(blob):
     return None
 
 
+RE_BOSS_SUMMON_LEFT = re.compile(
+    r"剩余\s*(?:(\d{1,2})\s*小时)?\s*(?:(\d{1,3})\s*分)?\s*(?:(\d{1,3})\s*秒)?")
+
+
+def parse_boss_summon_left(blob):
+    """「世界boss」召唤冷却回执 → 剩余秒数；读不出返回 None。
+
+    2026-12-09 实测：`世界boss召唤冷却中,剩余1分23秒`。旧逻辑把它当「已死」
+    直接等 summon_min(30 分钟)，冷却几分钟就过了却一直不召唤。
+    """
+    if not blob:
+        return None
+    compact = blob.replace(" ", "").replace("\u3000", "")
+    if "召唤冷却" not in compact and "冷却中" not in compact:
+        return None
+    m = RE_BOSS_SUMMON_LEFT.search(compact)
+    if not m:
+        return None
+    hh, mm, ss = m.group(1), m.group(2), m.group(3)
+    if hh is None and mm is None and ss is None:
+        return None
+    return int(hh or 0) * 3600 + int(mm or 0) * 60 + int(ss or 0)
+
+
 def parse_boss_hit(blob):
     """boss#a/q/w/e 战斗回复 → {status: alive|dead, hp?, hp_max?} 或 None。
 
@@ -7676,8 +7700,9 @@ def _run_worldboss(cfg, win, scale, state):
     day = time.strftime("%Y-%m-%d")
     data = state.data.setdefault("worldboss", {})
     if data.get("day") != day:
-        data.update(day=day, alive=None, ticks=0, dead_at=None, unclear_streak=0,
-                    quota_used=None, quota_total=None, quota_full_seen=False)
+        data.update(day=day, alive=None, ticks=0, dead_at=None, summon_at=None,
+                    unclear_streak=0, quota_used=None, quota_total=None,
+                    quota_full_seen=False)
     att = data.setdefault("attacks", {})
     if att.get("day") != day:
         att = data["attacks"] = {"day": day, "count": 0}
@@ -7767,6 +7792,7 @@ def _run_worldboss(cfg, win, scale, state):
         if not_in_group:
             data["alive"] = False
             data["dead_at"] = None            # 不是打死的，不走 summon_min 半小时等待
+            data["summon_at"] = None          # 上次的召唤冷却到点标记一并清掉
             data["last_summon_try"] = 0        # 清节流，当轮立刻召唤
             data["need_summon"] = 1            # 强制跳过 attempt_min 的标记
             state.save()
@@ -7776,6 +7802,7 @@ def _run_worldboss(cfg, win, scale, state):
         if hit and hit.get("status") == "dead":
             data["alive"] = False
             data["dead_at"] = now
+            data["summon_at"] = None
             state.save()
             return {"status": "sent", "command": ",".join(sent_cmds), "count": att["count"],
                     "why": "击杀回复，%.0f 分钟后可再召唤" % (summon_min / 60)}
@@ -7790,6 +7817,17 @@ def _run_worldboss(cfg, win, scale, state):
                 "why": "技能连发后无回复，转查询重探" if not blob else "回复读不到boss战内容，转查询重探"}
 
     # 非存活：alive=False（已死等冷却）/ None（未知）→ 发「世界boss」查询/召唤
+    # 2026-12-09：游戏回执给过具体剩余冷却（如「剩余1分23秒」）时按它到点重试，
+    # 不再一律死等 summon_min；到点这一轮要绕过 attempt_min 节流立刻召唤。
+    cd_ready = False
+    summon_at = data.get("summon_at")
+    if alive is False and summon_at:
+        if now < float(summon_at):
+            return {"status": "skipped",
+                    "why": "召唤冷却中，约 %d 秒后重试" % max(1, round(float(summon_at) - now))}
+        data["summon_at"] = None
+        cd_ready = True
+        state.save()
     if alive is False and dead_at and now - dead_at < summon_min:
         left_min = (summon_min - (now - dead_at)) / 60
         return {"status": "skipped", "why": "boss 已死，约 %.0f 分钟后可再召唤" % left_min}
@@ -7802,7 +7840,7 @@ def _run_worldboss(cfg, win, scale, state):
     # 上一轮攻击收到「需在召唤它的群内战斗」→ 本群确实没 boss，跳过节流立刻召唤
     need_summon = bool(int(data.pop("need_summon", 0) or 0))
     last_try = data.get("last_summon_try")
-    if last_try and not need_summon and now - last_try < throttle:
+    if last_try and not need_summon and not cd_ready and now - last_try < throttle:
         return {"status": "skipped", "why": "召唤查询 %.0f 秒前刚发过" % (now - last_try)}
     data["last_summon_try"] = now
     state.save()
@@ -7814,13 +7852,24 @@ def _run_worldboss(cfg, win, scale, state):
     if status == "alive":
         data["alive"] = True
         data["dead_at"] = None
+        data["summon_at"] = None
         data["ticks"] = 0
         data["unclear_streak"] = 0
         state.save()
         return {"status": "sent", "probe": "alive", "why": "boss 存活，下轮开始攻击"}
     if status == "dead":
+        left = parse_boss_summon_left(blob or "")
+        if left is not None:
+            # 游戏明确给出剩余冷却：按它到点重试（+5 秒缓冲），不再死等 30 分钟。
+            data["alive"] = False
+            data["dead_at"] = None
+            data["summon_at"] = now + left + 5
+            state.save()
+            return {"status": "sent", "probe": "dead",
+                    "why": "召唤冷却中，%d 秒后重试召唤" % (left + 5)}
         data["alive"] = False
         data["dead_at"] = now
+        data["summon_at"] = None
         state.save()
         return {"status": "sent", "probe": "dead", "why": "boss 已死/冷却中，%.0f 分钟后召唤" % (summon_min / 60)}
     streak = int(data.get("unclear_streak") or 0) + 1

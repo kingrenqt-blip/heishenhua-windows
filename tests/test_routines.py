@@ -2301,6 +2301,44 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.assertEqual(out["probe"], "dead")
         self.assertFalse(self.state.data["worldboss"]["alive"])
 
+    def test_parse_boss_summon_left(self):
+        self.assertEqual(scheduler.parse_boss_summon_left(
+            "世界boss召唤冷却中,剩余1分23秒"), 83)
+        self.assertEqual(scheduler.parse_boss_summon_left(
+            "召唤冷却中，剩余30秒"), 30)
+        self.assertEqual(scheduler.parse_boss_summon_left(
+            "召唤冷却中，剩余1小时2分3秒"), 3723)
+        self.assertIsNone(scheduler.parse_boss_summon_left("boss 已死"))
+        self.assertIsNone(scheduler.parse_boss_summon_left(""))
+
+    def test_summon_cooldown_retries_by_game_remaining(self):
+        # 2026-12-09 用户：游戏回「世界boss召唤冷却中,剩余1分23秒」时不能
+        # 按 summon_min 死等 30 分钟，要按游戏给的剩余冷却到点重试。
+        out = self._run(query_replies=("世界boss召唤冷却中,剩余1分23秒",),
+                        wb={"day": time.strftime("%Y-%m-%d"), "alive": False,
+                            "dead_at": time.time() - 2000,
+                            "attacks": {"count": 0}})
+        self.assertEqual(out["probe"], "dead")
+        wb = self.state.data["worldboss"]
+        self.assertIsNone(wb["dead_at"])
+        self.assertGreater(wb["summon_at"] - time.time(), 0)
+        self.assertLessEqual(wb["summon_at"] - time.time(), 88)
+
+    def test_summon_at_due_bypasses_attempt_min(self):
+        now = time.time()
+        today = time.strftime("%Y-%m-%d")
+        out = self._run(wb={"day": today, "alive": False, "summon_at": now + 60,
+                            "last_summon_try": now - 10,
+                            "attacks": {"count": 0}})
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("召唤冷却中", out["why"])
+        # 到点后：即使 attempt_min 未过也要立刻发「世界boss」
+        out2 = self._run(query_replies=(BOSS_SUMMON_BLOB,),
+                         wb={"day": today, "alive": False, "summon_at": now - 1,
+                             "last_summon_try": now - 10,
+                             "attacks": {"count": 0}})
+        self.assertEqual(out2["probe"], "alive")
+
     def test_probe_throttled_by_attempt_min(self):
         now = time.time()
         out = self._run(wb={"day": time.strftime("%Y-%m-%d"), "alive": None,
@@ -6793,9 +6831,10 @@ class TestLevel10AndLuandouConfig(unittest.TestCase):
         self.assertEqual(t["at"], ["08:03"])
         self.assertEqual(t.get("routine"), "level10")
 
-    def test_luandou_signup_1300_in_baiji_group(self):
+    def test_luandou_signup_1840_in_baiji_group(self):
         t = self._task("luandou_signup")
-        self.assertEqual(t["at"], ["13:00"])
+        # 2026-12-09 用户：报名改到 18:40（19:00 开打，提前 20 分钟）
+        self.assertEqual(t["at"], ["18:40"])
         self.assertEqual(scheduler._task_group(self.cfg, t)[0], ["百级群"])
 
     def test_luandou_skills_group_and_window(self):
