@@ -533,8 +533,8 @@ const HOME_PAGES = [
 ];
 const CARD_GROUPS = [
   // 2026-12-09 用户：按玩法归类，争霸、副本、世界boss、资源分别入口。
-  {id:'zhengba',  icon:'🏆', title:'争霸任务',   desc:'争霸交战 · 六界应援 · 六界榜单 · 乱斗报名与四技能',
-   tasks:['zhengba_a','liujie_support','liujie_record','luandou_signup','luandou_a']},
+  {id:'zhengba',  icon:'🏆', title:'争霸任务',   desc:'争霸交战 · 六界应援 · 六界榜单',
+   tasks:['zhengba_a','liujie_support','liujie_record']},
   {id:'dungeon',  icon:'🗝️', title:'副本任务',   desc:'双修/副本轮换 · 副本收尾 · 打怪 · 合欢魔主 · 进度探测',
    tasks:['dungeon_loop','dungeon_close','daguai','hehuan_mozhu','progress_probe']},
   {id:'worldboss',icon:'⚔️', title:'世界Boss',  desc:'世界boss循环',
@@ -650,7 +650,8 @@ function render(){
 
 // 2026-12-09 用户：摘星任务从「副本与资源」里拿出来，每个任务单独一张卡；
 // 其余归属同一功能的任务仍然合并成分组卡（全部拆开太细、不好找）。
-const SOLO_TASKS = ['spend_zhaixing','zhaixing_tower'];
+// 2026-12-09 用户：乱斗报名与四技能也在首页独立显示，不收进争霸分组。
+const SOLO_TASKS = ['spend_zhaixing','zhaixing_tower','luandou_signup','luandou_a'];
 function taskCardHtml(n){
   const r = rowByName(n);
   if (!r) return '';
