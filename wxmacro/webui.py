@@ -8,6 +8,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -801,6 +802,8 @@ function overviewHtml(){
     <span class="dim">设置存进 .wxmacro，拉取代码不会覆盖；当月没有所选日期则当月跳过</span>
    </div>
    <pre id="au-res" class="res"></pre>
+   <div class="kv dim" style="margin-top:8px">软件更新日志（最近提交，最新在前）</div>
+   <div id="au-log" class="kv dim">加载中…</div>
   </div>
   <table id="tasks">
    <thead><tr><th>任务</th><th>指令</th><th style="width:210px">计划</th><th class="nw">今日</th><th class="nw">上限</th><th class="nw">上次</th><th class="nw">开关</th><th style="width:100%">状态</th></tr></thead>
@@ -1827,6 +1830,13 @@ async function loadAutoUpdate(){
           + esc(d.task) + '</b>）。错过计划时间后会尽快补跑；保存后立即重建并查询验证。';
       }
     }
+    const logEl = document.getElementById('au-log');
+    if (logEl){
+      const log = d.log || [];
+      logEl.innerHTML = log.length
+        ? log.map(c => '<div><b>' + esc(c.hash) + '</b>　' + esc(c.date) + '　' + esc(c.subject) + '</div>').join('')
+        : '<span class="dim">本机未检测到 git 仓库，暂无更新日志</span>';
+    }
   }catch(e){ /* 控制台重启时静默，下一轮再来 */ }
 }
 async function saveAutoUpdate(){
@@ -2246,6 +2256,61 @@ def apply_auto_update_time(cfg, value):
     return apply_auto_update_schedule(cfg, schedule)
 
 
+def _repo_root(cfg):
+    """定位 git 仓库根：优先运行目录（config.yaml 所在），
+    Mac 开发环境运行目录无 .git 时回退到同级的 windows/ 子目录。"""
+    run_dir = os.path.dirname(os.path.abspath(cfg.path))
+    for cand in (run_dir, os.path.join(run_dir, "windows")):
+        if os.path.isdir(os.path.join(cand, ".git")):
+            return cand
+    return None
+
+
+def _find_git_exe():
+    exe = shutil.which("git")
+    if exe:
+        return exe
+    portable = os.path.expandvars(r"%LOCALAPPDATA%\wxmacro-git\bin\git.exe")
+    if os.path.isfile(portable):
+        return portable
+    return ""
+
+
+def git_update_log(cfg, limit=30):
+    """软件更新日志：读仓库最近 N 条提交，最新在前，返回 [{hash,date,subject}]。
+
+    无 git / 无仓库 / 读取失败都返回 []，前端据此显示「暂无」。"""
+    root = _repo_root(cfg)
+    if not root:
+        return []
+    git = _find_git_exe()
+    if not git:
+        return []
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(
+            [git, "log", "-%d" % int(limit), "--date=format:%Y-%m-%d %H:%M",
+             "--pretty=format:%H%x1f%ad%x1f%s"],
+            cwd=root, env=env, capture_output=True, text=True,
+            errors="replace", timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    out = []
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split("\x1f", 2)
+        if len(parts) < 3:
+            continue
+        out.append({"hash": parts[0][:8], "date": parts[1],
+                    "subject": parts[2].strip()})
+    return out
+
+
 PORT_FILE = "webui.port"
 
 
@@ -2541,6 +2606,7 @@ class Control:
         }
         out.update(schedule)
         out["schedule"] = schedule
+        out["log"] = git_update_log(self.cfg)
         return out
 
     def set_auto_update(self, value):
