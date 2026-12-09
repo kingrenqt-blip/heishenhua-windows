@@ -6219,6 +6219,10 @@ def _run_luandou(cfg, win, scale, state):
                 return {"status": "skipped",
                         "why": "乱斗尚未开始（%s），5 分钟内继续探路" % why_txt}
             data["halt"] = why_txt
+            # 写 task_halt 让 due() 当天不再派发 luandou_a，否则散场后仍在窗口内，
+            # 下一轮仍 due，_execute_task 的 _ensure_chat 会把它切回百级群，
+            # 把刚切回默认群的操作冲掉（用户 2026-12-10 乱斗打完不切回默认群）
+            state.data.setdefault("task_halt", {})["luandou_a"] = day
             state.save()
             _mark_skill_cd(state, cfg, first, kind="luandou")
             fired = [{"skill": first[0], "ok": sends[0]["ok"]}]
@@ -6252,6 +6256,8 @@ def _run_luandou(cfg, win, scale, state):
     hit = RE_LUANDOU_STOP.search(ocr.normalize(blob))
     if hit:
         data["halt"] = hit.group(1)
+        # 写 task_halt 让 due() 当天不再派发 luandou_a，避免散场后被切回百级群
+        state.data.setdefault("task_halt", {})["luandou_a"] = day
         state.save()
         record(cfg, "luandou", action="halt", why=hit.group(1),
                fired=fired, reply=blob[:200])

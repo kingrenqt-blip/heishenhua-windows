@@ -5759,6 +5759,17 @@ class TestLuandouRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "halted")
         self.assertIn("未报名", out["why"])
 
+    def test_halt_writes_task_halt(self):
+        # 散场停机必须同时写 task_halt，让 due() 当天不再派发 luandou_a，
+        # 否则散场后仍在窗口内，下一轮仍 due，_ensure_chat 会把它切回百级群，
+        # 把刚切回默认群的操作冲掉（用户 2026-12-10 乱斗打完不切回默认群）。
+        self.state.data["luandou"] = {"day": time.strftime("%Y-%m-%d"),
+                                      "probe_at": time.time() - 400}
+        out, _ = self._run("当前没有进行中的乱斗")
+        self.assertEqual(out["status"], "halted")
+        self.assertEqual(self.state.data.get("task_halt", {}).get("luandou_a"),
+                         time.strftime("%Y-%m-%d"))
+
     def test_custom_skills(self):
         self.cfg.luandou["skills"] = ["a", "e"]
         out, sent = self._run()
