@@ -1206,13 +1206,13 @@ function paintWealthHourly(st){
     : '', 'kv dim');
   const body = document.getElementById('wh-hours-body');
   if (body){
-    const rows = (t.hours || []).map(h => {
-      const has = h.snapshots > 0;
-      return '<tr' + (has ? '' : ' class="dim"') + '><td class="nw">' + String(h.hour).padStart(2, '0') + ' 时</td>'
-        + '<td class="nw">' + (has ? fmtMoney(h.earned) : '—') + '</td>'
-        + '<td class="nw">' + (has ? fmtMoney(h.spent) : '—') + '</td>'
-        + '<td class="nw ' + (h.net > 0 ? 'ok' : (h.net < 0 ? 'bad' : '')) + '">'
-        + (has ? (h.net >= 0 ? '+' : '') + fmtMoney(h.net) : '—') + '</td></tr>';
+    // 2026-12-10 用户：金币收支表加日期、最新时间排最上，改渲染跨天的 recent。
+    const rows = recent.slice().reverse().map(r => {
+      return '<tr><td class="nw">' + esc(r.label) + ' 时</td>'
+        + '<td class="nw">' + fmtMoney(r.earned) + '</td>'
+        + '<td class="nw">' + fmtMoney(r.spent) + '</td>'
+        + '<td class="nw ' + (r.net > 0 ? 'ok' : (r.net < 0 ? 'bad' : '')) + '">'
+        + (r.net >= 0 ? '+' : '') + fmtMoney(r.net) + '</td></tr>';
     }).join('');
     body.innerHTML = rows || '<tr><td colspan="4" class="dim">暂无数据</td></tr>';
   }
@@ -1371,7 +1371,7 @@ function missionHtml(){
    </div>
    <div class="kv dim" id="wh-rate">—</div>
    <table class="stat-table">
-    <thead><tr><th>小时</th><th>赚</th><th>花</th><th>净</th></tr></thead>
+    <thead><tr><th>时间</th><th>赚</th><th>花</th><th>净</th></tr></thead>
     <tbody id="wh-hours-body"><tr><td colspan="4" class="dim">—</td></tr></tbody>
    </table>
    <div class="kv dim" id="wh-recent-note"></div>
