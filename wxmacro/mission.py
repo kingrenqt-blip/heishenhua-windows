@@ -1751,19 +1751,58 @@ class Mission:
         except capture.WindowNotFound:
             if not self.cfg.window.get("restore_if_minimized", True):
                 raise
-            aliases = capture.owner_aliases(self.cfg)
-            if capture.find_offscreen_twin(aliases) is None:
+            win = self._restore_window(capture.owner_aliases(self.cfg))
+            if win is None:
                 raise
+            return win
+
+    def _restore_window(self, aliases):
+        """微信窗口不在屏时尽力拉回前台：先激活 App + 取消最小化，再试 Dock 还原。
+        与 scheduler._prepare_unlocked 对齐——旧逻辑只在屏外有孪生窗口时试一次 Dock，
+        窗口彻底消失（关到托盘 / 切到未枚举的 Space）就直接放弃，掉进 _run 的 10 秒
+        空转循环、期间一条消息都不发。这里多轮还原 + 短重试，能自己恢复就不等用户。"""
+        win = None
+        for _attempt in (0, 1):
+            ok, msg = capture.reveal_window(aliases)
+            self.log("微信不在屏幕上，激活还原：%s" % msg, "warn")
+            for _ in range(4):
+                time.sleep(0.5)
+                try:
+                    win = capture.find_window(self.cfg)
+                    break
+                except capture.WindowNotFound:
+                    continue
+            if win is not None:
+                break
+            if capture.find_offscreen_twin(aliases) is not None:
+                continue
+            # 窗口整个消失（点关闭 / 藏进托盘）：走 Dock 还原，最多每分钟一次
+            now = time.time()
+            if now - float(getattr(self, "_last_dock_restore", 0) or 0) < 60:
+                break
+            self._last_dock_restore = now
             ok, msg = capture.restore_via_dock(aliases)
-            self.log("微信不在屏幕上，Dock 还原：%s" % msg, "warn")
-            if not ok:
-                raise
-            time.sleep(1.0)
-            return capture.find_window(self.cfg)
+            self.log("微信窗口消失，Dock 还原：%s" % msg, "warn")
+            for _ in range(4):
+                time.sleep(0.5)
+                try:
+                    win = capture.find_window(self.cfg)
+                    break
+                except capture.WindowNotFound:
+                    continue
+            if win is not None:
+                break
+        return win
 
     def reply_blob(self):
         win = self._locate()
-        img = capture.capture(win)
+        try:
+            img = capture.capture(win)
+        except capture.CaptureError:
+            # locate 后窗口 id 可能瞬间失效（关窗 / 切 Space），刷新一次再截，
+            # 降低 could not create image from window 导致的空转不发消息
+            win = self._locate()
+            img = capture.capture(win)
         lines = ocr.recognize(capture.crop_ratio(img, self.cfg.region("messages")))
         blob, foreign = _reply_block_info(lines, self.reply_mentions or None,
                                           self.reply_from or None)
