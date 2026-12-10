@@ -446,6 +446,7 @@ PAGE = """<!doctype html>
  .slot{position:relative;display:inline-flex;align-items:center;justify-content:center;
    width:46px;height:40px;background:#fff;border:2px solid var(--line);
    border-radius:10px;font-size:13px;cursor:pointer;transition:all .15s}
+ .slot.zh{width:auto;height:auto;min-height:40px;padding:6px 12px;font-size:12px;white-space:nowrap;gap:4px}
  .slot input{position:absolute;inset:0;opacity:0;cursor:pointer}
  .slot.on{border-color:var(--accent2);background:linear-gradient(135deg,#f0eaff,#e0f7f2);color:#7b52c9}
  .slot .ord{position:absolute;top:-7px;right:-7px;
@@ -1497,10 +1498,15 @@ function toggleAwakenSlot(n, on){
 }
 
 // 挑战镇魂编号勾选芯片（复用 .slot 样式，id 独立避免和阵法 slot 冲突）
+const ZHENHUN_BOSSES = {
+  1: '乾天界主（乾天阵）', 2: '深海龙王（兑泽阵）', 3: '九阳火凰（离火阵）',
+  4: '雷神残影（震雷阵）', 5: '风神守灵（巽风阵）', 6: '玄冥神兽（坎水阵）',
+  7: '玄武残魂（艮山阵）', 8: '地母守护者（坤地阵）', 9: '长生古神（生门阵）', 10: '天机老人（开门阵）'
+};
 function zhSlotHtml(n){
-  return `<label class="slot" id="zh-slot-${n}">` +
+  return `<label class="slot zh" id="zh-slot-${n}" title="${ZHENHUN_BOSSES[n]||''}">` +
     `<input type="checkbox" value="${n}" onchange="zhDirty=true; this.parentElement.classList.toggle('on', this.checked)">` +
-    `${n}</label>`;
+    `${n} ${ZHENHUN_BOSSES[n]||''}</label>`;
 }
 
 // 轮询回填镇魂勾选态（不触发 zhDirty）
