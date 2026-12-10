@@ -1499,14 +1499,24 @@ function toggleAwakenSlot(n, on){
 
 // 挑战镇魂编号勾选芯片（复用 .slot 样式，id 独立避免和阵法 slot 冲突）
 const ZHENHUN_BOSSES = {
-  1: '乾天界主（乾天阵）', 2: '深海龙王（兑泽阵）', 3: '九阳火凰（离火阵）',
-  4: '雷神残影（震雷阵）', 5: '风神守灵（巽风阵）', 6: '玄冥神兽（坎水阵）',
-  7: '玄武残魂（艮山阵）', 8: '地母守护者（坤地阵）', 9: '长生古神（生门阵）', 10: '天机老人（开门阵）'
+  1: {boss:'乾天界主', array:'乾天阵', ling:'天罡阵灵'},
+  2: {boss:'深海龙王', array:'兑泽阵', ling:'泽海阵灵'},
+  3: {boss:'九阳火凰', array:'离火阵', ling:'九阳阵灵'},
+  4: {boss:'雷神残影', array:'震雷阵', ling:'天雷阵灵'},
+  5: {boss:'风神守灵', array:'巽风阵', ling:'扶摇阵灵'},
+  6: {boss:'玄冥神兽', array:'坎水阵', ling:'玄冥阵灵'},
+  7: {boss:'玄武残魂', array:'艮山阵', ling:'玄武阵灵'},
+  8: {boss:'地母守护者', array:'坤地阵', ling:'大地阵灵'},
+  9: {boss:'长生古神', array:'生门阵', ling:'万象阵灵'},
+  10: {boss:'天机老人', array:'开门阵', ling:'破界阵灵'}
 };
 function zhSlotHtml(n){
-  return `<label class="slot zh" id="zh-slot-${n}" title="${ZHENHUN_BOSSES[n]||''}">` +
+  const b = ZHENHUN_BOSSES[n] || {};
+  const label = b.boss ? `${n} ${b.boss}（${b.ling}）` : `${n}`;
+  const tip = b.boss ? `${b.boss}（${b.array}）→ ${b.ling}` : '';
+  return `<label class="slot zh" id="zh-slot-${n}" title="${tip}">` +
     `<input type="checkbox" value="${n}" onchange="zhDirty=true; this.parentElement.classList.toggle('on', this.checked)">` +
-    `${n} ${ZHENHUN_BOSSES[n]||''}</label>`;
+    `${label}</label>`;
 }
 
 // 轮询回填镇魂勾选态（不触发 zhDirty）
