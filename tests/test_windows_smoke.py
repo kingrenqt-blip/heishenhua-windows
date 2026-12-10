@@ -277,7 +277,8 @@ class TestWindowsPackage(unittest.TestCase):
         self.assertIn("zip/refs/heads/", src)      # main/master 双分支尝试
         self.assertIn("for %%B in (main master)", src)
         self.assertIn("/XD .git .venv .wxmacro __pycache__", src)
-        self.assertIn("wxmacro_backup_", src)      # 覆盖前先备份
+        # 2026-12-10：更新不再备份（%TEMP% 里的备份越积越多把磁盘占满）
+        self.assertNotIn("wxmacro_backup_%RANDOM%", src)
         self.assertIn("start.ps1", src)            # 拉完自动重启
         # 2026-12-02：每小时定时任务复用同一个脚本，--quiet 不暂停、不开浏览器
         self.assertIn('"%~1"=="--quiet"', src)

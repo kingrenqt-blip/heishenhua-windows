@@ -7,11 +7,11 @@ rem or set the env var WXMACRO_GIT_URL before running.
 rem
 rem Strategy:
 rem   1. git.exe available -> git fetch + reset (local tracked-file edits are
-rem      overwritten by the repo; a safety backup is taken first)
+rem      overwritten by the repo)
 rem      - no .git in this folder -> fresh shallow clone to temp, code copied in
 rem   2. no git.exe -> download the branch zip from GitHub and unpack
-rem Both paths keep .venv / .wxmacro working data (venv, state, logs, shots),
-rem and both take a timestamped backup of config.yaml + .wxmacro first.
+rem Both paths keep .venv / .wxmacro working data (venv, state, logs, shots).
+rem No backup is taken: repeated backups in %TEMP% ate the disk (2026-12-10).
 rem Then the stale console is stopped and a fresh one is started.
 rem All text is ASCII on purpose (cmd.exe codepage safe).
 setlocal enabledelayedexpansion
@@ -56,14 +56,8 @@ if not defined REPO_PATH goto :badurl
 echo Owner : !REPO_PATH!
 echo.
 
-rem --- safety backup of local config + state before any overwrite ---
-set "BACKUP_DIR=%TEMP%\wxmacro_backup_%RANDOM%_%RANDOM%"
-mkdir "%BACKUP_DIR%" >nul 2>nul
-if exist "%WXMACRO_RUN_DIR%\config.yaml" copy /y "%WXMACRO_RUN_DIR%\config.yaml" "%BACKUP_DIR%\config.yaml" >nul 2>nul
-if exist "%WXMACRO_RUN_DIR%\.wxmacro" robocopy "%WXMACRO_RUN_DIR%\.wxmacro" "%BACKUP_DIR%\.wxmacro" /E /NFL /NDL /NJH /NJS /NP >nul
-echo Backup: config.yaml + .wxmacro saved to
-echo         %BACKUP_DIR%
-echo.
+rem --- drop backups left by older versions (they pile up and fill the disk) ---
+for /d %%D in ("%TEMP%\wxmacro_backup_*") do rmdir /s /q "%%~fD" >nul 2>nul
 
 set "PULLED="
 
@@ -269,7 +263,6 @@ set "WXMACRO_RC=%ERRORLEVEL%"
 popd
 echo.
 echo Done. Console url is printed above.
-echo Backup of the previous config/state: %BACKUP_DIR%
 if not defined WXMACRO_QUIET pause
 exit /b %WXMACRO_RC%
 
