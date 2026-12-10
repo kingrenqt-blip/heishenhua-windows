@@ -840,7 +840,8 @@ const EV_LABEL = {
   sched_crash:'异常', spend_check:'花钻检查', spend_result:'花钻结果', spend_skip:'花钻跳过',
   stopped:'已停止', 'waiting-window':'等待窗口', worldboss_attack:'世界boss攻击',
   worldboss_halt:'世界boss停止', worldboss_heal:'世界boss回血', worldboss_probe:'世界boss探测',
-  worldboss_quota:'世界boss召唤上限', ui:'操作', layout_changed:'布局变化',
+  worldboss_quota:'世界boss召唤上限', worldboss_paused_zhaixing:'世界boss暂停(摘星)',
+  ui:'操作', layout_changed:'布局变化',
   xp_card:'经验卡', zhengba:'争霸', liujie_first:'六界榜首',
   liujie_winner_backfill:'榜首补录', auto_switch:'自动切群'
 };

@@ -7722,13 +7722,17 @@ def _run_worldboss(cfg, win, scale, state):
     """
     if state is None:
         return {"status": "failed", "why": "缺状态"}
-    # 2026-12-02 用户：摘星楼和世界boss 共用同一组技能冷却，不该因为摘星进行中
-    # 就让世界boss 完全停发。改为照常打，q/w/e 由共用冷却池分流（摘星侧每步也读
-    # 同一个池），a 无 CD 两边都照放；SEND_LOCK 保证两边不会同时操作微信。
+    # 2026-12-11 用户：摘星楼没打完时世界boss 暂停（覆盖 2026-12-02「照常打」），
+    # 摘星打完（set_zhaixing_active(False) 清标记 / active_ttl_sec 到期）后下一轮
+    # 自动恢复，无需人工干预。乱斗让路由 _luandou_priority_block 处理，这里只管摘星。
     zx = zhaixing_active(cfg)
     if zx:
-        record(cfg, "worldboss_with_zhaixing",
-               why="摘星楼进行中，世界boss 按共用冷却池继续", floor=zx.get("floor"))
+        record(cfg, "worldboss_paused_zhaixing", floor=zx.get("floor"),
+               why="摘星楼进行中（第 %s 层），世界boss 暂停，摘星完成后恢复"
+                   % (zx.get("floor") or "?"))
+        return {"status": "skipped",
+                "why": "摘星楼进行中（第 %s 层），世界boss 暂停，摘星完成后恢复"
+                       % (zx.get("floor") or "?")}
     sec = cfg.worldboss or {}
     summon_min = int(sec.get("summon_min_sec", 1800) or 1800)
     attempt_min = int(sec.get("attempt_min_sec", 600) or 600)
