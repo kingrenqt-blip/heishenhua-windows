@@ -87,6 +87,20 @@ def _git_env():
     return env
 
 
+def _self_heal(root, git, env):
+    """修复常见卡死：半途 rebase、陈旧 index.lock。任何失败都忽略，交给后续步骤判定。"""
+    git_dir = os.path.join(root, ".git")
+    if any(os.path.isdir(os.path.join(git_dir, d)) for d in ("rebase-merge", "rebase-apply")):
+        _run([git, "rebase", "--abort"], root, env, check=False)
+    lock = os.path.join(git_dir, "index.lock")
+    if os.path.isfile(lock):
+        try:
+            if time.time() - os.path.getmtime(lock) > 60:  # 只清 60 秒以上的陈旧锁
+                os.remove(lock)
+        except OSError:
+            pass
+
+
 def sync_once(cfg, instance):
     """同步执行一次；所有失败都变成结果字典，绝不抛进调度器。"""
     sec = _settings(cfg)
@@ -109,8 +123,10 @@ def sync_once(cfg, instance):
         os.makedirs(cfg.state_dir, exist_ok=True)
         if not os.path.isdir(os.path.join(root, ".git")):
             if os.path.exists(root):
-                raise LogSyncError("克隆目录已存在但不是 Git 仓库：%s" % root)
+                # 坏掉的克隆（存在但不是仓库）直接重建；源日志在 state_dir，重建无损失
+                shutil.rmtree(root, ignore_errors=True)
             _run([git, "clone", sec["repo"], root], None, env)
+        _self_heal(root, git, env)
         for src, rel in files:
             dst = os.path.join(root, folder, *rel.split("/"))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -128,9 +144,13 @@ def sync_once(cfg, instance):
             committed = True
         remote = _run([git, "ls-remote", "--heads", "origin", "main"], root, env)
         if remote.stdout.strip():
-            _run([git, "pull", "--rebase", "origin", "main"], root, env)
+            pulled = _run([git, "pull", "--rebase", "origin", "main"], root, env, check=False)
+            if pulled.returncode != 0:  # 半途 rebase 会卡死后续所有同步，先中止再重试
+                _run([git, "rebase", "--abort"], root, env, check=False)
+                _run([git, "pull", "--rebase", "origin", "main"], root, env)
         pushed = _run([git, "push", "origin", "HEAD:main"], root, env, check=False)
         if pushed.returncode != 0:
+            _run([git, "rebase", "--abort"], root, env, check=False)
             _run([git, "pull", "--rebase", "origin", "main"], root, env)
             pushed = _run([git, "push", "origin", "HEAD:main"], root, env, check=False)
         if pushed.returncode != 0:
