@@ -3527,6 +3527,12 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
     都一模一样，按文本找 pre_block 会把新一轮同文回复误当成旧块（new 为空），
     导致永远判不到 halt；拼上最后几块兜底（2026-12-01 乱斗空刷的原因）。
     """
+    send_cfg = getattr(cfg, "send", None) or {}
+    if hasattr(send_cfg, "get") and send_cfg.get("fast", False):
+        # 2026-12-11 用户：发技能「发完即走、不等回复」。快模式下只极短嗅探一次
+        # 回复判散场/击杀，不再按 settle/timeout 长等。
+        settle = min(settle, 0.1)
+        timeout = min(timeout, 0.8)
     if settle:
         time.sleep(settle)
     mentions = _reply_mentions(cfg)
