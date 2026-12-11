@@ -1888,7 +1888,7 @@ class Mission:
         stale = ""
         while time.time() < deadline and not self.stop_flag.is_set() \
                 and not self._global_stopped():
-            time.sleep(1.2)
+            time.sleep(0.6)
             new = self.reply_blob()
             if not new or not accept(new):
                 continue
@@ -2069,7 +2069,7 @@ class Mission:
                 self._phase = "自愈尝试：%s" % name
                 try:
                     self._send_recovery_action(name, accept)
-                    st = self.send_wait("秘境", accept=_accept_status, allow_stale=True)
+                    st = self.send_wait("秘境", accept=_accept_status, allow_stale=True, timeout=10)
                 except Exception as exc:      # 单个动作异常不影响下一动作
                     self.log("自愈动作「%s」异常：%r，继续下一个" % (name, exc), "warn")
                     continue
@@ -2091,7 +2091,7 @@ class Mission:
     def _step(self):
         # 「秘境」是幂等状态查询：状态没变时机器人逐字回同样的话，必须允许复用
         # （2026-11-23 凌晨卡死 4 小时的根因，见 send_wait 的 allow_stale 说明）
-        b = self.send_wait("秘境", accept=_accept_status, allow_stale=True)
+        b = self.send_wait("秘境", accept=_accept_status, allow_stale=True, timeout=10)
         if not b:
             # 读不到回复：旧逻辑累计到上限就停机；新逻辑转自愈轮询，永不停机。
             self._empty_streak += 1
