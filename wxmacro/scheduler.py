@@ -3566,10 +3566,9 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
 
 # ---- 双修↔副本 12 小时状态机（用户 2026-11-23）----
 # 规则（2026-12-06 用户确认）：
-#   1) 双修当天按「实际开始时间」满 12 小时才结束；跨天后，打怪/合欢任一未满
-#      则可提前结束双修、开副本做任务，不必等满 12h；两项都完成则继续双修。
-#   2) 满 12h 后不限时段：打怪/合欢任一未满 → 结束双修、开副本继续任务；
-#      两项都完成 → 再双修（重新计时 12h）。
+#   1) 2026-12-11 用户：只有「第二天凌晨窗口」（默认 00:00-06:00，dual.task_window_*）
+#      且已跨天、打怪/合欢未完成时，才允许结束双修去做任务；其他时段一律不结束双修。
+#   2) 满 12h 且不需要做任务 → 结束双修后继续双修（重新计时 12h）。
 #   3) 副本中：打怪 + 合欢魔主当天都做完 → 立刻结束副本回双修（不再挂满 12h）。
 # 状态存 state.data["dual_dungeon"] = {"phase": "dual"|"dungeon", "started_at": ts}。
 DUAL_CYCLE_SEC = 12 * 3600
@@ -4304,18 +4303,18 @@ def _run_dual_dungeon(cfg, win, scale, state):
         return {"status": "sent", "phase": "dual", "steps": steps,
                 "why": reason + drift_note}
 
-    # 双修中：当天未满 12h 不结束；跨天且今日打怪/合欢未完成时可提前结束。
-    # 今日任务已满额则不提前打断，继续挂到满 12h 后再按原规则续双修。
-    if not full and (not crossed_day or tasks_done):
+    # 2026-12-11 用户新规（覆盖 2026-12-03/06 的旧规则）：
+    #   1) 只有「第二天凌晨窗口」内、已跨天、且打怪/合欢未完成，才允许结束双修去做任务；
+    #      其他时间段一律不结束双修（未满 12h 更是一律不动）。
+    #   2) 满 12h 且不需要做任务 → 结束双修后继续双修（重新计时 12h）。
+    do_tasks = bool(crossed_day and not tasks_done and _dual_in_task_window(cfg, now_ts))
+    if not full and not do_tasks:
         return {"status": "skipped",
-                "why": "双修未满 12 小时（%.1f/12h）%s%s" % (
-                    hours, "，今日任务已完成" if crossed_day else "", drift_note)}
-    # 2026-12-03：满 12h 后只看两份任务台账，不再限制凌晨窗口。
-    # 2026-12-06：跨天且任务未完时走同一副本分支，但允许未满 12h。
+                "why": "双修未满 12 小时（%.1f/12h），非凌晨任务窗口不结束%s" % (hours, drift_note)}
     mark = _reply_mark(cfg, win)
     steps = [_send_plain(cfg, win, scale, "结束双修")]
-    if not tasks_done:
-        # 打怪或合欢任一未完 → 开副本继续对应任务
+    if do_tasks:
+        # 凌晨窗口内：打怪或合欢任一未完 → 开副本继续对应任务
         steps.append(_send_plain(cfg, win, scale, "开始副本"))
         sent_enter, level, layer = _dd_enter_dungeon(cfg, win, scale, state)
         steps.append(sent_enter)
@@ -4327,10 +4326,10 @@ def _run_dual_dungeon(cfg, win, scale, state):
                 _send_plain(cfg, win, scale, "进入副本#%d" % layer),
             ]
         _dd_transition(state, "dungeon", now_ts)
-        reason = "双修满 12h" if full else "双修跨天未满 12h"
+        reason = "凌晨窗口内双修满 12h" if full else "凌晨窗口内跨天未满 12h"
         return {"status": "sent", "phase": "dungeon", "level": level, "layer": layer,
                 "steps": steps, "why": reason + "，开副本完成打怪/合欢" + drift_note}
-    # 打怪+合欢都做完 → 再双修（重新计时 12h）
+    # 满 12h 且不需要做任务 → 再双修（重新计时 12h）
     steps.append(_send_plain(cfg, win, scale, "双修"))
     if parse_dd_busy(_peek_reply(cfg, win, mark)):
         # 2026-12-08 用户：对方还在副本 → 不空等，进副本挂机 1h 后再试。
@@ -4339,7 +4338,32 @@ def _run_dual_dungeon(cfg, win, scale, state):
             "双修满 12h 后续双修被对方副本占用，转入副本挂机 1h 后再试" + drift_note)
     _dd_mark_waiting(state, now_ts)
     return {"status": "sent", "phase": "waiting_dual", "steps": steps,
-            "why": "双修满 12h 且打怪/合欢都做完，再双修已发送，待游戏状态确认" + drift_note}
+            "why": "双修满 12h，结束双修后继续双修（重新计时 12h）" + drift_note}
+
+
+def _dual_in_task_window(cfg, now_ts=None):
+    """第二天凌晨任务窗口：只有这段时间才允许结束双修去做打怪/合欢（用户 2026-12-11）。
+
+    默认 00:00-06:00；可用 config 的 dual.task_window_start / task_window_end（HH:MM）调整，
+    支持跨零点写法。窗口外：未满 12h 不结束双修，满 12h 也只续双修、不开副本。
+    """
+    raw = cfg.raw.get("dual") or {}
+
+    def _hm(key, default):
+        try:
+            parts = str(raw.get(key, default)).split(":")
+            return int(parts[0]) * 60 + int(parts[1])
+        except Exception:
+            h, m = default.split(":")
+            return int(h) * 60 + int(m)
+
+    start = _hm("task_window_start", "00:00")
+    end = _hm("task_window_end", "06:00")
+    lt = time.localtime(now_ts if now_ts is not None else time.time())
+    cur = lt.tm_hour * 60 + lt.tm_min
+    if start <= end:
+        return start <= cur < end
+    return cur >= start or cur < end
 
 
 def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
