@@ -1897,18 +1897,28 @@ class Mission:
             # 对秘境技能指令直接返回（同文也认），交给 fight 继续放技能。
             if text.startswith("秘境#") and (
                     "秘境战斗未结束" in new or "请先完成秘境" in new):
+                scheduler._note_group_reply(self.cfg)
                 return new
             if new != pre:
+                scheduler._note_group_reply(self.cfg)
                 return new
             # 与上次逐字相同：先记着，给机器人留够回复时间再用它
             stale = new
             if allow_stale and time.time() - sent_at >= stale_after:
                 self.log("「%s」回复与上次完全相同（状态没变），按当前状态继续" % text)
+                scheduler._note_group_reply(self.cfg)
                 return new
         # 超时：allow_stale 的幂等查询退回「最后读到的那条」，其余仍返回空
         if stale and allow_stale:
+            scheduler._note_group_reply(self.cfg)
             return stale
         self._log_foreign_once()
+        # 2026-12-11 用户：机器人异常/自动回复失效时不切群。把秘境等任务的
+        # 「连续无有效回复」也接入群沉默计时，满 silent_switch_after_sec 就切下一个群。
+        try:
+            scheduler._note_group_silent(self.cfg, what=text)
+        except Exception:
+            pass
         return ""
 
     def _log_foreign_once(self):

@@ -3083,7 +3083,7 @@ def _note_group_reply(cfg=None):
     _GROUP_STATE["silent_since"] = time.time()
 
 
-def _note_group_silent(cfg, win, scale, what=""):
+def _note_group_silent(cfg, win=None, scale=None, what=""):
     """一次查询没拿到合格回复：沉默满 180 秒就换下一个群，换成功后重新计时。
 
     换群只是兜底优化，任何异常（配置/窗口/OCR 出问题）都不许往上冒——
@@ -3111,6 +3111,8 @@ def _note_group_silent(cfg, win, scale, what=""):
         _GROUP_STATE["last_switch_at"] = now
         silent = int(silent_sec)
         try:
+            if win is None:  # 秘境等没有现成窗口的调用方，切换前才取，避免每轮空截图
+                win, _img, scale = prepare(cfg, None)
             act.switch_chat(cfg, win, target)
             info = safety.verify_target(cfg, capture.title_crops(capture.capture(win), cfg),
                                         needles=[target])
