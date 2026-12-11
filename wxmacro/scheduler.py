@@ -8387,6 +8387,19 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                     record_liujie(cfg, event="support_board_pick", task=name,
                                   faction=picked, command=text, first=is_first_today,
                                   winner=winner, ranked=support_ranked)
+            if is_first_today and not board_picked:
+                # 2026-12-11 用户：每天早上的第一场应援随机挑阵营，不参考昨天。
+                # 早上「六界应援」实时榜通常全 0，pick_board_faction 判无效返回
+                # None，旧逻辑会回退到参考昨天榜单/夺冠历史的确定性预测，导致首场
+                # 长期押同一族。这里改为纯随机（仍避开对家今天已押的组）。
+                pool = [f for f in FACTION_FULL if f not in peer_factions] or list(FACTION_FULL)
+                picked = random.choice(pool)
+                amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
+                text = "应援%s#%d" % (FACTION_FULL[picked], amount)
+                board_picked = True
+                record_liujie(cfg, event="support_first_random", task=name, faction=picked,
+                              command=text, peer=peer_factions,
+                              why="当天第一场实时榜无可用候选，随机应援（不参考昨天）")
             m = re.match(r"应援(?:神|佛|道|巫|妖|龙)(?:族|教|界|阵营)?#(\d+)", text)
             if m and over_budget(int(m.group(1))):
                 state.consume_slot(task)

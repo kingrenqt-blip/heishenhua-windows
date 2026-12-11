@@ -843,7 +843,8 @@ const EV_LABEL = {
   worldboss_quota:'世界boss召唤上限', worldboss_paused_zhaixing:'世界boss暂停(摘星)',
   ui:'操作', layout_changed:'布局变化',
   xp_card:'经验卡', zhengba:'争霸', liujie_first:'六界榜首',
-  liujie_winner_backfill:'榜首补录', auto_switch:'自动切群'
+  liujie_winner_backfill:'榜首补录', auto_switch:'自动切群',
+  support_first_random:'首场随机应援'
 };
 
 function fmtLogRow(e){
