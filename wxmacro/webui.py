@@ -1665,7 +1665,7 @@ async function askGain(btn){
   try{
     const r = await post('/api/mission/gain', {});
     if (r && r.ok === false) toast(r.why || '查询没开始');
-    else { toast('已发送「今日秘境收益」，几秒后自动刷新'); setTimeout(refreshDynamic, 1500); }
+    else { toast('已发送「今日秘境收益」，几秒后自动刷新'); setTimeout(refreshDynamic, 600); }
   } finally {
     btn.disabled = false; btn.textContent = old;
   }
@@ -1677,7 +1677,7 @@ async function askToday(btn){
   try{
     const r = await post('/api/mission/today', {});
     if (r && r.ok === false) toast(r.why || '查询没开始');
-    else { toast('已发送「' + (r.cmd || '今日秘境') + '」，几秒后自动刷新'); setTimeout(refreshDynamic, 1500); }
+    else { toast('已发送「' + (r.cmd || '今日秘境') + '」，几秒后自动刷新'); setTimeout(refreshDynamic, 600); }
   } finally {
     btn.disabled = false; btn.textContent = old;
   }
@@ -2093,7 +2093,7 @@ function set(id, text, cls){
   if (cls) el.className = cls;
 }
 
-setInterval(refreshDynamic, 2000);
+setInterval(refreshDynamic, 1000);
 loadTasks();
 </script>
 </body>
@@ -2560,11 +2560,11 @@ class Control:
             "stop_at": sig.get("at"),
         }
 
-    def stats_report(self, ttl=5.0):
+    def stats_report(self, ttl=2.0):
         """争霸收支 / 阵灵掉落 / 秘境收益（台账统计，纯读 jsonl）。
 
-        页面每 2 秒轮询一次状态，这里缓存 5 秒，避免每次都重读台账；
-        点「查今日收益」「应援成功」后最多 5 秒内刷新到最新数字。
+        页面每 1 秒轮询一次状态，这里缓存 2 秒，避免每次都重读台账；
+        点「查今日收益」「应援成功」后最多 2 秒内刷新到最新数字。
         """
         now = time.time()
         memo = getattr(self, "_stats_memo", None)
