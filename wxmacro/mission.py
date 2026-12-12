@@ -735,6 +735,12 @@ def parse_task_travel_hint(blob):
     return {"place": m.group(1), "no": int(m.group(2))}
 
 
+# 2026-12-13 用户：「北冥寒珠」这类采集任务必须做，不能只顺路。
+# 关键词同时覆盖奖励名（北冥寒珠）、NPC 名（龙渊采珠人）、材料名（玄冰晶），
+# 状态页只显示其中任意一种都能识别。可用 config mission.must_gather 覆盖。
+MUST_GATHER_DEFAULT = ("北冥寒珠", "龙渊采珠人", "玄冰晶")
+
+
 # ---- 击杀类新任务（用户 2026-11-22：要打 4 只以上怪物的任务一律不接）----
 # 真实回复样本（2026-11-22 07:38，群里机器人回执）：
 #   你在【龙门】遇见了【雷兽猎人】「猎手要二十只雷兽的牙。」
@@ -2416,6 +2422,47 @@ class Mission:
         self.log("上交任务 %s：背包 %d ≥ %d，已发送「提交物品」" % (tag, have, need))
         return True
 
+    def _must_gather_task(self, blob):
+        """是否「必做」采集任务（北冥寒珠等）。关键词可用 config mission.must_gather 覆盖。"""
+        sec = getattr(self.cfg, "mission", None) or {}
+        keys = sec.get("must_gather") or MUST_GATHER_DEFAULT
+        return any(k in (blob or "") for k in keys)
+
+    def _must_gather_travel(self, hint):
+        """必做采集任务：主动发「前往#NN」赶路到目的地（用户 2026-12-13）。
+
+        防死循环（吸取 2026-12-05「赶路挤掉探索」的教训）：
+        - 两次前往之间至少隔 20 秒；
+        - 同一目的地连续 8 次还没抵达，就冷却 10 分钟交还主流程正常探索。
+        """
+        rs = self.realm_state()
+        key = "%s|%s|%02d" % (self.current_realm(), hint["place"], hint["no"])
+        st = rs.get("must_gather") or {}
+        now = time.time()
+        if st.get("key") != key:
+            st = {"key": key, "travels": 0, "at": 0, "cooldown": 0}
+            rs["must_gather"] = st
+        if now < float(st.get("cooldown") or 0):
+            return False
+        if now - float(st.get("at") or 0) < 20:
+            self._phase = "必做采集：赶路中"
+            self._sleep(10)
+            return True
+        if int(st.get("travels") or 0) >= 8:
+            st["cooldown"] = now + 600
+            st["travels"] = 0
+            st["at"] = now
+            self._save()
+            self.log("必做采集【%s】连续赶路未抵达，冷却 10 分钟交还探索" % hint["place"], "warn")
+            return False
+        st["travels"] = int(st.get("travels") or 0) + 1
+        st["at"] = now
+        self._save()
+        self._phase = "必做采集：前往【%s】（%02d）" % (hint["place"], hint["no"])
+        self.log("必做采集任务：主动前往【%s】（%02d）采集" % (hint["place"], hint["no"]))
+        self.send_wait("前往#%02d" % hint["no"], accept=_accept_travel)
+        return True
+
     def _gather_task_step(self, blob):
         """采集任务顺路完成：只在已抵达目的地时发「搜索资源」。
 
@@ -2432,8 +2479,11 @@ class Mission:
         loc = parse_location(blob)
         here = loc[1] if loc else None
         if here != hint["no"]:
-            # 还没抵达：不额外发「前往#N」，交还主流程按路线探索前进，
+            # 2026-12-13 用户：北冥寒珠等必做采集任务要主动赶路过去做；
+            # 其余采集任务仍不额外发「前往#N」，交还主流程按路线探索前进，
             # 否则采集提示常驻期间沿途所有点都不会再探索。
+            if self._must_gather_task(blob):
+                return self._must_gather_travel(hint)
             return False
         rs = self.realm_state()
         key = "%s|%s|%02d" % (self.current_realm(), hint["place"], hint["no"])
