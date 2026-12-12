@@ -740,6 +740,18 @@ def parse_task_travel_hint(blob):
 # 状态页只显示其中任意一种都能识别。可用 config mission.must_gather 覆盖。
 MUST_GATHER_DEFAULT = ("北冥寒珠", "龙渊采珠人", "玄冰晶")
 
+# 2026-12-13 用户实测：「❌ 只能沿路线前往下一站」——不能跳着 前往#N。
+# 拒绝回执里会带完整路线「…再回去路线1-2-6-7-3-5-9-…-8-4」，解析缓存后逐站走。
+RE_ROUTE = re.compile(r"路线\s*[:：]?\s*(\d{1,2}(?:-\d{1,2})+)")
+
+
+def parse_route(blob):
+    """「路线1-2-6-…-4」→ [1,2,6,…,4]；没有返回 None。"""
+    m = RE_ROUTE.search(blob or "")
+    if not m:
+        return None
+    return [int(x) for x in m.group(1).split("-")]
+
 
 # ---- 击杀类新任务（用户 2026-11-22：要打 4 只以上怪物的任务一律不接）----
 # 真实回复样本（2026-11-22 07:38，群里机器人回执）：
@@ -2428,39 +2440,53 @@ class Mission:
         keys = sec.get("must_gather") or MUST_GATHER_DEFAULT
         return any(k in (blob or "") for k in keys)
 
-    def _must_gather_travel(self, hint):
-        """必做采集任务：主动发「前往#NN」赶路到目的地（用户 2026-12-13）。
+    def _must_gather_travel(self, hint, blob):
+        """必做采集任务：沿路线一站站赶到目的地（用户 2026-12-13）。
 
-        防死循环（吸取 2026-12-05「赶路挤掉探索」的教训）：
-        - 两次前往之间至少隔 20 秒；
-        - 同一目的地连续 8 次还没抵达，就冷却 10 分钟交还主流程正常探索。
+        游戏不允许跳站（「只能沿路线前往下一站」）：
+        - 回复里带「路线1-2-6-…」时解析并缓存，按顺序发「前往#下一站」；
+        - 还没有路线时先试「前往#目的地」，被拒的回执里就带路线，下一轮起逐站走。
+        防死循环：20 秒一发；连续 4 次地点没变化（没走动）冷却 10 分钟交还探索。
         """
         rs = self.realm_state()
         key = "%s|%s|%02d" % (self.current_realm(), hint["place"], hint["no"])
         st = rs.get("must_gather") or {}
         now = time.time()
         if st.get("key") != key:
-            st = {"key": key, "travels": 0, "at": 0, "cooldown": 0}
+            st = {"key": key, "fails": 0, "at": 0, "cooldown": 0, "last_no": None}
             rs["must_gather"] = st
+        route = parse_route(blob) or rs.get("route")
+        if route:
+            rs["route"] = route
         if now < float(st.get("cooldown") or 0):
             return False
         if now - float(st.get("at") or 0) < 20:
             self._phase = "必做采集：赶路中"
             self._sleep(10)
             return True
-        if int(st.get("travels") or 0) >= 8:
+        loc = parse_location(blob)
+        here = loc[1] if loc else None
+        if here is not None and here == st.get("last_no"):
+            st["fails"] = int(st.get("fails") or 0) + 1
+        else:
+            st["fails"] = 0
+        st["last_no"] = here
+        if int(st.get("fails") or 0) >= 4:
             st["cooldown"] = now + 600
-            st["travels"] = 0
+            st["fails"] = 0
             st["at"] = now
             self._save()
-            self.log("必做采集【%s】连续赶路未抵达，冷却 10 分钟交还探索" % hint["place"], "warn")
+            self.log("必做采集【%s】赶路无进展，冷却 10 分钟交还探索" % hint["place"], "warn")
             return False
-        st["travels"] = int(st.get("travels") or 0) + 1
+        target = int(hint["no"])
+        nxt = target
+        if route and here in route and target in route and here != target:
+            nxt = route[(route.index(here) + 1) % len(route)]
         st["at"] = now
         self._save()
-        self._phase = "必做采集：前往【%s】（%02d）" % (hint["place"], hint["no"])
-        self.log("必做采集任务：主动前往【%s】（%02d）采集" % (hint["place"], hint["no"]))
-        self.send_wait("前往#%02d" % hint["no"], accept=_accept_travel)
+        self._phase = "必做采集：前往【%s】（%02d）" % (hint["place"], target)
+        self.log("必做采集：当前 %s，发「前往#%02d」（目标 %02d）" % (here, nxt, target))
+        self.send_wait("前往#%02d" % nxt, accept=_accept_travel)
         return True
 
     def _gather_task_step(self, blob):
@@ -2483,7 +2509,7 @@ class Mission:
             # 其余采集任务仍不额外发「前往#N」，交还主流程按路线探索前进，
             # 否则采集提示常驻期间沿途所有点都不会再探索。
             if self._must_gather_task(blob):
-                return self._must_gather_travel(hint)
+                return self._must_gather_travel(hint, blob)
             return False
         rs = self.realm_state()
         key = "%s|%s|%02d" % (self.current_realm(), hint["place"], hint["no"])
