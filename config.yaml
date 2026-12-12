@@ -941,7 +941,7 @@ tasks:
     label: 装备升级
     command: 批量免费一键升级#1~#10
     enabled: true
-    at: ["08:06"]
+    at: ["08:06", "20:06"]
     routine: equip
   # 一键觉醒阵灵：背包阵灵>20 且装备进度<65% 的序号才发觉醒；进度台账照旧记录
   - name: zhenling_awaken
