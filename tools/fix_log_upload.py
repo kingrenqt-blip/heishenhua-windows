@@ -125,8 +125,8 @@ def _git_version(path):
     return err or "exit=%s" % rc
 
 
-def _mingit_download_url():
-    """优先用 GitHub API 取 latest 的 MinGit-*-64-bit.zip，失败则走兜底。"""
+def _mingit_candidates():
+    """返回 MinGit 下载 URL 候选：GitHub API 取 latest 优先，失败则用固定版本兜底。"""
     import json
     import urllib.request
     try:
@@ -137,31 +137,43 @@ def _mingit_download_url():
             name = asset.get("name", "")
             if name.startswith("MinGit-") and name.endswith("-64-bit.zip") \
                     and ".windows." not in name:
-                return asset["browser_download_url"]
+                return [asset["browser_download_url"]] + list(_MINGIT_FALLBACK)
     except Exception as exc:
         print("  GitHub API 取 MinGit 地址失败：%s" % exc)
-    for url in _MINGIT_FALLBACK:
-        return url
-    return ""
+    return list(_MINGIT_FALLBACK)
+
+
+def _download_file(url, dest):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "wxmacro-fix"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+        shutil.copyfileobj(resp, fh)
 
 
 def _install_mingit_windows():
     """下载并安装便携 MinGit 到 %LOCALAPPDATA%\\wxmacro-git。成功返回 git.exe 路径。"""
     print("== 安装便携 MinGit（一次性，约 30MB）==")
-    url = _mingit_download_url()
-    if not url:
+    urls = _mingit_candidates()
+    if not urls:
         print("  无法确定 MinGit 下载地址，请手动下载 MinGit 并解压到：")
         print("    %s" % PORTABLE_ROOT)
         return ""
-    print("  下载：%s" % url)
     tmp_zip = os.path.join(tempfile.gettempdir(), "wxmacro_mingit.zip")
     tmp_extract = tempfile.mkdtemp(prefix="wxmacro_mingit_")
+    downloaded = False
+    for url in urls:
+        try:
+            print("  下载：%s" % url)
+            _download_file(url, tmp_zip)
+            downloaded = True
+            break
+        except Exception as exc:
+            print("  下载失败：%s" % exc)
+    if not downloaded:
+        print("  所有下载地址均失败。请手动下载 MinGit 并解压到 %s" % PORTABLE_ROOT)
+        shutil.rmtree(tmp_extract, ignore_errors=True)
+        return ""
     try:
-        import urllib.request
-        req = urllib.request.Request(url, headers={"User-Agent": "wxmacro-fix"})
-        with urllib.request.urlopen(req, timeout=120) as resp, \
-                open(tmp_zip, "wb") as fh:
-            shutil.copyfileobj(resp, fh)
         print("  解压：%s" % tmp_extract)
         with zipfile.ZipFile(tmp_zip) as zf:
             zf.extractall(tmp_extract)
