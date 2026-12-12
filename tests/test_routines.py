@@ -6125,10 +6125,25 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertIn("使用 初阶驯灵符", sent)
         self.assertGreater(sent.index("使用 初阶驯灵符"), sent.index("驯骑#e"))
 
-    def test_tame_failure_continues_battle_then_feeds_and_retries(self):
-        # 驯服失败进入狂暴：不能收尾等半小时；先续发技能，途中投喂满足后再用符。
+    def test_shenqi_never_feeds_even_with_approval_text(self):
+        # 用户 2026-12-13：神骑/神兽不投喂；后续回执不带「神骑」也要记住种类。
         self.cfg.wanling["per_round"] = 1
-        self.cfg.wanling["feed_cmd"] = "投喂 凡草"
+        self.cfg.wanling["feed_cmd"] = "投喂 {item}"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [self.SHENQI_CLUE],
+            "追踪神骑": ["发现上古神骑【万钧应龙】 ❤️生命：5,000,000/5,000,000 请发送【驯骑#a/q/w/e】"],
+            "驯骑#a": ["认可度：10/100 ❤️生命：4,000,000/5,000,000 请发送【驯骑#a/q/w/e】"],
+            "驯骑#q": ["获得坐骑"],
+        })
+        self.assertEqual(out["status"], "done")
+        self.assertIn("驯骑#q", sent)
+        self.assertFalse(any(x.startswith("投喂") for x in sent), sent)
+
+    def test_tame_failure_continues_battle_then_feeds_and_retries(self):
+        # 灵兽驯服失败进入狂暴：续发技能；途中按喜好物投喂仙草，满足后再用符。
+        self.cfg.wanling["per_round"] = 1
+        self.cfg.wanling["feed_cmd"] = "投喂 {item}"
         self.cfg.wanling["use_cmd"] = "使用 初阶驯灵符"
         out, sent = self._run2({
             "万灵驯骑": ["开启墟域探索"],
@@ -6140,12 +6155,12 @@ class TestWanlingRoutine(unittest.TestCase):
                 "签订骑契成功，获得坐骑",
             ],
             "驯骑#a": ["【山海龙鲤】对【仙草】很感兴趣！认可度+20 当前认可度：45/100"],
-            "投喂 凡草": ["当前认可度：65/100 已满足投喂驯服条件（可使用驯灵符）"],
+            "投喂 仙草": ["当前认可度：65/100 已满足投喂驯服条件（可使用驯灵符）"],
         })
         self.assertEqual(out["status"], "done")
         self.assertEqual(sent, [
             "万灵驯骑", "墟域搜寻", "背包 驯灵符", "使用 初阶驯灵符",
-            "驯骑#a", "投喂 凡草", "背包 驯灵符", "使用 初阶驯灵符",
+            "驯骑#a", "投喂 仙草", "背包 驯灵符", "使用 初阶驯灵符",
         ])
 
 

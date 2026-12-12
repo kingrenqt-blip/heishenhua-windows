@@ -5083,8 +5083,8 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
     """驱动一次搜寻后的多步交互，直到本次搜寻可收尾。
 
     2026-12-13 用户规则：灵兽/神骑进入战斗后依次发「驯骑#a/q/w/e」，
-    生命降到阈值（默认 20%）就用初阶驯灵符；驯服失败进入狂暴也继续打，
-    中途出现喜好物/认可度提示则先投喂到满足条件再驯服。
+    生命降到阈值（默认 20%）就用初阶驯灵符；驯服失败进入狂暴也继续打。
+    灵兽按回执喜好投喂仙草/灵草/凡草；神骑/神兽不投喂，直接发技能。
     返回 (outcome, note)：next=继续下一次搜寻 / round_end=本轮结束 /
     pause=缺料或超步数停手 / retry=回执读不出。
     """
@@ -5103,6 +5103,12 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
             return ("retry", "搜寻回执读不出")
         if RE_WANLING_ROUND_END.search(norm):
             return ("round_end", norm[:40])
+        # 2026-12-13 用户：灵兽才投喂；神骑/神兽始终直接发驯骑技能。
+        # pending_track / battle_divine 记住种类，避免后续技能回执不再印「神骑」时误判。
+        divine = bool(re.search(r"神骑|神兽", norm) or (data and (
+            data.get("battle_divine") or data.get("pending_track") in ("追踪神骑", "追踪神兽"))))
+        if divine and data is not None:
+            data["battle_divine"] = True
         # 是否追踪 / 未完成线索：必须回追踪指令，否则线索挂住、后续搜寻被拒。
         if RE_WANLING_TRACK.search(norm):
             cmd = _wanling_track_cmd(norm, sec, data)
@@ -5117,6 +5123,8 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
             record_ledger(cfg, "wanling", event="track", cmd=cmd, reply=(blob or "")[:200])
             if data is not None:
                 data["pending_track"] = cmd
+                data["battle_divine"] = bool("神骑" in cmd or "神兽" in cmd)
+                data["feed_item"] = None
             norm = ocr.normalize(blob or "")
             continue
         # 明确已满足投喂驯服条件 → 查背包/买/用驯灵符；失败则把回执交回战斗分支。
@@ -5141,13 +5149,17 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
         # 投喂回执「没有草/草不足」→ 没草就暂停本轮，不自动买草、不空发投喂。
         if RE_WANLING_NO_FEED.search(norm):
             return ("pause", "背包没有草（凡草/灵草/仙草），无法投喂，本轮暂停（按你要求不自动买草）")
-        # 战斗中途出现喜好物/认可度提示：先投喂到满足条件（用户 2026-12-13）。
+        # 灵兽出现喜好物/认可度提示：按回执的仙草/灵草/凡草投喂；
+        # 神骑/神兽不投喂，即使回执带认可度也直接落到战斗分支。
         appr = RE_WANLING_APPROVAL.search(norm)
         needs_feed = bool(RE_WANLING_FEED_ITEM.search(norm)) or (
             appr is not None and int(appr.group(1)) < int(appr.group(2)))
-        if needs_feed:
+        if needs_feed and not divine:
             mitem = RE_WANLING_FEED_ITEM.search(norm)
-            item = mitem.group(1) if mitem else "喜好物"
+            if mitem and data is not None:
+                data["feed_item"] = mitem.group(1)
+            item = (mitem.group(1) if mitem else
+                    (data or {}).get("feed_item") or "凡草")
             if not feed_cmd:
                 return ("pause", "发现灵兽需投喂【%s】，但未配置 feed_cmd（投喂指令），停手等你补" % item)
             cmd = feed_cmd.replace("{item}", item)
@@ -5214,7 +5226,7 @@ def _run_wanling(cfg, win, scale, state, task=None):
     data = state.data.setdefault("wanling", {})
     if data.get("day") != day:
         data.update(day=day, rounds=0, active=False, opened_at=0, searched=0, halt=None,
-                    pending_track=None)
+                    pending_track=None, battle_divine=False, feed_item=None)
         state.save()
     if data.get("halt"):
         return {"status": "skipped", "why": "今日万灵探索已停：%s" % data["halt"]}
@@ -5222,7 +5234,8 @@ def _run_wanling(cfg, win, scale, state, task=None):
     now = time.time()
     # 进行中的轮次若已超 12 小时，按超时作废，需重新开启。
     if data.get("active") and now - float(data.get("opened_at") or 0) > ttl_sec:
-        data.update(active=False, searched=0, pending_track=None)
+        data.update(active=False, searched=0, pending_track=None,
+                    battle_divine=False, feed_item=None)
         state.save()
         record_ledger(cfg, "wanling", event="round_timeout")
 
@@ -5291,6 +5304,8 @@ def _run_wanling(cfg, win, scale, state, task=None):
         data["searched"] = searched
         # 本次搜寻交互走完，线索已追完/收尾 → 清掉待追踪指令，避免下轮误追旧线索。
         data["pending_track"] = None
+        data["battle_divine"] = False
+        data["feed_item"] = None
         if searched >= per_round:
             # 跑满 per_round：本轮完成。
             data.update(active=False, searched=0)
@@ -5306,7 +5321,8 @@ def _run_wanling(cfg, win, scale, state, task=None):
         return {"status": "sent", "searched": searched,
                 "why": "本次搜寻完成（%d/%d），%ds 后下一次" % (searched, per_round, wait)}
     if outcome == "round_end":
-        data.update(active=False, searched=0, pending_track=None)
+        data.update(active=False, searched=0, pending_track=None,
+                    battle_divine=False, feed_item=None)
         state.save()
         record_ledger(cfg, "wanling", event="round_end", why=info[:60])
         return {"status": "done", "searched": searched,
