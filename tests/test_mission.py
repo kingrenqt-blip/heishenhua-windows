@@ -2171,7 +2171,10 @@ class TestRealmLedger(unittest.TestCase):
         self.assertFalse(m._advance_realm("test"))
         self.assertTrue(m._finished)
         self.assertEqual(m._finished_reason, "realm_blocked")
-        self.assertIn("明日", m._error)
+        # 2026-12-12：今日界域跑完是正常收工，不再标「出错」飘红
+        self.assertIn("明日", m._phase)
+        self.assertIn("已完成", m._phase)
+        self.assertIsNone(m._error)
 
     def test_enter_realm_sends_nothing_when_all_done(self):
         m = self._m()
@@ -3330,6 +3333,19 @@ class TestTodayGain(unittest.TestCase):
         p = m.today_progress_snapshot()
         self.assertEqual((p["points"], p["done"], p["explores"]), (2, 1, 5))
         self.assertTrue(any("已探索 1/2 点" in l for l in m.logs))
+
+    def test_today_read_zero_stale_reply_keeps_counts(self):
+        # 2026-12-12 用户报「秘境出错」：窗口没找到时读到消息区残留的别界 20 个 0，
+        # 旧版直接把今天已探索的计数抹成 0；现在全 0 且本地已有记录时不落盘。
+        m, _ = self._mk()
+        m._running = True
+        rs = m.realm_state()
+        rs["counts"] = {1: 3, 2: 3, 3: 3}
+        zero = "".join("%d.地点%d【探索0次】" % (i, i) for i in range(1, 21))
+        m.send_wait = lambda *a, **k: N(zero)
+        self.assertIsNone(m.read_today_now())
+        self.assertEqual(rs["counts"], {1: 3, 2: 3, 3: 3})
+        self.assertTrue(any("保留已记录计数" in l for l in m.logs))
 
     def test_leave_realm_queries_gain_then_zhenfa(self):
         m, _ = self._mk()

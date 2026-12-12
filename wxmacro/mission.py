@@ -1379,6 +1379,19 @@ class Mission:
             return None
         counts = parse_today(b)
         rs = self.realm_state()
+        # 2026-12-12 用户报「秘境出错」：窗口没找到时读到的是消息区残留的别界回执
+        # （例如已离开的妖界 20 个 0），旧版直接 update 把今天已探索的计数抹成 0。
+        # 回执里印了界域名却不是当前界、或 20 个点全 0 而本地已有非 0 记录 → 只记日志不落盘。
+        got_realm = parse_realm(b)
+        all_zero = not any(int(c or 0) for c in counts.values())
+        if got_realm and got_realm != name:
+            self.log("查今日探索程度：回执是 %s 不是 %s（残留回复），不更新计数"
+                     % (got_realm, name), "warn")
+            return None
+        if all_zero and any(int(c or 0) for c in (rs.get("counts") or {}).values()):
+            self.log("查今日探索程度：%s 回执全 0 且今天已有探索记录（多为离开该界后的残留），"
+                     "保留已记录计数" % name, "warn")
+            return None
         rs["counts"].update(counts)
         rs["seeded"] = True
         rs["seed_date"] = datetime.now().strftime("%Y-%m-%d")
@@ -1499,11 +1512,14 @@ class Mission:
         self._finished = True
         self._finished_reason = "realm_blocked"
         rec = self.today_realms()
-        self._error = ("今日 %d 个界域均已进入或不可再进（已进入：%s），"
-                       "停止发指令，明日 0 点后自动重置" %
-                       (len(self.realm_order), "、".join(rec["entered"]) or "—"))
-        self._phase = "出错"
-        self.log(self._error, "error")
+        # 2026-12-12 用户报「Mac端秘境出错」：今日 6 个界都进过是正常收工，不是错误态。
+        # 旧版这里写 _phase="出错" + _error，控制台任务状态一直飘红「出错」，
+        # 界面看起来像任务崩了，实际只是当天界域跑完。
+        msg = ("今日 %d 个界域均已进入或不可再进（已进入：%s），"
+               "今日收工，明日 0 点后自动重置" %
+               (len(self.realm_order), "、".join(rec["entered"]) or "—"))
+        self._phase = "已完成：今日界域均已进入或不可再进，明日 0 点后自动重置"
+        self.log(msg, "win")
 
     def _advance_realm(self, reason):
         """切到下一个今天还没进过、也没被拦下的界；全满则停机。
@@ -2019,7 +2035,7 @@ class Mission:
             if self._finished:
                 if self._finished_reason == "realms":
                     self._phase = "已完成：所有界域探索完成"
-                elif not self._phase.startswith(("出错", "已停止")):
+                elif not self._phase.startswith(("出错", "已停止", "已完成")):
                     self._phase = "已停止（今日界域均已进入或状态读不出）"
             elif self.stop_flag.is_set():
                 self._phase = "已停止"
