@@ -5968,6 +5968,62 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "sent")
         self.assertTrue(any(d in sent for d in ("东", "南", "西")), sent)
 
+    # ---- 线索追踪（2026-12-12 用户报「墟域搜寻后没有追踪神兽或灵兽」）----
+    LING_CLUE = ("@龙霸天q墟域搜寻结束!折断的枝桠间残留着一缕灵息,指向不远处的兽影。"
+                 "你判断那正是【六牙白象】留下的踪迹。是否追踪?发送【追踪灵兽】继续,"
+                 "或【放弃踪迹】线索有效至22:47(随本轮探索,最长12小时)|本轮剩余搜寻:5次")
+    SHENQI_CLUE = ("@龙霸天天地异象!你在远古森林深处发现了一道巨大的金色兽痕。"
+                   "你隐约察觉到附近可能存在上古神骑【太玄青鸾】!是否追踪?发送【追踪神骑】继续,"
+                   "或【放弃踪迹】线索有效至22:47(随本轮探索,最长12小时)|本轮剩余搜寻:7次")
+
+    def test_track_ling_when_prompted(self):
+        out, sent = self._run2({
+            "万灵驯骑": ["消耗1万灵旗，开启墟域探索"],
+            "墟域搜寻": [self.LING_CLUE, "发现灵兽踪迹"],
+            "追踪灵兽": ["你追上了【六牙白象】的踪迹"],
+        })
+        self.assertIn("追踪灵兽", sent)
+        self.assertEqual(out["status"], "sent")
+
+    def test_track_shenqi_when_prompted(self):
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [self.SHENQI_CLUE, "发现神骑异象"],
+            "追踪神骑": ["你追上了上古神骑【太玄青鸾】"],
+        })
+        self.assertIn("追踪神骑", sent)
+        self.assertNotIn("追踪灵兽", sent)
+
+    def test_pending_clue_uses_remembered_track_cmd(self):
+        # 首轮只读到神骑线索但追踪回执读不出（retry）→ 下轮搜寻被「未完成线索」拒绝，
+        # 必须沿用上次的追踪指令继续追，而不是空耗搜寻次数。
+        self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [self.SHENQI_CLUE],
+            "追踪神骑": [""],
+        })
+        self.assertEqual(self.state.data["wanling"]["pending_track"], "追踪神骑")
+        out, sent = self._run2({
+            "墟域搜寻": ["@龙霸天x当前有未完成的驯骑线索,请先完成或【放弃踪迹】",
+                        "发现神骑异象"],
+            "追踪神骑": ["你追上了上古神骑【太玄青鸾】"],
+        })
+        self.assertIn("追踪神骑", sent)
+        self.assertEqual(out["status"], "sent")
+        self.assertIsNone(self.state.data["wanling"]["pending_track"])
+
+    def test_track_cmd_parser(self):
+        f = scheduler._wanling_track_cmd
+        sec = {}
+        self.assertEqual(f(self.LING_CLUE, sec), "追踪灵兽")
+        self.assertEqual(f(self.SHENQI_CLUE, sec), "追踪神骑")
+        # 读不出回执里的指令时按关键词兜底
+        self.assertEqual(f("附近有灵兽踪迹，是否追踪", sec), "追踪灵兽")
+        self.assertEqual(f("附近有上古神兽痕迹，是否追踪", sec), "追踪神骑")
+        self.assertEqual(f("当前有未完成的驯骑线索", sec, {"pending_track": "追踪灵兽"}),
+                         "追踪灵兽")
+        self.assertIsNone(f("当前有未完成的驯骑线索", sec))
+
     def test_feed_pauses_when_feed_cmd_empty(self):
         beast = "【山海龙鲤】对【灵草】很感兴趣！认可度+15 当前认可度：50/100"
         out, sent = self._run2({
