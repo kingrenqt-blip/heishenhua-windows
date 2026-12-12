@@ -5860,11 +5860,15 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertEqual(sent2, ["墟域搜寻"])
         self.assertEqual(out2["status"], "done")
 
-    def test_battle_pauses_round(self):
-        out, sent = self._run(search_replies=["遭遇灵兽袭击，气血100/100，战斗中"])
-        self.assertEqual(out["status"], "paused")
-        self.assertIn("战斗", out["why"])
-        # 只发了一条搜寻就停下，不在战斗中盲发
+    def test_battle_uses_tame_skills(self):
+        # 2026-12-13：战斗不再暂停，按配置顺序发驯骑技能。
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": ["遭遇灵兽袭击，气血100/100，战斗中"],
+            "驯骑#a": ["获得喜好物"],
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertIn("驯骑#a", sent)
         self.assertEqual(sent.count("墟域搜寻"), 1)
 
     def test_unread_replies_pause(self):
@@ -6085,6 +6089,64 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "paused")
         self.assertIn("草", out["why"])
         self.assertEqual(sent.count("投喂 凡草"), 1)
+
+    def test_trace_actual_clue_format(self):
+        clue = ("====🌫️踪迹扑朔==== 灵兽气息时浓时淡，三条兽径各有可能。"
+                "你发现三条可能的追踪路线：东：岩缝渗水 南：灵草气息 西：花香兽息。"
+                "请发送：东 / 南 / 西")
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [clue],
+            "东": ["发现灵兽踪迹"], "南": ["发现灵兽踪迹"], "西": ["发现灵兽踪迹"],
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(any(d in sent for d in ("东", "南", "西")), sent)
+
+    def test_shenqi_four_skills_then_capture_at_20pct(self):
+        # 用户 2026-12-13 神骑真实格式：不能看到规则文字就提前用符，
+        # 必须 a/q/w/e 打到 20% 以下再查背包、使用初阶驯灵符。
+        self.cfg.wanling["per_round"] = 1
+        self.cfg.wanling["use_cmd"] = "使用 初阶驯灵符"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": [self.SHENQI_CLUE],
+            "追踪神骑": ["你发现了上古神骑【万钧应龙】！❤️生命：5,000,000/5,000,000 "
+                         "请发送【驯骑#a/q/w/e】与神骑战斗。生命降至20%以下后可使用驯灵符捕获"],
+            "驯骑#a": ["❤️生命：4,000,000/5,000,000 请发送【驯骑#a/q/w/e】"],
+            "驯骑#q": ["❤️生命：3,000,000/5,000,000 请发送【驯骑#a/q/w/e】"],
+            "驯骑#w": ["❤️生命：2,000,000/5,000,000 请发送【驯骑#a/q/w/e】"],
+            "驯骑#e": ["❤️生命：900,000/5,000,000 生命降至20%以下后可使用驯灵符捕获"],
+            "背包 驯灵符": ["[105] 初阶驯灵符 (2)"],
+            "使用 初阶驯灵符": ["签订骑契成功，获得坐骑"],
+        })
+        self.assertEqual(out["status"], "done")
+        seq = [x for x in sent if x.startswith("驯骑#")]
+        self.assertEqual(seq, ["驯骑#a", "驯骑#q", "驯骑#w", "驯骑#e"])
+        self.assertIn("使用 初阶驯灵符", sent)
+        self.assertGreater(sent.index("使用 初阶驯灵符"), sent.index("驯骑#e"))
+
+    def test_tame_failure_continues_battle_then_feeds_and_retries(self):
+        # 驯服失败进入狂暴：不能收尾等半小时；先续发技能，途中投喂满足后再用符。
+        self.cfg.wanling["per_round"] = 1
+        self.cfg.wanling["feed_cmd"] = "投喂 凡草"
+        self.cfg.wanling["use_cmd"] = "使用 初阶驯灵符"
+        out, sent = self._run2({
+            "万灵驯骑": ["开启墟域探索"],
+            "墟域搜寻": ["已满足投喂驯服条件，可使用驯灵符签订骑契 ❤️生命：2,000,000/2,000,000"],
+            "背包 驯灵符": ["[105] 初阶驯灵符 (3)", "[105] 初阶驯灵符 (2)"],
+            "使用 初阶驯灵符": [
+                "❌驯服失败！【初阶驯灵符】未能压制灵兽的灵魂抗性。"
+                "【山海龙鲤】进入狂暴状态，可继续投喂或战斗。本次成功率：30%",
+                "签订骑契成功，获得坐骑",
+            ],
+            "驯骑#a": ["【山海龙鲤】对【仙草】很感兴趣！认可度+20 当前认可度：45/100"],
+            "投喂 凡草": ["当前认可度：65/100 已满足投喂驯服条件（可使用驯灵符）"],
+        })
+        self.assertEqual(out["status"], "done")
+        self.assertEqual(sent, [
+            "万灵驯骑", "墟域搜寻", "背包 驯灵符", "使用 初阶驯灵符",
+            "驯骑#a", "投喂 凡草", "背包 驯灵符", "使用 初阶驯灵符",
+        ])
 
 
 class TestLetaiRoutine(unittest.TestCase):

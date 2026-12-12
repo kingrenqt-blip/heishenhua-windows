@@ -4937,9 +4937,13 @@ RE_WANLING_LEFT = re.compile(r"(?:剩余|还剩|剩下|余下)\s*(\d{1,2})\s*次
 # 冷却回执不算一次搜寻，不得计入本轮已搜次数，也不走后续交互。
 RE_WANLING_SEARCH_CD = re.compile(r"墟域搜寻.{0,4}冷却中|搜寻冷却中")
 RE_WANLING_CD_LEFT = re.compile(r"剩余\s*(?:(\d{1,3})\s*分)?\s*(?:(\d{1,2})\s*秒)?")
-# 搜寻触发战斗的兜底检测：墟域战斗技能前缀官方没写，检测到就先停手记台账，
-# 不硬打（避免战斗中卡死连发搜寻）。实测若是纯领奖不会命中这些词。
-RE_WANLING_BATTLE = re.compile(r"气血|生命值|战斗中|敌方|攻击你|请使用技能")
+# 战斗识别（2026-12-13 用户真实回执）：神骑「❤️生命：5,000,000/5,000,000
+# 请发送【驯骑#a/q/w/e】与神骑战斗」，驯服失败「进入狂暴状态，可继续投喂或战斗」。
+RE_WANLING_BATTLE = re.compile(
+    r"生命(?:值)?\s*[：:]|气血\s*[\d,，]|战斗中|进入狂暴|可继续投喂或战斗|"
+    r"驯骑#a|与神骑战斗|敌方|攻击你|请使用技能")
+RE_WANLING_HP = re.compile(
+    r"(?:生命(?:值)?|气血)\s*[：:]?\s*([\d,，]+)\s*/\s*([\d,，]+)")
 
 # ---- 墟域探索实测交互（用户 2026-12-08 提供真实回执）----
 # 搜寻后不是直接出结果，而是多步交互：
@@ -4958,11 +4962,14 @@ RE_WANLING_TRACK_CMD = re.compile(
     r"[【\[]\s*(追踪\s*[^\s【】\[\]，,。!！?？]{1,4})\s*[】\]]|发送\s*(追踪\s*[^\s，,。!！?？]{1,4})")
 RE_WANLING_DIRS = ("东", "南", "西")  # 循迹方向池，随机选
 RE_WANLING_BEAST = re.compile(r"对[【\[]?.{1,8}?[】\]]?很感兴趣|认可度|灵兽|神骑")
-RE_WANLING_CAN_TAME = re.compile(r"已满足投喂驯服条件|可使用驯灵符|签订骑契")
+# 「生命降至20%以下后可使用驯灵符」只是规则说明，不代表现在可驯服；
+# 必须等血量解析达标，或回执明确印「已满足投喂驯服条件/签订骑契」。
+RE_WANLING_CAN_TAME = re.compile(r"已满足投喂驯服条件|签订骑契")
 RE_WANLING_APPROVAL = re.compile(r"认可度[：:\s]*(\d{1,3})\s*/\s*(\d{1,3})")
 # 投喂对象：「对【灵草】很感兴趣」→ 投喂物名称。
 RE_WANLING_FEED_ITEM = re.compile(r"对[【\[]([^】\]]{1,8})[】\]]很感兴趣")
 RE_WANLING_TAME_OK = re.compile(r"签订骑契|驯服成功|获得坐骑|收服|骑契成功|已收入")
+RE_WANLING_TAME_FAILED = re.compile(r"驯服失败|未能压制|进入狂暴状态")
 RE_WANLING_NO_TALISMAN = re.compile(r"驯灵符.*(不足|没有|缺少|需要)|(?:不足|没有|缺少|需要).*驯灵符")
 # 投喂回执「没有草/草不足」：用户 2026-12-08「背包有草就可以投喂，不用买」。
 # 没草就暂停本轮记台账，不自动买草、不盲目空发投喂。
@@ -5001,6 +5008,19 @@ def _wanling_bag_count(blob):
     if m:
         return int(m.group(1))
     return None
+
+
+def _wanling_hp(blob):
+    """战斗回执 → (当前生命, 最大生命)；支持千分位逗号，读不出返回 None。"""
+    m = RE_WANLING_HP.search(ocr.normalize(blob or ""))
+    if not m:
+        return None
+    try:
+        cur = int(m.group(1).replace(",", "").replace("，", ""))
+        maximum = int(m.group(2).replace(",", "").replace("，", ""))
+    except (TypeError, ValueError):
+        return None
+    return (cur, maximum) if maximum > 0 else None
 
 
 def _wanling_track_cmd(norm, sec, data=None):
@@ -5052,17 +5072,30 @@ def _wanling_tame(cfg, win, scale, sec):
     record_ledger(cfg, "wanling", event="tame", reply=(blob2 or "")[:200])
     if RE_WANLING_NO_TALISMAN.search(n2):
         return ("pause", "驯灵符仍不足，无法签订骑契")
+    if RE_WANLING_TAME_FAILED.search(n2):
+        # 2026-12-13 用户：驯服失败进入狂暴，不能把本次搜寻收尾等半小时；
+        # 把完整回执交回交互循环，接着发驯骑技能，途中仍可投喂。
+        return ("battle", n2)
     return ("next", "已发使用驯灵符（%s）" % (n2[:30] or "驯服流程走完"))
 
 
 def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
     """驱动一次搜寻后的多步交互，直到本次搜寻可收尾。
+
+    2026-12-13 用户规则：灵兽/神骑进入战斗后依次发「驯骑#a/q/w/e」，
+    生命降到阈值（默认 20%）就用初阶驯灵符；驯服失败进入狂暴也继续打，
+    中途出现喜好物/认可度提示则先投喂到满足条件再驯服。
     返回 (outcome, note)：next=继续下一次搜寻 / round_end=本轮结束 /
-    battle=触发战斗 / pause=缺料或没配指令 / retry=回执读不出。"""
+    pause=缺料或超步数停手 / retry=回执读不出。
+    """
     import random
     feed_cmd = str(sec.get("feed_cmd") or "")
     dirs = tuple(sec.get("directions") or WANLING_DIRS_DEFAULT)
+    skills = tuple(sec.get("battle_skills") or ("驯骑#a", "驯骑#q", "驯骑#w", "驯骑#e"))
+    battle_cap = int(sec.get("battle_cap") or 40)
+    capture_pct = float(sec.get("capture_hp_pct") or 20) / 100.0
     step = 0
+    skill_i = 0
     norm = ocr.normalize(blob or "")
     while step < budget:
         step += 1
@@ -5070,8 +5103,6 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
             return ("retry", "搜寻回执读不出")
         if RE_WANLING_ROUND_END.search(norm):
             return ("round_end", norm[:40])
-        if RE_WANLING_BATTLE.search(norm) and not RE_WANLING_CAN_TAME.search(norm):
-            return ("battle", "搜寻触发战斗，墟域战斗技能未配置，已暂停")
         # 是否追踪 / 未完成线索：必须回追踪指令，否则线索挂住、后续搜寻被拒。
         if RE_WANLING_TRACK.search(norm):
             cmd = _wanling_track_cmd(norm, sec, data)
@@ -5080,21 +5111,29 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
             blob = _query_reply(cfg, win, scale, cmd,
                                 accept=lambda b: any(k in b for k in (
                                     "追踪", "灵兽", "神骑", "踪迹", "异象", "认可度", "很感兴趣",
-                                    "驯服", "骑契", "获得", "气血", "战斗", "放弃")),
+                                    "驯服", "骑契", "获得", "生命", "气血", "驯骑", "战斗",
+                                    "狂暴", "失败", "放弃")),
                                 timeout=12, changed=False)
             record_ledger(cfg, "wanling", event="track", cmd=cmd, reply=(blob or "")[:200])
             if data is not None:
                 data["pending_track"] = cmd
             norm = ocr.normalize(blob or "")
             continue
-        # 已满足驯服条件 → 查背包/买/用驯灵符
+        # 明确已满足投喂驯服条件 → 查背包/买/用驯灵符；失败则把回执交回战斗分支。
         if RE_WANLING_CAN_TAME.search(norm):
-            return _wanling_tame(cfg, win, scale, sec)
-        # 循迹而行：随机选方向
+            outcome, info = _wanling_tame(cfg, win, scale, sec)
+            if outcome == "battle":
+                norm = info
+                budget = max(budget, battle_cap)
+                continue
+            return outcome, info
+        # 循迹而行 / 踪迹扑朔：随机选东/南/西。
         if RE_WANLING_TRACE.search(norm):
             d = random.choice(dirs)
             blob = _query_reply(cfg, win, scale, d,
-                                accept=lambda b: any(k in b for k in ("循迹", "灵兽", "神骑", "踪迹", "异象", "认可度", "很感兴趣", "获得", "搜寻")),
+                                accept=lambda b: any(k in b for k in (
+                                    "循迹", "追踪路线", "灵兽", "神骑", "踪迹", "异象", "认可度",
+                                    "很感兴趣", "获得", "搜寻", "生命", "驯骑", "战斗", "狂暴")),
                                 timeout=12, changed=False)
             record_ledger(cfg, "wanling", event="trace", dir=d, reply=(blob or "")[:200])
             norm = ocr.normalize(blob or "")
@@ -5102,25 +5141,50 @@ def _wanling_interact(cfg, win, scale, sec, blob, budget, data=None):
         # 投喂回执「没有草/草不足」→ 没草就暂停本轮，不自动买草、不空发投喂。
         if RE_WANLING_NO_FEED.search(norm):
             return ("pause", "背包没有草（凡草/灵草/仙草），无法投喂，本轮暂停（按你要求不自动买草）")
-        # 发现灵兽、还没满足驯服条件 → 需要投喂。
-        # 触发条件=回执印「对【X】很感兴趣」，或「认可度 X/Y」且 X<Y（投喂后的回执
-        # 可能只印认可度、不再重复喜好物，2026-12-08 全链路测试暴露）。
+        # 战斗中途出现喜好物/认可度提示：先投喂到满足条件（用户 2026-12-13）。
         appr = RE_WANLING_APPROVAL.search(norm)
         needs_feed = bool(RE_WANLING_FEED_ITEM.search(norm)) or (
             appr is not None and int(appr.group(1)) < int(appr.group(2)))
-        if needs_feed and not RE_WANLING_CAN_TAME.search(norm):
+        if needs_feed:
             mitem = RE_WANLING_FEED_ITEM.search(norm)
             item = mitem.group(1) if mitem else "喜好物"
             if not feed_cmd:
                 return ("pause", "发现灵兽需投喂【%s】，但未配置 feed_cmd（投喂指令），停手等你补" % item)
             cmd = feed_cmd.replace("{item}", item)
             blob = _query_reply(cfg, win, scale, cmd,
-                                accept=lambda b: any(k in b for k in ("认可度", "很感兴趣", "驯服", "骑契", "获得", "灵兽", "没有", "不足", "草")),
+                                accept=lambda b: any(k in b for k in (
+                                    "认可度", "很感兴趣", "驯服", "骑契", "获得", "灵兽", "神骑",
+                                    "生命", "驯骑", "战斗", "狂暴", "没有", "不足", "草")),
                                 timeout=12, changed=False)
             record_ledger(cfg, "wanling", event="feed", item=item, reply=(blob or "")[:200])
             norm = ocr.normalize(blob or "")
             continue
-        # 普通发现（灵兽踪迹/神骑异象等，无需交互）→ 本次搜寻收尾
+        # 生命降至阈值（默认 20%）→ 使用初阶驯灵符；失败继续战斗，不结束搜寻。
+        hp = _wanling_hp(norm)
+        if hp is not None and hp[0] > 0 and hp[0] <= hp[1] * capture_pct:
+            outcome, info = _wanling_tame(cfg, win, scale, sec)
+            if outcome == "battle":
+                norm = info
+                budget = max(budget, battle_cap)
+                continue
+            return outcome, info
+        if RE_WANLING_BATTLE.search(norm):
+            if hp is not None and hp[0] <= 0:
+                return ("pause", "灵兽生命已归零，停止技能，等待你确认")
+            budget = max(budget, battle_cap)
+            cmd = skills[skill_i % len(skills)]
+            skill_i += 1
+            blob = _query_reply(cfg, win, scale, cmd,
+                                accept=lambda b: any(k in b for k in (
+                                    "生命", "气血", "驯骑", "战斗", "狂暴", "投喂", "认可度",
+                                    "很感兴趣", "驯服", "骑契", "获得", "灵兽", "神骑",
+                                    "不足", "失败", "没有", "草")),
+                                timeout=12, changed=False)
+            record_ledger(cfg, "wanling", event="battle", cmd=cmd, hp=hp,
+                          reply=(blob or "")[:200])
+            norm = ocr.normalize(blob or "")
+            continue
+        # 普通发现（灵兽踪迹/神骑异象等，无需交互）→ 本次搜寻收尾。
         return ("next", norm[:40])
     return ("pause", "单次搜寻交互步数超预算（%d 步），停手防死循环" % budget)
 
@@ -5199,7 +5263,9 @@ def _run_wanling(cfg, win, scale, state, task=None):
                         accept=lambda b: ("墟域" in b or "搜寻" in b or "灵兽" in b or "神骑" in b
                                           or "踪迹" in b or "异象" in b or "喜好" in b or "获得" in b
                                           or "万灵" in b or "探索" in b or "循迹" in b or "认可度" in b
-                                          or "冷却" in b or "追踪" in b or "放弃" in b),
+                                          or "冷却" in b or "追踪" in b or "放弃" in b
+                                          or "生命" in b or "气血" in b or "驯骑" in b
+                                          or "战斗" in b or "狂暴" in b or "驯服" in b),
                         timeout=12, changed=False)
     last_reply = (blob or "")[:200]
     record_ledger(cfg, "wanling", event="search", n=searched + 1, reply=last_reply)
