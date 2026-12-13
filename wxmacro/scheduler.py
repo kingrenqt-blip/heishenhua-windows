@@ -3966,6 +3966,14 @@ def _counter_rows(cfg, state):
             continue
         if name == "hehuan_mozhu":
             continue  # 合欢按真实召唤次数单独写，不用任务触发轮次
+        if name == "daguai":
+            # 2026-12-13：游戏回执已报「今日打怪 X/8」或「已达上限」时以游戏为准，
+            # 本地漏记也照游戏次数显示（控制台/共享库不再停在 6/8）。
+            gprog = _daguai_game_progress(state)
+            if gprog:
+                rows.append((name, max(int(state.task_sent_today(name)), int(gprog[0])),
+                             int(gprog[1]) or cap))
+                continue
         rows.append((name, int(state.task_sent_today(name)), cap))
     # 合欢：真实召唤成功（游戏 5 次上限）
     hehuan_cap = _hehuan_cap(cfg)
@@ -7880,6 +7888,10 @@ def _run_daguai(cfg, win, scale, state, task=None):
         if _is_daguai_exhausted(blob):
             cap = int((task or {}).get("daily_max") or 8)
             state.data["daguai_game"] = {"date": day, "count": cap, "cap": cap}
+            # 2026-12-13 用户：游戏已报满额，本地台账也得跟着记满，否则控制台
+            # 「今日次数」/任务今日次数还停在 6/8，看着像没记台账。
+            dt = state.data.setdefault("daily_tasks", {}).setdefault("daguai", {})
+            dt[day] = max(int(dt.get(day) or 0), cap)
             state.save()
             record(cfg, "daguai_exhausted", cap=cap, raw=(blob or "")[:200])
             return {"status": "skipped", "command": "打怪", "summoned": False,

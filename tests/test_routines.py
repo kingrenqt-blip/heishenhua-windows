@@ -2700,6 +2700,8 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         self.assertEqual(self.plains, ["结束双修", "进入副本#10", "打怪"])
         self.assertEqual(self.bursts, [])  # 满额不再连发技能空打
         self.assertEqual(scheduler._daguai_game_progress(self.state, time.time()), (8, 8))
+        # 2026-12-13 用户：游戏报满额时本地台账也要记满，控制台才不是 6/8
+        self.assertEqual(self.state.task_sent_today("daguai"), 8)
 
     def test_pre_cmds_configurable(self):
         # 命令可被任务级配置覆盖；enter_cmd 写死（无 {layer}）按原文发，不查角色
