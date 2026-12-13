@@ -13,7 +13,3 @@ rapidocr-onnxruntime>=1.3,<2
 
 # 备选后端（rapidocr 装不上时再启用）：需另装 tesseract.exe 与 chi_sim 训练数据
 # pytesseract>=0.3.10
-
-# 共享台账（2026-11-26）：虚拟机写主机 PostgreSQL game 库（见 config.yaml ledger_db）。
-# 没装也能跑（自动降级本地台账），但三台就不共享争霸数据了。
-psycopg2-binary>=2.9

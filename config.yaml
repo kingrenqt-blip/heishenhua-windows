@@ -44,24 +44,9 @@ garden:
   pill: false           # 不炼「炼丹#破界丹」
   # seed_lack_keywords: ["种子不足", "没有种子"]   # 回执文案校准时补充关键词
 
-# 共享台账（PostgreSQL，2026-11-26 用户）：虚拟机把台账写进主机上的 game 库，
-# 主机 + 两台 VM 共用一份争霸数据（档位/已结算榜单/当日押注），不再依赖共享目录。
-# host 填「主机在这个虚拟机里能连到的地址」：
-#   - NAT（默认）：主机的 VMnet8 网关，通常 192.168.64.1
-#   - 桥接：主机局域网 IP，例如 192.168.41.6
-#   - 拿不准就在 VM 里 ping 一下，或用主机侧 sql/允许虚拟机访问.command 查询
-# 连不上自动降级：本地 jsonl 照旧写，任务不受影响（但三台就不共享了）。
+# 台账（2026-12-13 用户）：不再用共享数据库，各机只记本机台账
+# （.wxmacro/task_counter.jsonl、task_notes.jsonl、liujie_*.json），控制台读本机文件。
 # 自检：python -m wxmacro.ledgerdb --check
-ledger_db:
-  enabled: true
-  host: 192.168.64.1
-  port: 5432
-  dbname: game
-  user: postgres
-  password: oneg123456   # 主机 postgres 的既有密码
-  connect_timeout: 3
-  retry_backoff_sec: 30
-  # instance: vm         # 两台 VM 想区分就各自改自己的 .wxmacro/instance.txt
 
 window:
   owner: 微信

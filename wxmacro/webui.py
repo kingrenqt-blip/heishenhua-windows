@@ -95,74 +95,51 @@ def _tail_logs(cfg, lines=200):
 
 
 def shared_db_status(cfg):
-    """共享台账（PostgreSQL game 库）连通状态（2026-11-26）。
+    """本机台账状态（2026-12-13 起只读本地，不再连 PostgreSQL）。
 
-    争霸页要能一眼看出「三台是不是在同一份台账上」：连上时主机能看到 VM 写的
-    场次/押注/档位；连不上时各机退回本地 jsonl（不共享），页面必须明示原因，
-    否则用户会以为数据同步了其实没有。
+    争霸页原来显示「三台是否在同一份库上」；现在各机只记本机台账，
+    这里返回本机的榜单张数与档位，页面据此标注「本地台账」。
     """
     db = getattr(scheduler, "ledgerdb", None)
-    try:
-        conf = db.db_conf(cfg) if db is not None else {}
-    except Exception:
-        conf = {}
-    if not conf.get("enabled"):
-        return {"on": False, "why": "未启用（ledger_db.enabled=false）"}
-    if db is None or not db.available(cfg):
-        return {"on": False, "why": (db.last_error() if db is not None else "") or "连接失败"}
+    if db is None:
+        return {"on": False, "why": "台账模块未加载"}
     info = db.stats(cfg) or {}
     tier = info.get("liujie_tier") or {}
-    return {"on": True,
-            "db": info.get("db") or "%s:%s/%s" % (conf.get("host"), conf.get("port"), conf.get("dbname")),
+    return {"on": True, "local": True,
+            "db": info.get("db") or "local:%s" % getattr(cfg, "state_dir", ""),
             "instance": info.get("instance"),
             "boards": info.get("liujie_boards"),
             "tier": tier.get("tier"), "tier_by": tier.get("by")}
 
 
 def counters_payload(cfg, day=None):
-    """各微信号今日次数（共享库 game.task_counter）：所有带上限的计数。
+    """各微信号今日次数（本地 ``.wxmacro/task_counter.jsonl``）。
 
-    2026-11-28 用户要求：所有和次数相关的都写进数据库，按设置的微信号昵称区分。
-    以前只有本机 state.json，主机看不到两台 VM 各做了几次，只能去 VM 跑诊断脚本。
-    现在各号按昵称写行，这里合并成「微信号 × 任务」表给控制台读。
+    2026-12-13 用户：不再共享数据，只读本机台账。每台按配置的微信号昵称
+    写行，这里按当天汇总成「微信号 × 任务」表。
     """
     db = getattr(scheduler, "ledgerdb", None)
     day = day or datetime.now().strftime("%Y-%m-%d")
     if db is None:
-        return {"day": day, "on": False, "why": "共享库模块未加载", "rows": []}
-    conf = db.db_conf(cfg)
-    if not conf.get("enabled"):
-        # 2026-12-13：没启共享库（Windows 那台没装 PG / IP 错）时读本地 JSONL 台账，
-        # 控制台照样能看到打怪等任务的当日次数，而不是一片空白。
-        rows = db.counters(cfg, day) or []
-        return {"day": day, "on": False, "local": True,
-                "why": "未启用共享库（ledger_db.enabled=false），读本机 task_counter.jsonl",
-                "rows": rows}
+        return {"day": day, "on": False, "why": "台账模块未加载", "rows": []}
     rows = db.counters(cfg, day) or []
-    on = bool(db.available(cfg))
-    return {"day": day, "on": on,
-            "why": "" if (on or rows) else (db.last_error() or "连接失败"),
-            "db": "%s:%s/%s" % (conf.get("host"), conf.get("port"), conf.get("dbname")),
+    return {"day": day, "on": True, "local": True,
+            "why": "" if rows else "本机还没有次数台账（任务跑一轮后会出现）",
             "rows": rows}
 
 
 def tasknotes_payload(cfg, limit=40):
-    """各实例最近的「任务结论」心跳（共享库 ledger_event / ledger='task'）。
+    """本机最近的「任务结论」心跳（``.wxmacro/task_notes.jsonl`` / ledger='task'）。
 
-    2026-11-28：用户问「两台虚拟机为什么不做争霸」，主机这边只能看到台账里没有
-    fire/halt，分不清是没调度、还是被窗口/群校验/门禁拦掉。任务每轮收尾都会写一条
-    status+why，这里汇总给控制台，三台机子「为什么没做」一眼能看出来。
+    任务每轮收尾都会写一条 status+why，这里汇总给控制台，
+    「为什么没做」一眼能看出来。2026-12-13 起只读本机文件。
     """
     db = getattr(scheduler, "ledgerdb", None)
     if db is None:
-        return {"on": False, "why": "共享库模块未加载", "rows": []}
-    conf = db.db_conf(cfg)
-    if not conf.get("enabled"):
-        return {"on": False, "why": "未启用（ledger_db.enabled=false）", "rows": []}
+        return {"on": False, "why": "台账模块未加载", "rows": []}
     rows = db.recent_tasks(cfg, limit=limit) or []
-    on = bool(db.available(cfg))
-    return {"on": on,
-            "why": "" if (on or rows) else (db.last_error() or "连接失败"),
+    return {"on": True, "local": True,
+            "why": "" if rows else "本机还没有任务心跳",
             "rows": rows}
 
 
@@ -749,8 +726,8 @@ function overviewHtml(){
   </div>
   <div class="kv dim">秘境任务随「启动定时循环」自动开跑，无需单独启动；今日已跑完停机后不会反复拉起。点「停止定时循环」会同时停秘境（等当前动作收尾后才返回，按钮会短暂显示「停止中…」）。只想保留秘境：停完再去秘境页点「重启秘境」。</div>
   <div class="panel" style="margin-top:10px;max-width:none">
-   <h2>各微信号今日次数（共享库）</h2>
-   <div class="kv dim">每台按配置的<b>微信号昵称</b>把当日所有「有上限」的次数（打怪 / 合欢 / 世界boss召唤 / 摘星兑换 / 乱斗 / 西行 / 飞升 / 九州等）写进 <b>game.task_counter</b>，这里合并显示（次数 / 上限）。列随实际上报的计数自动增减；更新时间一直在动说明那个号还在跑。</div>
+   <h2>各微信号今日次数（本机台账）</h2>
+   <div class="kv dim">每台按配置的<b>微信号昵称</b>把当日所有「有上限」的次数（打怪 / 合欢 / 世界boss召唤 / 摘星兑换 / 乱斗 / 西行 / 飞升 / 九州等）写进本机 <b>.wxmacro/task_counter.jsonl</b>，这里按当天汇总显示（次数 / 上限）。列随实际上报的计数自动增减；更新时间一直在动说明那个号还在跑。</div>
    <div style="overflow-x:auto">
    <table class="stat-table"><thead><tr><th>微信号</th><th class="nw">更新时间</th></tr></thead>
     <tbody id="cnt-body"><tr><td colspan="4" class="dim">加载中…</td></tr></tbody></table>
@@ -758,7 +735,7 @@ function overviewHtml(){
    <div class="kv dim" id="cnt-note"></div>
   </div>
   <div class="panel" style="margin-top:10px">
-   <h2>各微信号最近任务结论（共享库）</h2>
+   <h2>各微信号最近任务结论（本机台账）</h2>
    <div class="kv dim">每轮任务收尾都往 <b>game.ledger_event（ledger=task）</b> 写一条「发送 / 跳过 / 拒绝 + 原因」（同任务同结论 10 分钟只记一条）。某台机子「什么都不做」时看这里：<b>没有这个任务的行</b>＝没被调度（窗口/停用/线程停了）；<b>有行但 status=skipped</b>＝调度了却被拦，why 里写着原因。</div>
    <table class="stat-table"><thead><tr><th class="nw">时间</th><th>微信号</th><th>任务</th><th>结论</th><th>原因</th></tr></thead>
     <tbody id="tn-body"><tr><td colspan="5" class="dim">加载中…</td></tr></tbody></table>
@@ -1060,13 +1037,14 @@ async function fetchLiujie(){
         + (d.round_count == null ? '—' : d.round_count) + ' 场', 'value');
     set('lj-reason', (p.reason || '—') + (d.strategy === 'avoid' && p.exclude_name
         && p.exclude_name !== '—' ? '；下一场应援排除 ' + p.exclude_name : ''), 'kv');
-    // 共享台账（game 库）：三台是否共用同一份争霸数据
+    // 本机台账（2026-12-13 起不再共享数据库）：显示本机榜单张数与档位
     const sd = d.shared_db || {};
     const tierTxt2 = sd.tier == null ? '—' : (['100 万', '500 万', '1000 万'][sd.tier] || sd.tier);
     set('lj-shared', sd.on
-        ? '共享台账：已连接 ' + (sd.db || '') + ' · 本机 ' + (sd.instance || '?')
-          + ' · 共享档位 ' + tierTxt2 + (sd.tier_by ? '（' + sd.tier_by + '）' : '')
-        : '共享台账：未连接（' + (sd.why || '未知') + '）—— 本机只写本地台账，三台不共享',
+        ? '本机台账：' + (sd.db || '') + ' · 本机 ' + (sd.instance || '?')
+          + ' · 档位 ' + tierTxt2 + (sd.tier_by ? '（' + sd.tier_by + '）' : '')
+          + ' · 已结算 ' + (sd.boards == null ? '—' : sd.boards) + ' 张'
+        : '本机台账不可用（' + (sd.why || '未知') + '）',
         'kv dim' + (sd.on ? ' ok' : ' bad'));
     // 押注策略下拉：显示配置值（可能是 auto），hint 显示 auto 实际选中的策略
     const sel = document.getElementById('lj-strategy');
@@ -1931,7 +1909,7 @@ let _pollFails = 0;
 // 服务重启自动刷新用：记下首次拿到的 boot_id，变了就说明后端换了新进程，
 // 页面里的 HTML/JS 还是旧的，直接 location.reload() 一次拿新页面
 let _bootId = '';
-// 三台实例今日次数（共享库 task_counter）：10 秒一次，别跟着 2 秒轮询打库
+// 本机今日次数（.wxmacro/task_counter.jsonl）：10 秒一次
 let _cntAt = 0;
 // 已知计数的中文标签；表里按库里实际出现的 task 动态出列，未知名原样显示
 const CNT_LABEL = {daguai:'打怪', hehuan:'合欢魔主', worldboss_summon:'世界boss召唤',
@@ -1952,9 +1930,9 @@ function paintCounters(d){
   if (!body) return;
   const rows = d.rows || [];
   if (!rows.length){
-    body.innerHTML = '<tr><td colspan="4" class="dim">今天还没有实例上报次数'
-      + (d.on ? '' : '（共享库：' + esc(d.why || '未连上') + '）') + '</td></tr>';
-    if (note) note.textContent = d.db ? ('库：' + d.db + (d.on ? ' · 已连接' : ' · 未连接')) : '';
+    body.innerHTML = '<tr><td colspan="4" class="dim">今天还没有次数台账'
+      + (d.on ? '' : '（' + esc(d.why || '台账未加载') + '）') + '</td></tr>';
+    if (note) note.textContent = '本机台账 .wxmacro/task_counter.jsonl';
     return;
   }
   const by = {};
@@ -1980,9 +1958,9 @@ function paintCounters(d){
     const last = ats.length ? String(ats[ats.length - 1]).replace('T', ' ').slice(0, 19) : '—';
     return '<tr><td>' + esc(inst) + '</td>' + cells + '<td class="nw dim">' + esc(last) + '</td></tr>';
   }).join('');
-  if (note) note.textContent = d.db ? ('库：' + d.db + (d.on ? ' · 已连接' : ' · 未连接')) : '';
+  if (note) note.textContent = '本机台账 .wxmacro/task_counter.jsonl';
 }
-// 各实例最近任务结论（共享库 ledger_event / ledger=task）：跟次数表同频刷新
+// 本机最近任务结论（.wxmacro/task_notes.jsonl）：跟次数表同频刷新
 let _tnAt = 0;
 async function loadTaskNotes(force){
   if (!force && Date.now() - _tnAt < 10000) return;
@@ -2000,8 +1978,8 @@ function paintTaskNotes(d){
   const rows = d.rows || [];
   if (!rows.length){
     body.innerHTML = '<tr><td colspan="5" class="dim">还没有任务心跳'
-      + (d.on ? '' : '（共享库：' + esc(d.why || '未连上') + '）')
-      + '；两台 VM 要先跑一次「同步并重启.bat」才会开始写</td></tr>';
+      + (d.on ? '' : '（' + esc(d.why || '台账未加载') + '）')
+      + '；任务跑一轮后会出现</td></tr>';
     if (note) note.textContent = '';
     return;
   }

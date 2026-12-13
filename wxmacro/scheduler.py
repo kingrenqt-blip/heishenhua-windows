@@ -949,24 +949,23 @@ def peer_excluded(cfg, now=None):
 def publish_peer_bet(cfg, faction, amount, now=None, slot=None):
     """押注成功后广播当日阵营。
 
-    2026-11-26 用户：主通道改成共享库（game.liujie_bet）——主机 + 两台 VM 写同一
-    张表，不依赖 VMware 共享目录有没有挂上。共享目录的 json 仍照写（旧部署/共享
-    目录可用时双保险）。两边都失败只记台账，绝不影响发送主流程。
-    返回共享目录路径；只写进数据库时返回 "db"；都没写成功返回 None。
+    2026-12-13 起不再用共享数据库：押注先写本机台账（.wxmacro/liujie_bets.json），
+    共享目录的 json 仍照写（旧部署/共享目录可用时双保险）。都失败只记台账，
+    绝不影响发送主流程。返回 "local"（写进本机台账）或共享目录路径；都没写成功返回 None。
     """
     if faction not in FACTION_FULL:
         return None
     now = now or datetime.now()
     today = now.strftime("%Y-%m-%d")
     slot = slot or now.strftime("%H:%M")
-    # 共享库不看 publish_peer 开关：只要 ledger_db 启用它就是新的共享通道
-    db_ok = ledgerdb.liujie_record_bet(cfg, today, slot, faction, amount)
+    # 本机台账不看 publish_peer 开关：先记本机，后续控制台/策略都读这份
+    local_ok = ledgerdb.liujie_record_bet(cfg, today, slot, faction, amount)
     if not peer_publish_enabled(cfg):
-        return "db" if db_ok else None
+        return "local" if local_ok else None
     d = peer_write_dir(cfg)
     if not d:
         record(cfg, "peer_publish_skip", reason="找不到共享目录（WXMACRO_PEER_DIR / WXMACRO_SHARE_SRC / VMware 共享）")
-        return "db" if db_ok else None
+        return "local" if local_ok else None
     # 每台 VM 写自己的文件，别和另一台读-改-写同一个（2026-11-24 两台同时多开）
     side = peer_side(cfg)
     path = os.path.join(d, peer_file_name(cfg))

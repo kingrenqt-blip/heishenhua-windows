@@ -29,9 +29,8 @@ class Config:
         self.tasks = raw.get("tasks", []) or []
         self.forbidden = raw.get("forbidden", []) or []
         self.liujie = raw.get("liujie", {}) or {}
-        # 共享台账（PostgreSQL）：主机 + 虚拟机多任务共用一份争霸数据。
-        # 缺失整段 = 不启用，本地 jsonl 照旧写（见 ledgerdb.py）。
-        self.ledger_db = raw.get("ledger_db", {}) or {}
+        # 台账实例名（可选的顶层 instance）：同机双开时区分两份本机台账
+        self.instance = str(raw.get("instance") or "")
         self.heishi = raw.get("heishi", {}) or {}
         self.equip = raw.get("equip", {}) or {}
         self.zhenling = raw.get("zhenling", {}) or {}
