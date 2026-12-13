@@ -4033,7 +4033,7 @@ def _note_task_result(cfg, task, result):
         ledgerdb.append(cfg, "task", {
             "ts": datetime.now().isoformat(timespec="seconds"),
             "task": name, "event": status, "status": status, "why": why,
-        })
+        }, instance=counter_instance(cfg))
     except Exception:
         pass
 
