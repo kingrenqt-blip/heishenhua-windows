@@ -7070,6 +7070,62 @@ class TestLuandouRestoreChat(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class TestLetaiRestoreChat(unittest.TestCase):
+    """2026-12-13 用户：擂台未入选/散场后也要切回默认群（与乱斗同坑），只切一次。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ltrestore_")
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(LEVEL10_YAML)
+        self.cfg = Config.load(path)
+        self.state = safety.State(self.cfg)
+        self.day = time.strftime("%Y-%m-%d")
+        self.state.data["letai"] = {"day": self.day}
+        self.default = "部落4~15本2群"
+        scheduler._GROUP_STATE.update(name="部落常驻", silent_since=0.0)
+
+    def tearDown(self):
+        scheduler._GROUP_STATE.update(name="", silent_since=0.0)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self):
+        calls = []
+
+        def fake_switch(cfg, win, target):
+            calls.append(target)
+
+        with mock.patch.object(scheduler.act, "switch_chat", side_effect=fake_switch), \
+             mock.patch.object(scheduler.safety, "default_target", return_value=self.default), \
+             mock.patch.object(scheduler.safety, "verify_target",
+                               return_value={"matched": self.default, "title_text": self.default}), \
+             mock.patch.object(scheduler.capture, "capture", return_value=object()), \
+             mock.patch.object(scheduler.capture, "title_crops", return_value=[]), \
+             mock.patch.object(scheduler, "record"), \
+             mock.patch.object(scheduler, "record_ledger"):
+            ok = scheduler._letai_restore_chat_if_done(self.cfg, object(), self.state)
+        return ok, calls
+
+    def test_halt_triggers_restore(self):
+        self.state.data["letai"]["halt"] = "未入选"
+        ok, calls = self._run()
+        self.assertTrue(ok)
+        self.assertEqual(calls, [self.default])
+        self.assertEqual(self.state.data["letai"].get("restored"), self.day)
+
+    def test_only_once_per_day(self):
+        self.state.data["letai"].update(halt="未入选", restored=self.day)
+        ok, calls = self._run()
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+
+    def test_other_day_no_restore(self):
+        self.state.data["letai"] = {"day": "1999-01-01", "halt": "未入选"}
+        ok, calls = self._run()
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])
+
+
 class TestLevel10AndLuandouConfig(unittest.TestCase):
     """真实 config.yaml：十级奖励 08:00 读台账，乱斗报名 13:00 且限百级群。"""
 

@@ -6359,25 +6359,25 @@ def _luandou_priority_block(cfg, state, name):
     return None
 
 
-def _luandou_restore_chat_if_done(cfg, win, state):
-    """乱斗散场/窗口结束后，把群从百级群切回默认群（用户 2026-12-09）。
+def _restore_chat_after_group_task(cfg, win, state, task_name, state_key):
+    """任务散场/窗口结束后，把群从它的锁定群切回默认群。
 
-    乱斗任务锁百级群（group=部落常驻）；散场后默认白名单里也含「部落常驻」，
-    后续任务的 _ensure_chat 校验会命中、不再切走，群整夜卡在百级群。这里在
-    「今天乱斗已结束」（routine 写了 halt，或当前时间已过 luandou_a 窗口最晚
-    结束时刻）时主动切回 default_target；只切一次（state.luandou.restored
-    记当天日期），成败都不每 tick 重试。当前已是默认群就直接标 restored 跳过。
-    只在乱斗今天真正跑过（state.luandou.day==今天）才生效，没打的日子不动群。
+    2026-12-13 从乱斗推广为通用：乱斗/擂台都锁百级群（group=部落常驻），散场后
+    默认白名单里也含「部落常驻」，后续任务的 _ensure_chat 校验会命中、不再切走，
+    群整夜卡在百级群。这里在「今天该任务已结束」（routine 写了 halt，或当前时间
+    已过其窗口最晚结束时刻）时主动切回 default_target；只切一次（restored 记当天
+    日期），成败都不每 tick 重试。当前已是默认群就直接标 restored 跳过。
+    只在该任务今天真正跑过（state.<key>.day==今天）才生效，没打的日子不动群。
     """
     if state is None:
         return False
     day = time.strftime("%Y-%m-%d")
-    d = state.data.get("luandou") or {}
+    d = state.data.get(state_key) or {}
     if d.get("day") != day or d.get("restored") == day:
         return False
     done = bool(d.get("halt"))
     if not done:
-        task = next((t for t in cfg.tasks if t.get("name") == "luandou_a"), None)
+        task = next((t for t in cfg.tasks if t.get("name") == task_name), None)
         windows = (task or {}).get("window") or []
         now = datetime.now()
         last_end = None
@@ -6408,9 +6408,23 @@ def _luandou_restore_chat_if_done(cfg, win, state):
         ok, why = False, str(exc)[:160]
     d["restored"] = day
     state.save()
-    record(cfg, "luandou", action="restore_chat", ok=ok, to=target, why=why)
-    record_ledger(cfg, "luandou", event="restore_chat", ok=ok, to=target, why=why)
+    record(cfg, state_key, action="restore_chat", ok=ok, to=target, why=why)
+    record_ledger(cfg, state_key, event="restore_chat", ok=ok, to=target, why=why)
     return ok
+
+
+def _luandou_restore_chat_if_done(cfg, win, state):
+    """乱斗散场/窗口结束后切回默认群（用户 2026-12-09）。"""
+    return _restore_chat_after_group_task(cfg, win, state, "luandou_a", "luandou")
+
+
+def _letai_restore_chat_if_done(cfg, win, state):
+    """擂台未入选/已淘汰/窗口结束后切回默认群（用户 2026-12-13）。
+
+    擂台锁百级群，散场（未入选 halt 或 20:30 窗口结束）后若停留百级群，
+    后续任务 _ensure_chat 会命中白名单不再切走，群整夜卡住——与乱斗同坑。
+    """
+    return _restore_chat_after_group_task(cfg, win, state, "letai_a", "letai")
 
 
 def _run_luandou(cfg, win, scale, state):
@@ -8919,9 +8933,11 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                 state.refresh_task_cfg()
                 win = capture.find_window(cfg)
                 img = capture.capture(win)
-                # 乱斗散场/窗口结束后切回默认群（用户 2026-12-09）；失败不阻塞主循环
+                # 乱斗/擂台散场或窗口结束后切回默认群（用户 2026-12-09 / 2026-12-13）；
+                # 失败不阻塞主循环。擂台也锁百级群，未入选 halt 后同样要切回。
                 try:
                     _luandou_restore_chat_if_done(cfg, win, state)
+                    _letai_restore_chat_if_done(cfg, win, state)
                 except Exception:
                     pass
                 if state.data.pop("sched_error", None) is not None:
