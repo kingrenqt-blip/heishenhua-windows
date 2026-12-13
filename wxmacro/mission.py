@@ -313,6 +313,11 @@ def parse_bag_pass(blob):
         if any(k in s for k in PASS_PRICE_HINTS):
             return 0
         return 1
+    # 2026-12-13 用户实测：「背包#秘境」没令时回
+    # 「背包中没有名称含「秘境」的物品」——旧逻辑只认「未找到/暂无」，
+    # 这句读成 None（读不出）→ 直接停手不买，用户要求这种就买 1 张令。
+    if any(k in s for k in ("没有名称含", "没有名称包含", "无名称含", "不含名称")):
+        return 0
     if any(k in s for k in ("未找到", "暂无", "没有找到", "背包为空", "无物品")):
         return 0
     # 完整背包列表（带 [编号] 或「背包已使用 x/y」页脚）里没有通行令 → 确实缺令

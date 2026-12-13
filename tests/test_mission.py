@@ -1871,6 +1871,20 @@ class TestPassReplyFromIncidentLog(unittest.TestCase):
         self.assertFalse(is_pass_short("购买成功获得:秘境通行令x1(背包#102)消耗:10,000,000"))
         self.assertFalse(is_pass_short("@skyx今日已探索或扫荡过【佛界】,每界每天仅可手动进入一次"))
 
+    def test_bag_empty_keyword_reply_counts_as_zero(self):
+        """2026-12-13 用户：背包回「没有名称含「秘境」的物品」要按 0 张去买令。"""
+        from wxmacro.mission import parse_bag_pass
+
+        self.assertEqual(parse_bag_pass("背包中没有名称含「秘境」的物品"), 0)
+        self.assertEqual(parse_bag_pass("@sky背包中没有名称含「秘境」的物品，可通过金币商店购买"), 0)
+
+    def test_empty_bag_reply_buys_pass_once(self):
+        m, calls = self._leave_fixture("背包中没有名称含「秘境」的物品")
+        m._leave_realm()
+        self.assertEqual(calls.count("金币购买#33"), 1)
+        self.assertEqual(m.data["pass_bought"]["count"], 1)
+        self.assertIsNone(m._error)
+
     def test_leave_realm_no_pass_buys_exactly_once(self):
         m, calls = self._leave_fixture(self.REAL_BAG)
         m._leave_realm()
