@@ -9003,7 +9003,12 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                     record(cfg, "task_fire", task=task["name"],
                            status=out.get("status"), why=out.get("why"))
                     if out.get("status") == "halted":
-                        return
+                        # 2026-12-13：halted 只表示「该任务今日停止」，任务自身已写
+                        # halt_day / task_halt 当日防重（万灵/争霸/乱斗/擂台均如此）。
+                        # 绝不能 return 退出整个 run_loop —— 否则乱斗 19:06 散场会把
+                        # 当晚 19:40 擂台报名、20:00 擂台进攻、世界boss、双修等全部带走
+                        # （本次事故根因）。西行早用 skipped 绕过此坑（见 6064 注释）。
+                        record(cfg, "task_day_halt", task=task["name"], why=out.get("why"))
                     state.fingerprint = None
             except capture.WindowNotFound as exc:
                 _safe_print(json.dumps({"status": "waiting-window", "why": str(exc)}, ensure_ascii=False))

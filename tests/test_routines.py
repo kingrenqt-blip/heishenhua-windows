@@ -806,6 +806,36 @@ class TestEffectiveTasks(unittest.TestCase):
             scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0, stop_event=stop)
         self.assertEqual(calls, ["boss_a"])
 
+    def test_run_loop_halted_task_does_not_kill_scheduler(self):
+        """2026-12-13 事故：乱斗散场返回 halted 不应退出整个调度循环，
+        否则当晚 19:40 擂台报名、20:00 擂台进攻、世界boss、双修全被带走。
+        halted 只停该任务当日（任务自身已写 task_halt 防重），后续任务照常。"""
+        import threading
+
+        self._disable_all()
+        self.state.set_task_cfg("boss_a", {"enabled": True})
+        self.state.set_task_cfg("daguai", {"enabled": True})
+        stop = threading.Event()
+        calls = []
+
+        def boom(cfg, state, task, execute, reason=""):
+            calls.append(task["name"])
+            if task["name"] == "boss_a":
+                return {"task": task["name"], "status": "halted", "why": "某活动散场"}
+            return {"task": task["name"], "status": "sent"}
+
+        with mock.patch.object(capture, "find_window", return_value=object()), \
+             mock.patch.object(capture, "capture", return_value=object()), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch("wxmacro.scheduler.ocr.recognize", return_value=[]), \
+             mock.patch.object(self.state, "due", return_value=(True, "test")), \
+             mock.patch.object(scheduler, "_pending_window_task", return_value=None), \
+             mock.patch.object(scheduler, "execute_task", side_effect=boom):
+            scheduler.run_loop(self.cfg, self.state, True, once=True, tick_sec=0, stop_event=stop)
+        self.assertIn("boss_a", calls)
+        # 关键断言：halted 之后 daguai 仍必须被执行（旧行为会 return 把它跳过）
+        self.assertIn("daguai", calls)
+
     def test_run_loop_worldboss_background_does_not_block_others(self):
         # 世界boss 一轮几分钟：在后台线程里跑，主循环不等它、其他任务照常执行
         import threading
