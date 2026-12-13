@@ -758,8 +758,13 @@ function overviewHtml(){
   </div>
   <div class="panel" style="margin-top:10px">
    <h2>目标群（发送前校验）</h2>
-   <div class="kv dim">标题区命中任一勾选的群名才发送。勾选结果存在本机 .wxmacro 覆盖文件里，VM 同步代码不会冲掉。勾一个为「默认群」后，当前会话不在目标群时会自动切过去，切完重新校验，对不上仍然不发。</div>
+   <div class="kv dim">标题区命中任一勾选的群名才发送。勾选结果存在本机 .wxmacro 覆盖文件里，VM 同步代码不会冲掉。勾一个为「默认群」后，当前会话不在目标群时会自动切过去，切完重新校验，对不上仍然不发。候选里没有的群名可直接在下面输入，随保存一起加入白名单并勾选。</div>
    <div id="target-body"><span class="dim">加载中…</span></div>
+   <div class="row" style="margin:6px 0 2px">
+    <input type="text" id="tg-custom" style="flex:1;min-width:240px;margin:0"
+           placeholder="手动输入群名（多个用逗号分隔），点「保存目标群设置」后生效"
+           oninput="targetDirty=true">
+   </div>
    <div class="kv"><b>默认群（自动切群的目标）</b><div id="tg-default-box" class="slot-box"></div></div>
    <label class="chk" style="margin-top:4px"><input type="checkbox" id="tg-auto" onchange="targetDirty=true"> 不在目标群时自动切到默认群</label>
    <div class="kv dim" id="tg-runtime"></div>
@@ -1806,16 +1811,21 @@ async function loadTarget(){
 
 async function saveTarget(){
   const res = document.getElementById('target-res');
-  const names = targetChecked();
+  // 2026-12-13 用户：群名除了勾选候选，也支持直接输入新群名，随保存一起进白名单。
+  const extra = ((document.getElementById('tg-custom') || {}).value || '')
+    .split(/[,，、;；]/).map(s => s.trim()).filter(Boolean);
+  const names = Array.from(new Set(targetChecked().concat(extra)));
   const radio = document.querySelector('input[name=tg-default]:checked');
   const autoEl = document.getElementById('tg-auto');
   const auto = autoEl ? autoEl.checked : true;
-  if (!names.length){ toast('至少勾选一个群名'); return; }
+  if (!names.length){ toast('至少勾选一个群名，或输入新群名'); return; }
   if (res) res.textContent = '保存中…';
   const r = await post('/api/target', {title_contains: names, default: radio ? radio.value : '', auto_switch: auto});
   if (res) res.textContent = JSON.stringify(r, null, 2);
   if (!r.ok){ toast(r.why || '保存失败'); return; }
   targetDirty = false;
+  const customEl = document.getElementById('tg-custom');
+  if (customEl) customEl.value = '';
   TARGET = Object.assign({}, TARGET, {
     title_contains: r.title_contains, default: r.default || '',
     auto_switch: r.auto_switch, candidates: r.candidates || TARGET.candidates
