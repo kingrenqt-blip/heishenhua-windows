@@ -1683,25 +1683,93 @@ _ZHENFA_PIECE_RE = re.compile(
     r"([\u4e00-\u9fff]{3,8})(%s)[•.·]?(?:(\d+)级|(未刻画|尚未刻画|未激活))"
     % _ZHENFA_MARK_RE
 )
+# 2026-12-13 用户（飞龙在天面板）：槽位固定顺序，1 武器、2 头盔 … 10 披风。
+# 旧解析靠「名字+卦位」顺序数序号，未刻画的槽位没有卦位会整行跳过，
+# 序号随之错位（甚至把「还有 9 件未刻画」误判成全部刻完）。
+ZHENFA_SLOT_NAMES = {
+    "武器": 1, "头盔": 2, "衣甲": 3, "裤子": 4, "鞋子": 5,
+    "手套": 6, "项链": 7, "戒指": 8, "腰带": 9, "披风": 10,
+}
+# OCR 常见变体（实测「腰带」会被读成「搜帝」）
+ZHENFA_SLOT_ALIASES = {"搜帝": 9, "腰袋": 9, "項鏈": 7, "头盔": 2}
+_ZHENFA_LABEL_RE = re.compile(
+    r"(%s)[：:]" % "|".join(sorted(list(ZHENFA_SLOT_NAMES) + list(ZHENFA_SLOT_ALIASES),
+                                 key=len, reverse=True)))
+_ZHENFA_GAP_RE = re.compile(
+    r"(%s)应为(%s)" % ("|".join(sorted(list(ZHENFA_SLOT_NAMES) + list(ZHENFA_SLOT_ALIASES),
+                                       key=len, reverse=True)), _ZHENFA_MARK_RE))
+
+
+def _zhenfa_slot_of(label):
+    return ZHENFA_SLOT_NAMES.get(label) or ZHENFA_SLOT_ALIASES.get(label)
+
+
+def parse_zhenfa_gaps(blob):
+    """「缺口」段：· 头盔应为兑（当前未刻画）→ [{slot:2, name:头盔, mark:兑}]。
+
+    2026-12-13 用户（飞龙在天）：这版面板只有缺口段给出卦位，身上刻画未刻画的
+    槽位不带卦位，必须靠这里拿到「刻画#2#兑」这样的参数。"""
+    compact = (blob or "").replace(" ", "").replace("\u3000", "")
+    out = {}
+    for label, mark in _ZHENFA_GAP_RE.findall(compact):
+        slot = _zhenfa_slot_of(label)
+        if slot and slot not in out:
+            out[slot] = {"slot": slot, "name": label, "mark": mark}
+    return [out[s] for s in sorted(out)]
 
 
 def parse_zhenfa(blob):
-    """「我的阵法」→ 已激活套装、生效等级、每件装备的刻画与等级。"""
-    compact = blob.replace(" ", "")
+    """「我的阵法」→ 已激活套装、生效等级、每件装备的刻画与等级。
+
+    2026-12-13：改为按「武器/头盔/…/披风：」标签切段定位序号，未刻画的槽位
+    也照常进列表（mark 可能为空，由缺口段补），避免序号错位。"""
+    compact = (blob or "").replace(" ", "").replace("\u3000", "")
     out = {"pieces": []}
     m = re.search(r"已激活[：:]?([\u4e00-\u9fff]{2,4}阵)[•.·]?([\u4e00-\u9fff]{2,8})生效等级\s*(\d+)", compact)
     if m:
         out["set"] = "%s•%s" % (m.group(1), m.group(2))
         out["set_level"] = int(m.group(3))
-    for idx, m in enumerate(_ZHENFA_PIECE_RE.finditer(compact), start=1):
-        name, mark, lv, uncarved = m.groups()
+    hits = [(mm.start(), mm.end(), mm.group(1)) for mm in _ZHENFA_LABEL_RE.finditer(compact)]
+    for i, (start, end, label) in enumerate(hits):
+        slot = _zhenfa_slot_of(label)
+        if not slot:
+            continue
+        seg = compact[end:hits[i + 1][0] if i + 1 < len(hits) else len(compact)]
+        seg = seg.split("缺口")[0].split("未激活")[0]
+        carved = not re.search(r"未刻画|尚未刻画|未激活", seg)
+        pm = re.search(r"([\u4e00-\u9fff]{2,12}?)(%s)[•.·]?(\d+)级" % _ZHENFA_MARK_RE, seg)
+        raw = re.sub(r"(未刻画|尚未刻画|未激活).*$", "", seg)
+        name = ""
+        if pm:
+            name = pm.group(1)
+        else:
+            nm = re.match(r"([\u4e00-\u9fff]{2,12})", raw)
+            name = nm.group(1) if nm else ""
+            # 未刻画行可能是「名字+卦位」（如 精卫衔石链乾 未刻画）：尾部卦位不算名字
+            for mk in sorted(ZHENFA_MARKS, key=len, reverse=True):
+                if name.endswith(mk):
+                    name = name[:-len(mk)]
+                    break
+        mark = pm.group(2) if pm else None
+        if mark is None and not carved:
+            mm = re.search(_ZHENFA_MARK_RE, raw)
+            mark = mm.group(0) if mm else None
         out["pieces"].append({
-            "slot": idx,
+            "slot": slot,
             "name": name,
             "mark": mark,
-            "level": int(lv) if lv else 0,
-            "carved": not uncarved,
+            "level": int(pm.group(3)) if pm else 0,
+            "carved": carved,
         })
+    out["pieces"].sort(key=lambda p: p["slot"])
+    if not out["pieces"]:
+        # 兼容旧格式（没有槽位标签、仅「名字+卦位+等级」连排）
+        for idx, pm in enumerate(_ZHENFA_PIECE_RE.finditer(compact), start=1):
+            name, mark, lv, uncarved = pm.groups()
+            out["pieces"].append({
+                "slot": idx, "name": name, "mark": mark,
+                "level": int(lv) if lv else 0, "carved": not uncarved,
+            })
     return out
 
 
@@ -4860,10 +4928,13 @@ def _run_zhenfa_carve(cfg, win, scale, state, task):
         return out
 
     def pending(blob):
-        """待刻清单：按槽位排序；游戏明确提示的卦位覆盖面板同槽位的卦位。"""
+        """待刻清单：按槽位排序；「缺口」段游戏给的目标卦位最权威，覆盖面板同名槽位。"""
         todo = {}
         for p in uncarved(blob):
-            todo[p["slot"]] = {"slot": p["slot"], "mark": p["mark"], "name": p.get("name")}
+            if p.get("mark") in ZHENFA_MARKS:
+                todo[p["slot"]] = {"slot": p["slot"], "mark": p["mark"], "name": p.get("name")}
+        for p in parse_zhenfa_gaps(blob):
+            todo[p["slot"]] = dict(todo.get(p["slot"]) or {}, **p)
         for p in hinted(blob):
             todo[p["slot"]] = dict(todo.get(p["slot"]) or {}, **p)
         return [todo[s] for s in sorted(todo)]
@@ -4874,13 +4945,16 @@ def _run_zhenfa_carve(cfg, win, scale, state, task):
         cmd = "刻画#%d#%s" % (p["slot"], p["mark"])
         reply = _query_reply(cfg, win, scale, cmd, accept=carve_accept,
                              timeout=20, changed=False)
+        # 2026-12-13 用户：缺材料时游戏会直接回缺什么，记下来别当成功。
+        short = bool(re.search(r"不足|缺少|缺材料|不够|无法", reply or ""))
         items.append({"slot": p["slot"], "mark": p["mark"], "name": p.get("name"),
-                      "reply": (reply or "")[:160], "ok": bool(reply)})
+                      "reply": (reply or "")[:160], "ok": bool(reply) and not short,
+                      "why": "缺材料" if short else None})
 
     panel = _query_reply(cfg, win, scale, "我的阵法", accept=panel_accept,
                          timeout=20, changed=False)
     pieces = parse_zhenfa(panel).get("pieces") or []
-    if not pieces:
+    if not pieces and not parse_zhenfa_gaps(panel):
         # 面板读不出绝不关开关：防止 OCR 抖动把「还没刻完」误判成「全部刻完」。
         return {"status": "failed", "why": "我的阵法面板读不出，不刻画（防误判自动关闭）"}
     todo = pending(panel)
@@ -5654,6 +5728,11 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                              timeout=20, changed=False)
         pieces_by_slot = {p["slot"]: p for p in parse_zhenfa(panel)["pieces"]
                           if isinstance(p.get("slot"), int)}
+        # 2026-12-13：「缺口」段才是这版面板给目标卦位的地方，补进槽位表，
+        # 否则未刻画的槽位读不到卦位会被跳过（升级又被拒「尚未刻画」）。
+        for gap in parse_zhenfa_gaps(panel):
+            pieces_by_slot[gap["slot"]] = {"slot": gap["slot"], "mark": gap["mark"],
+                                           "carved": False, "name": gap.get("name")}
         # 升级优先级（用户 2026-12-06 阵法图鉴）：按槽位当前刻画的卦位被动价值排序，
         # 默认 巽(减CD) > 乾(单体连击) > 兑(比例伤害) > 离(群攻) > 坤(续航)
         # > 艮(减伤) > 坎(反击) > 震(防守控制)；生门/开门无独立被动，排最后。

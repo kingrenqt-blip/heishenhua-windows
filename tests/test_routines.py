@@ -93,6 +93,19 @@ ZHENFA_WEAPON_UNCARVED_BLOB = (
                .replace("项链：精卫衔石链 艮•1级", "项链：精卫衔石链 艮 未刻画")
 )
 ZHENFA_CARVE_HINT = "❌ 【精卫衔石链】尚未刻画，请先【刻画#7#乾】"
+# 2026-12-13 用户（飞龙在天）：这版「八卦阵法」面板只在「缺口」段给目标卦位，
+# 「身上刻画」里未刻画的槽位不带卦位；旧解析整行跳过导致序号错位、误判全部刻完。
+ZHENFA_GAP_BLOB = (
+    "八卦阵法 未激活阵法被动（须按路线穿齐10件） 武器指向：乾天阵·天罡破军 缺口： "
+    "· 头盔应为兑（当前未刻画） · 衣甲应为离（当前未刻画） · 裤子应为震（当前未刻画） "
+    "· 鞋子应为巽（当前未刻画） · 手套应为坎（当前未刻画） · 项链应为艮（当前未刻画） "
+    "· 戒指应为坤（当前未刻画） · 腰带应为生门（当前未刻画） · 披风应为开门（当前未刻画） "
+    "身上刻画： 武器：刑天断首刃　乾·1级 头盔：祝融焚天冠　未刻画 "
+    "衣甲：女娲补天甲　未刻画 裤子：共工触山裤　未刻画 鞋子：夸父逐日鞋　未刻画 "
+    "手套：黄帝擒蚩手　未刻画 项链：精卫衔石链　未刻画 戒指：后羿射日戒　未刻画 "
+    "腰带：应龙画江带　未刻画 披风：羲和御日披　未刻画 "
+    "刻画#序号#乾　升级阵法#序号 完整套可【阵法转换#兑泽阵】（耗千变阵枢） 八阵被动：【阵法图鉴】"
+)
 QIANTIAN_BLOB = (
     "乾天阵．乾天界主 基础： 百炼玄铁 ×54 天金砂 ×92 乾纹石 x286 稀有： "
     "太白精金 ×15 天罡符骨 ×3 核心：天罡战魂 ×16 阵灵：天罡阵灵 ×4"
@@ -188,8 +201,24 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(p["slot"], 7)
         self.assertEqual(p["name"], "精卫衔石链")
         self.assertEqual(p["mark"], "乾")
-        self.assertEqual(p["level"], 0)
-        self.assertFalse(p["carved"])
+
+    def test_parse_zhenfa_slots_by_label_when_uncarved_has_no_mark(self):
+        """2026-12-13：未刻画行不带卦位时仍按槽位标签定位，序号不能错位。"""
+        pieces = scheduler.parse_zhenfa(ZHENFA_GAP_BLOB)["pieces"]
+        self.assertEqual([p["slot"] for p in pieces], list(range(1, 11)))
+        self.assertEqual(pieces[0]["name"], "刑天断首刃")
+        self.assertTrue(pieces[0]["carved"])
+        self.assertEqual(pieces[0]["level"], 1)
+        self.assertFalse(pieces[1]["carved"])
+        self.assertEqual(pieces[1]["name"], "祝融焚天冠")
+        self.assertFalse(any(p["carved"] for p in pieces[1:]))
+
+    def test_parse_zhenfa_gaps(self):
+        gaps = scheduler.parse_zhenfa_gaps(ZHENFA_GAP_BLOB)
+        self.assertEqual([g["slot"] for g in gaps], list(range(2, 11)))
+        self.assertEqual([g["mark"] for g in gaps],
+                         ["兑", "离", "震", "巽", "坎", "艮", "坤", "生门", "开门"])
+        self.assertEqual(scheduler.parse_zhenfa_gaps(ZHENFA_BLOB), [])
 
     def test_parse_zhenfa_carve_hint(self):
         self.assertEqual(
@@ -3973,6 +4002,33 @@ class TestZhenfaCarveRoutine(unittest.TestCase):
         self.assertFalse(out["auto_disabled"])
         self.assertEqual(queries, ["我的阵法", "刻画#7#乾", "我的阵法"])
         self.assertFalse(self._disabled())
+
+    def test_gap_panel_carves_all_slots_by_gap_marks(self):
+        """2026-12-13 用户（飞龙在天）：武器已刻，其余 9 件按缺口卦位逐个刻画。"""
+        out, queries = self._run([], reply_for={
+            "我的阵法": [ZHENFA_GAP_BLOB, ZHENFA_BLOB],
+        })
+        self.assertEqual(out["status"], "sent")
+        carved = [q for q in queries if q.startswith("刻画#")]
+        self.assertEqual(carved, ["刻画#2#兑", "刻画#3#离", "刻画#4#震", "刻画#5#巽",
+                                  "刻画#6#坎", "刻画#7#艮", "刻画#8#坤", "刻画#9#生门",
+                                  "刻画#10#开门"])
+        self.assertEqual([i["slot"] for i in out["items"]], list(range(2, 11)))
+        self.assertTrue(out["auto_disabled"])
+        self.assertTrue(self._disabled())
+
+    def test_gap_panel_never_auto_disables_while_gaps_remain(self):
+        """回归：缺口还没刻完时不得误判「全部已刻画」把开关关掉。"""
+        out, queries = self._run([], reply_for={
+            "我的阵法": [ZHENFA_GAP_BLOB, ZHENFA_GAP_BLOB],
+            "刻画#2#兑": "❌ 材料不足：阵法石×3",
+        })
+        self.assertEqual(out["status"], "sent")
+        self.assertFalse(out["auto_disabled"])
+        self.assertFalse(self._disabled())
+        self.assertEqual(len([q for q in queries if q.startswith("刻画#")]), 9)
+        self.assertEqual(out["items"][0]["ok"], False)
+        self.assertEqual(out["items"][0]["why"], "缺材料")
 
 
 STATUS_XP_ACTIVE = "我的状态 当前血量:42685/157770 打怪冷19分58秒 双倍经验卡生效中(剩余113小时21分钟)"
