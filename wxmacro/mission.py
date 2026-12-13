@@ -2016,6 +2016,15 @@ class Mission:
                     break
                 # 秘境任务 24 小时可做（用户 2026-11-19），不设静默时段
                 try:
+                    # 2026-12-14：摘星楼爬塔期间秘境整体暂停，不再只挡 fight()。
+                    # 实测第 4/7 层两次卡死：秘境的探索/赶路/镇魂指令与摘星同群
+                    # 交织，把摘星回执刷出消息区，摘星连续 3 轮读不到回执只能
+                    # miss_pause 停手。这里每轮开头让路，摘星收工（或标记到期）
+                    # 后自动恢复；fight() 入口的既有检查保留作双保险。
+                    if scheduler.zhaixing_active(self.cfg):
+                        self._phase = "等待摘星楼"
+                        self.stop_flag.wait(20)
+                        continue
                     self._seed_counts()
                     if self._finished:
                         break
@@ -2750,6 +2759,11 @@ class Mission:
         # （CD 中不回复）后写进共用池，下一场战斗与世界boss都避开它。
         for _ in range(max_hits):
             if self.stop_flag.is_set():
+                return None
+            # 2026-12-14：连战循环内也要让路摘星楼——入口检查后才开打的战斗，
+            # 摘星 active 时继续出手会抢共用冷却、把摘星回执刷出消息区。
+            if scheduler.zhaixing_active(self.cfg):
+                self.log("摘星楼进行中，中断本场秘境连战")
                 return None
             if total_hits >= 80:
                 self.log("连战已出手 80 次，先回主循环重新读状态", "warn")
