@@ -20,6 +20,10 @@ from . import safety, scheduler, stats
 from .config import Config
 from .mission import Mission
 
+# 2026-12-13 用户：重启服务后浏览器里还是旧页面（旧 HTML/JS），必须手动刷新才能看到
+# 新功能/新提示。把本次进程的 boot_id 放进 /api/status，前端轮询发现变了就自动刷新。
+BOOT_ID = "%d-%d" % (int(time.time() * 1000), os.getpid())
+
 
 def _fmt_ts(ts):
     dt = datetime.fromtimestamp(ts)
@@ -1920,6 +1924,9 @@ async function saveAutoUpdate(){
 }
 
 let _pollFails = 0;
+// 服务重启自动刷新用：记下首次拿到的 boot_id，变了就说明后端换了新进程，
+// 页面里的 HTML/JS 还是旧的，直接 location.reload() 一次拿新页面
+let _bootId = '';
 // 三台实例今日次数（共享库 task_counter）：10 秒一次，别跟着 2 秒轮询打库
 let _cntAt = 0;
 // 已知计数的中文标签；表里按库里实际出现的 task 动态出列，未知名原样显示
@@ -2018,6 +2025,11 @@ async function refreshDynamic(){
   try{
     _pollFails = 0;
     const s = await (await fetch('/api/status')).json();
+    // 2026-12-13 用户：重启服务后要刷新浏览器页面 —— 这里自动做，不用再手动 F5。
+    if (s.boot_id){
+      if (!_bootId) _bootId = s.boot_id;
+      else if (_bootId !== s.boot_id){ _bootId = s.boot_id; location.reload(); return; }
+    }
     const m = s.mission;
     const se = s.scheduler.error;
     set('sched', s.scheduler.running ? '运行中' : ('未运行' + (se ? '：' + esc(se.why) : '')),
@@ -2093,7 +2105,7 @@ async function refreshDynamic(){
         }
       }
     }
-  }catch(e){ if (++_pollFails === 3) toast('与控制台断开，正在重试…（服务可能重启了，可刷新页面）'); }
+  }catch(e){ if (++_pollFails === 3) toast('与控制台断开，正在重试…（服务可能重启了，恢复连接后页面会自动刷新）'); }
 }
 
 function set(id, text, cls){
@@ -2611,6 +2623,7 @@ class Control:
         winner = scheduler.liujie_last_winner(state, self.cfg)
         return {
             "mission": self.mission.snapshot(),
+            "boot_id": BOOT_ID,
             "scheduler": {
                 "running": bool(self.sched_thread and self.sched_thread.is_alive()),
                 "error": state.data.get("sched_error"),
