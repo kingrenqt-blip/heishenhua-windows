@@ -206,7 +206,7 @@ def liujie_rounds_payload(cfg, limit=100):
         "strategy_stats": scheduler.liujie_strategy_stats(cfg, state),
         "loss_streak": prediction.get("loss_streak") or 0,
         "loss_switch": prediction.get("loss_switch"),
-        # 共享台账状态：三台（主机 + 两台 VM）是否真的共用同一份争霸数据
+        # 本机台账状态（2026-12-13 起不再有共享库）：榜单张数 + 争霸档位
         "shared_db": shared_db_status(cfg),
         "round_count": len(rounds),
         # 2026-11-23：对家（VM）当日押注台账，页面提示「为什么押这组」
