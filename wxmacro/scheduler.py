@@ -7977,7 +7977,7 @@ def _run_worldboss(cfg, win, scale, state):
     if data.get("day") != day:
         data.update(day=day, alive=None, ticks=0, dead_at=None, summon_at=None,
                     unclear_streak=0, quota_used=None, quota_total=None,
-                    quota_full_seen=False)
+                    quota_full_seen=False, group_retry=0)
     att = data.setdefault("attacks", {})
     if att.get("day") != day:
         att = data["attacks"] = {"day": day, "count": 0}
@@ -8065,6 +8065,22 @@ def _run_worldboss(cfg, win, scale, state):
         # 这不是战斗也不是击杀 → 标成「本群无 boss」，当轮立即发「世界boss」
         # 召唤；不能依赖下一 tick 的本地状态，否则状态被其他流程覆盖后会继续空发。
         if not_in_group:
+            # 2026-12-13 用户「怎么不打世界boss」：这个拒绝多半不是 boss 死了，而是
+            # 当前停在白名单里的另一个群（榜单群/百级群），boss 其实活在默认群。
+            # 先切回默认群重打一轮，仍被拒才按「本群无 boss」立即召唤，
+            # 否则会把一整段召唤冷却白等掉（实测 16:02~16:30 满血 boss 没人打）。
+            target = safety.default_target(cfg)
+            if target and not data.get("group_retry"):
+                data["group_retry"] = 1
+                state.save()
+                try:
+                    act.switch_chat(cfg, win, target)
+                except Exception as exc:
+                    record(cfg, "worldboss_group_retry", to=target, ok=False, why=str(exc)[:120])
+                else:
+                    record(cfg, "worldboss_group_retry", to=target, ok=True)
+                    return _run_worldboss(cfg, win, scale, state)
+            data["group_retry"] = 0
             data["alive"] = False
             data["dead_at"] = None            # 不是打死的，不走 summon_min 半小时等待
             data["summon_at"] = None          # 上次的召唤冷却到点标记一并清掉
@@ -8076,12 +8092,14 @@ def _run_worldboss(cfg, win, scale, state):
             return _run_worldboss(cfg, win, scale, state)
         if hit and hit.get("status") == "dead":
             data["alive"] = False
+            data["group_retry"] = 0
             data["dead_at"] = now
             data["summon_at"] = None
             state.save()
             return {"status": "sent", "command": ",".join(sent_cmds), "count": att["count"],
                     "why": "击杀回复，%.0f 分钟后可再召唤" % (summon_min / 60)}
         if hit and hit.get("status") == "alive":
+            data["group_retry"] = 0
             state.save()
             return {"status": "sent", "command": ",".join(sent_cmds),
                     "hp": hit.get("hp"), "count": att["count"]}
@@ -8130,6 +8148,7 @@ def _run_worldboss(cfg, win, scale, state):
         data["summon_at"] = None
         data["ticks"] = 0
         data["unclear_streak"] = 0
+        data["group_retry"] = 0
         state.save()
         return {"status": "sent", "probe": "alive", "why": "boss 存活，下轮开始攻击"}
     if status == "dead":

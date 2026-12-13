@@ -2127,7 +2127,12 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.state.save()
         replies = iter(query_replies)
         self.bursts = []
+        self.switched = []
         self.collect_accepts = []
+
+        def fake_switch(cfg, win, name):
+            self.switched.append(name)
+            return True
 
         def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
                              changed=True, attempts=2, **kw):
@@ -2155,6 +2160,7 @@ class TestWorldbossRoutine(unittest.TestCase):
              mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
              mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
              mock.patch.object(scheduler, "_collect_burst_replies", side_effect=fake_collect), \
+             mock.patch.object(scheduler.act, "switch_chat", side_effect=fake_switch), \
              mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
             return scheduler.execute_task(self.cfg, self.state, task, True)
 
@@ -2254,6 +2260,16 @@ class TestWorldbossRoutine(unittest.TestCase):
         out = self._run(wb=wb, burst_blob=BOSS_NOT_IN_GROUP_BLOB)
         self.assertNotEqual(out["status"], "skipped")
         self.assertIsNone(self.state.data["worldboss"].get("dead_at"))
+
+    def test_not_in_group_retries_after_switching_to_default_group(self):
+        """2026-12-13 用户「怎么不打世界boss」：被拒常是停在榜单群/百级群，
+        boss 其实活在默认群 —— 先切回默认群重打一轮，别直接判本群无 boss。"""
+        wb = self._alive_state(ticks=1)
+        out = self._run(wb=wb, burst_blob=BOSS_NOT_IN_GROUP_BLOB,
+                        query_replies=(BOSS_SUMMON_BLOB,))
+        self.assertEqual(self.switched, ["部落4~15本①群"])
+        self.assertEqual(len(self.bursts), 2)        # 切群后重打一次才走召唤
+        self.assertEqual(self.state.data["worldboss"].get("group_retry"), 0)
 
     def test_attack_uses_worldboss_specific_reply_filter(self):
         self._run(wb=self._alive_state(ticks=1))
