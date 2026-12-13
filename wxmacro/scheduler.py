@@ -175,10 +175,9 @@ def record(cfg, event, **fields):
 def record_liujie(cfg, **fields):
     """六界争霸专项台账：应援、榜单原文、每轮第一名。
 
-    本地 .wxmacro/liujie.jsonl 照旧写（离线可读、旧脚本/测试依赖它），
-    同时推一份到共享库 game.ledger_event，主机与两台 VM 才能看到彼此的场次
-    （2026-11-26 用户：台账写数据库，三台共用一份争霸数据）。
-    数据库不可用时 ledgerdb 自己降级返回 False，这里不抛异常、不影响发送。
+    本地 .wxmacro/liujie.jsonl 照旧写（离线可读、旧脚本/测试依赖它）。
+    2026-12-13 起没有共享数据库：ledgerdb.append 只接任务心跳，这里传进来的
+    不是 task，直接返回 False，不抛异常、不影响发送。
     """
     row = {"ts": datetime.now().isoformat(timespec="seconds")}
     row.update(fields)
@@ -189,7 +188,7 @@ def record_liujie(cfg, **fields):
 
 
 def record_ledger(cfg, ledger, **fields):
-    """黑市/阵法等专项台账：.wxmacro/<ledger>.jsonl（并推一份到共享库）。"""
+    """黑市/阵法等专项台账：.wxmacro/<ledger>.jsonl（只写本机）。"""
     os.makedirs(cfg.state_dir, exist_ok=True)
     row = {"ts": datetime.now().isoformat(timespec="seconds")}
     row.update(fields)
@@ -377,11 +376,11 @@ def collect_recent_board(lines, state=None):
 
 
 def _merge_ledger_rows(cfg, ledger, local_rows, event=None, db_limit=4000):
-    """本地 jsonl + 共享库同台账事件合并（去重，按 ts 升序）。
+    """本地 jsonl 行去重合并（按 ts 升序）。
 
-    去重靠 ledgerdb.row_key（ts+整行内容指纹）：同一笔事件既在本地文件又在
-    库里时只留一条；库里多出来的是别的实例（VM/VM2）写的。
-    数据库不可用直接返回本地行，行为与改造前完全一致。
+    2026-12-13 起没有共享库：ledgerdb.fetch 只回任务心跳，ledger 不是 task 时
+    恒为空，结果就是本机文件里的行。去重仍靠 ledgerdb.row_key（ts+整行内容
+    指纹），兼容历史上被合并过的重复数据。
     """
     remote = ledgerdb.fetch(cfg, ledger, event=event, limit=db_limit)
     if not remote:
@@ -412,12 +411,12 @@ def _normalize_round_row(row):
 
 
 def read_liujie_rounds(cfg, limit=200):
-    """读争霸每场榜单存档（本地 liujie.jsonl + 共享库），新的在前。
+    """读争霸每场榜单存档（本机 .wxmacro/liujie.jsonl），新的在前。
 
     旧行没有 first 字段时，用新解析器从 blob 补算（历史记录也能在控制台看到榜首）。
-    坏行跳过，文件不存在也照读共享库；同一个库连不上就只读本地。
-    库里可能有主机和两台 VM 各存的一份同一张榜：按「自然日+榜单指纹」再合一次，
-    一张榜只出一行（保留最新 ts 那条），否则控制台会出现 3 份重复场次。
+    坏行跳过，文件不存在返回空。
+    历史共享库时期可能存过多台各写的一份同一张榜：按「自然日+榜单指纹」再合一次，
+    一张榜只出一行（保留最新 ts 那条），否则控制台会出现重复场次。
     """
     path = os.path.join(cfg.state_dir, "liujie.jsonl")
     rows = []
@@ -502,10 +501,9 @@ LIUJIE_REFUND_X = 5.0
 
 
 def _read_liujie_events(cfg):
-    """读争霸全部事件行（本地 liujie.jsonl + 共享库）；坏行跳过。
+    """读争霸全部事件行（本机 .wxmacro/liujie.jsonl）；坏行跳过。
 
-    local 与远端按行内容指纹去重，顺序按 ts 升序——策略统计/连庄判定都依赖
-    时间顺序，混着本地与 VM 的行时不能按「先本地后远端」直接拼。
+    按行内容指纹去重，顺序按 ts 升序——策略统计/连庄判定都依赖时间顺序。
     """
     path = os.path.join(cfg.state_dir, "liujie.jsonl")
     rows = []
@@ -544,7 +542,7 @@ def _liujie_event_strategy(row, day_strategy):
 def liujie_outcomes(cfg):
     """按时间顺序返回 [(ts, seq, strategy, outcome)]，供胜率统计和连输判定共用。
 
-    数据源（liujie.jsonl + 共享库合并行）：
+    数据源（本机 .wxmacro/liujie.jsonl）：
       - result 事件：21 点后官方结算场，权威胜负（带 refund 口径）。
       - round 事件：白天每场榜单有押注阵营(bet.faction)与该场冠军(first.faction)，
         可直接判胜负；带 scored 的 round 已随同场 result 计分，跳过以免重复。
@@ -638,8 +636,8 @@ def liujie_strategy(cfg, state=None, resolve_auto=True):
 def liujie_loss_streak(cfg):
     """尾部连续输的场数 + 最近一场输时用的策略。
 
-    从合并台账算（本地 + 三台 VM 共享库），不需要额外 state 键，也不会因某台
-    离线漏算；赢一场立即清零。返回 (streak, last_lose_strategy)。
+    从本机台账算，不需要额外 state 键；赢一场立即清零。
+    返回 (streak, last_lose_strategy)。
     """
     streak = 0
     last_strategy = None
@@ -905,9 +903,8 @@ def read_peer_bets(cfg, now=None):
                     out["factions"].append(f)
         else:
             out["stale"] = True
-    # 2026-11-26：共享库里的当日押注（除本机实例外）并进来。
-    # 共享目录没挂上/VM 没写文件时，这一步仍能看到 VM 押了什么；文件里已经有
-    # 同 slot 同阵营的就不再重复计一次。
+    # 本机台账里的当日押注（排除本机实例）并进来：共享目录没挂上时，
+    # 这一步仍能看到别的号押了什么；文件里已经有同 slot 同阵营的不重复计。
     for bet in ledgerdb.liujie_bets(cfg, today, exclude_instance=ledgerdb.instance_name(cfg)):
         side = str(bet.get("side") or "db")
         faction = bet.get("faction")
@@ -1032,8 +1029,8 @@ def liujie_stake_tier(state=None):
 def _next_tier_from(tier, scored):
     """档位推进的纯函数：赢升一档（封顶）、输直接回 100 万保底。
 
-    单独抽出来给共享库的原子结算用（ledgerdb.liujie_settle 的 next_tier 回调），
-    保证「本地判榜」和「三台并发判榜」走的是同一条阶梯规则。
+    单独抽出来给台账结算用（ledgerdb.liujie_settle 的 next_tier 回调），
+    保证「直接改 state」和「走台账结算」用的是同一条阶梯规则。
     """
     try:
         cur = 0 if tier is None else max(0, min(STAKE_TIERS - 1, int(tier)))
@@ -1057,7 +1054,7 @@ def liujie_next_stake_tier(state, scored):
 
 
 def _set_stake_tier(state, tier, at=None, save=False):
-    """写本地档位 + 打时间戳（共享库按这个时间戳做 LWW 合并）。"""
+    """写本地档位 + 打时间戳（台账按这个时间戳做 LWW 合并）。"""
     if state is None:
         return tier
     data = getattr(state, "data", None)
@@ -1073,12 +1070,10 @@ def _set_stake_tier(state, tier, at=None, save=False):
 
 
 def sync_liujie_tier(cfg, state=None, now=None):
-    """把共享库里的争霸档位与本地 state 对齐（新者胜），返回当前档位。
+    """把台账里的争霸档位与本地 state 对齐（新者胜），返回当前档位。
 
-    主机和两台 VM 各有一份 state.json，档位原先是各算各的：一台赢了升到
-    500 万、另一台还以为自己在 100 万。现在档位写进 game.shared_state，
-    谁最后改的按时间戳生效；本机时间戳更新（比如刚判完榜还没来得及推库）
-    就反手把本地值推上去。数据库不可用/没启用时原地返回本地档位。
+    2026-12-13 起没有共享数据库，ledgerdb.available() 恒为 False，
+    这里直接返回本地 state 的档位，不做任何远端同步。
     """
     if state is None:
         return None
@@ -1097,7 +1092,7 @@ def sync_liujie_tier(cfg, state=None, now=None):
         tier = _set_stake_tier(state, got["tier"], at=db_at)
         if tier != local:
             record(cfg, "liujie_tier_sync", was=local, now=tier,
-                   by=got.get("by"), at=db_at, why="共享库档位更新")
+                   by=got.get("by"), at=db_at, why="台账档位更新")
         return tier
     if local_at and local_at > db_at:
         ledgerdb.liujie_set_tier(cfg, local, at=local_at)
@@ -1172,8 +1167,7 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
     返回 faction/name/amount/command/exclude/reason/scores/stats/stake_low/peer。
     """
     lj = cfg.liujie or {}
-    # 三台共用一份档位（2026-11-26）：下注前先跟共享库对齐，避免本机拿旧档位
-    # 押出 100 万而另一台已经升到 1000 万。
+    # 下注前先对齐档位（2026-12-13 起台账是本机的，sync 直接返回本地值）。
     if state is not None:
         sync_liujie_tier(cfg, state)
     rows = rounds if rounds is not None else read_liujie_rounds(cfg, limit=limit)
@@ -3869,11 +3863,11 @@ def _dd_daily_cap(cfg, name):
     return 0
 
 
-# 任务次数写共享库（2026-11-28 用户）：三台实例各写自己那一行，控制台直接读
-# task_counter 就知道每台今天各做了几次，不用登 VM 翻 state.json。
-# 2026-11-28 用户追加：① 所有带上限的计数都写（不只打怪/合欢）；② 用「设置的
-# 微信号昵称」（mission.reply_mentions，控制台覆盖优先）当 instance 区分，而不是
-# 主机名。注意只改 task_counter 这一路，六界押注的 instance 机制完全不动。
+# 任务次数写本机台账 .wxmacro/task_counter.jsonl（2026-12-13 起不再写库）：
+# 每个号各写自己那一行，控制台直接读就知道今天各做了几次。
+# ① 所有带上限的计数都写（不只打怪/合欢）；② 用「设置的微信号昵称」
+# （mission.reply_mentions，控制台覆盖优先）当 instance 区分，而不是主机名。
+# 六界押注的 instance 机制与此独立。
 
 
 def counter_instance(cfg):
@@ -3967,7 +3961,7 @@ def _counter_rows(cfg, state):
             continue  # 合欢按真实召唤次数单独写，不用任务触发轮次
         if name == "daguai":
             # 2026-12-13：游戏回执已报「今日打怪 X/8」或「已达上限」时以游戏为准，
-            # 本地漏记也照游戏次数显示（控制台/共享库不再停在 6/8）。
+            # 本地漏记也照游戏次数显示（控制台台账不再停在 6/8）。
             gprog = _daguai_game_progress(state)
             if gprog:
                 rows.append((name, max(int(state.task_sent_today(name)), int(gprog[0])),
@@ -3995,7 +3989,7 @@ def _counter_rows(cfg, state):
 
 
 def _sync_counter(cfg, state, task=None, name=None):
-    """把本机当日所有有上限的次数刷进共享库；异常一律吞掉（台账不影响发送）。
+    """把本机当日所有有上限的次数刷进本机台账；异常一律吞掉（台账不影响发送）。
 
     每次调用全量刷一遍（而不是只刷当前任务）：不同任务的计数会在对方的轮次里
     更新（如秘境探测补算打怪数），全量刷保证控制台看到的一直是最新值。
@@ -4012,15 +4006,15 @@ def _sync_counter(cfg, state, task=None, name=None):
 
 
 _TASK_NOTE = {}           # task name -> (结论 key, 时间戳)，只压重复心跳，不落盘
-_TASK_NOTE_SEC = 600      # 同任务同结论 10 分钟只记一条，避免刷库
+_TASK_NOTE_SEC = 600      # 同任务同结论 10 分钟只记一条，避免刷屏
 
 
 def _note_task_result(cfg, task, result):
-    """把每轮任务的结论推进共享库，用来远程区分「根本没跑」和「跑了但跳过」。
+    """把每轮任务的结论推进本机台账，用来区分「根本没跑」和「跑了但跳过」。
 
-    2026-11-28：两台 VM「一条争霸都不发」，共享库里只有结果型台账（fire/halt），
-    任务被窗口/群校验/门禁拦掉时一行都不写，远端完全看不出是哪种情况。这里每轮
-    收尾写一条 task 心跳（节流 10 分钟），控制台/直接查库都能看到 status+why。
+    2026-11-28：只有结果型台账（fire/halt）时，任务被窗口/群校验/门禁拦掉
+    一行都不写，事后完全看不出是哪种情况。这里每轮收尾写一条 task 心跳
+    （节流 10 分钟），控制台就能看到 status+why。
     """
     if not isinstance(result, dict):
         return
@@ -4553,8 +4547,8 @@ LEVEL10_STEP = 10
 def _ledger_level(cfg):
     """台账里最新的角色等级 → (level, ts)。
 
-    只读本机 ``.wxmacro/level.jsonl``，不合并共享库：VM 是别的号，把它们的等级
-    合进来会拿错档位（本机 105 级、VM 130 级 → 误判到档去领）。
+    只读本机 ``.wxmacro/level.jsonl``：也没有共享库可合并，别的号等级不同，
+    混进来会拿错档位（本机 105 级、别号 130 级 → 误判到档去领）。
     """
     path = os.path.join(cfg.state_dir, "level.jsonl")
     if not os.path.exists(path):
@@ -4618,7 +4612,7 @@ def _run_level10(cfg, win, scale, state, task=None):
     """每满 10 级领一次：08:00 先读台账等级，到档才发「领取10级奖励」。
 
     用户 2026-11-28：100 级及以下已领完，下一次 110 级；等级可以发「角色」查，
-    查到的写进台账（level.jsonl + 共享库 ledger_event），以后每天先读台账再决定，
+    查到的写进本机台账（level.jsonl），以后每天先读台账再决定，
     不用每天盲发一条（没到档发了也是白刷屏）。
     """
     if state is None:
@@ -5593,7 +5587,7 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             if alive:
                 record_ledger(cfg, "hehuan", event="resume", date=today,
                               summons=_hehuan_summons(state, today), cap=cap, blob=(blob or "")[:200])
-                # 补打轮次也刷一次共享库：次数不变，但 updated_at 会动，控制台能看出
+                # 补打轮次也刷一次台账：次数不变，但 updated_at 会动，控制台能看出
                 # 这台在打收尾（不是卡住）
                 _sync_counter(cfg, state, name="hehuan_mozhu")
             else:
@@ -5903,8 +5897,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                             accept=lambda b: "争霸" in b or "冷却" in b or "cd" in b.lower() or "可用" in b,
                             timeout=20, changed=False)
         if not blob:
-            # 2026-11-28：面板读不出时把原因也记进共享库，否则远端那台
-            # 「一条争霸都不发」在台账里完全看不出来（只能看到没结果）。
+            # 面板读不出时把原因也记进台账，否则「一条争霸都不发」
+            # 在台账里完全看不出来（只能看到没结果）。
             record_ledger(cfg, "zhengba", event="panel_unreadable",
                           task=(task or {}).get("name"))
             return {"status": "skipped", "why": "争霸技能回复读不出，跳过本轮"}
@@ -5915,7 +5909,7 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         ready, _ = parse_zhengba_board(blob, now)
         ready_keys = [s for s in skills if ready.get(s)]
         # 用户 2026-11-28：除了主号，其他号只发「争霸技能」看冷却时间、不发 争霸#x。
-        # 面板刚查过，冷却时间就在日志/状态里，本轮到此为止（不发指令也不落共享库，
+        # 面板刚查过，冷却时间就在日志/状态里，本轮到此为止（不发指令也不落台账，
         # 免得每个号每场十条 watch 把台账刷满）。
         can_fire, who = _zhengba_can_fire(cfg)
         if not can_fire:
@@ -8382,8 +8376,8 @@ def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=Non
     # 09:50/11:50…21:50 每张榜与当天押的阵营比一次，赢升档/输清零，下一场立即生效。
     # 同一张榜单可能被「被动收集」和「自己发指令」两条路各归档一次，用签名 +
     # 已结算榜单记录去重（同一天同一张榜只结算一次），避免重复升降档。
-    # 2026-11-26：去重记录同时落 game.liujie_board（主键 day+sig），主机和两台 VM
-    # 同时看到同一张榜时只有一台真正改档位，另一台只同步结果，不会三连升/三连降。
+    # 2026-12-13：去重记录落本机 liujie_board.json（day+sig），同一张榜被
+    # 「被动收集」和「自己发指令」各归档一次时只结算一次。
     sig = board_signature(ranked)
     settled = state.data.get("liujie_scored_boards") or {}
     day_str = now_dt.strftime("%Y-%m-%d")
@@ -8403,7 +8397,7 @@ def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=Non
             faction=bet.get("faction"), winner=(first or {}).get("faction"),
         )
         if settle is None:
-            # 共享库没启用/连不上：退回本机判档，行为与改造前完全一致
+            # 台账不可写（目录只读等）：直接按 state 判档
             _set_stake_tier(state, liujie_next_stake_tier(state, scored))
         else:
             if settle.get("tier") is not None:
@@ -8411,7 +8405,7 @@ def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=Non
             if not settle.get("claimed"):
                 record(cfg, "liujie_board_shared", task=name, scored=scored,
                        tier=settle.get("tier"), sig=sig_text[:200],
-                       why="这张榜已由其他实例结算，本机只同步档位")
+                       why="这张榜已在台账里结算过，本机只同步档位")
         settled_sigs.append(sig_list)
         state.data["liujie_scored_boards"] = {"date": day_str, "sigs": settled_sigs}
     state.save()
@@ -8452,10 +8446,10 @@ def execute_task(cfg, state, task, execute, reason="", now=None):
         return result
     finally:
         _task_group_ctx.reset(token)
-        # 每轮结束（含 skipped/failed）都把当日次数刷进共享库：既保证计数最新，
+        # 每轮结束（含 skipped/failed）都把当日次数刷进本机台账：既保证计数最新，
         # 也当心跳用——控制台看到 updated_at 还在动就说明这台实例活着。
         _sync_counter(cfg, state, task)
-        # 再把本轮结论（sent/skipped/refused + why）写一条到共享库，远端才能
+        # 再把本轮结论（sent/skipped/refused + why）写一条到台账，才能
         # 分辨「任务没被调度」还是「调度了但被拦」，别再靠猜。
         _note_task_result(cfg, task, result)
 
