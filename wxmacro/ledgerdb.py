@@ -582,6 +582,109 @@ def liujie_bets(cfg, day, exclude_instance=None):
 
 # ---------------------------------------------------------------- 任务次数计数
 
+def _counter_path(cfg):
+    """本地次数台账文件：``<state_dir>/task_counter.jsonl``（与 state.json 同目录）。
+
+    2026-12-13 用户：Windows 那台没有 PostgreSQL、库 IP 也是错的，打怪等任务的
+    当日次数一条都写不进库，控制台就看不到台账。现在「库不可用」时改存本地
+    JSONL 文本，控制台优先读库、失败自动回落读本地文件。
+    """
+    base = getattr(cfg, "state_dir", "") or ""
+    return os.path.join(base, "task_counter.jsonl") if base else ""
+
+
+def _local_counter_rows(cfg, day=None, task=None):
+    """读本地次数台账（同一 day/instance/task 多行按次数取最大合并）。"""
+    path = _counter_path(cfg)
+    if not path or not os.path.exists(path):
+        return []
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                if day and item.get("day") != day:
+                    continue
+                if task and item.get("task") != task:
+                    continue
+                rows.append(item)
+    except OSError:
+        return []
+    merged = {}
+    for item in rows:
+        key = (item.get("day"), item.get("instance"), item.get("task"))
+        cur = merged.get(key)
+        if cur is None:
+            merged[key] = dict(item)
+            continue
+        cur["value"] = max(int(cur.get("value") or 0), int(item.get("value") or 0))
+        if cur.get("cap") is None:
+            cur["cap"] = item.get("cap")
+        if str(item.get("updated_at") or "") >= str(cur.get("updated_at") or ""):
+            cur["updated_at"] = item.get("updated_at")
+    return list(merged.values())
+
+
+def _local_counter_write(cfg, row):
+    path = _counter_path(cfg)
+    if not path:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        _local_counter_compact(path)
+        return True
+    except OSError:
+        return False
+
+
+def _local_counter_compact(path, limit_bytes=262144):
+    """文件超过 256KB 时按 (day,instance,task) 合并重写，避免每轮追加无限膨胀。"""
+    try:
+        if os.path.getsize(path) < limit_bytes:
+            return
+    except OSError:
+        return
+    merged = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                key = (item.get("day"), item.get("instance"), item.get("task"))
+                cur = merged.get(key)
+                if cur is None:
+                    merged[key] = item
+                    continue
+                if int(item.get("value") or 0) >= int(cur.get("value") or 0):
+                    merged[key] = item
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for item in merged.values():
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+        try:
+            os.replace(tmp, path)
+        except OSError:
+            # 某些沙箱/共享目录不允许原子替换：退回直写（内容已合并，丢了也只是重写）
+            with open(path, "w", encoding="utf-8") as fh:
+                for item in merged.values():
+                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def set_counter(cfg, task, value, cap=None, day=None, instance=None):
     """把某任务的当日次数写进共享表 ``task_counter``（同天/同实例/同任务一行）。
 
@@ -616,7 +719,14 @@ def set_counter(cfg, task, value, cap=None, day=None, instance=None):
             return True
         finally:
             cur.close()
-    return bool(_call(cfg, run, False))
+    db_ok = bool(_call(cfg, run, False))
+    # 库不可用（没装 PG/没库/IP 错）也照样留一份本地台账，控制台能回落读到
+    local_ok = _local_counter_write(cfg, {
+        "day": day, "instance": who, "task": task,
+        "value": value, "cap": cap,
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    })
+    return db_ok or local_ok
 
 
 def counters(cfg, day=None, task=None):
@@ -650,7 +760,30 @@ def counters(cfg, day=None, task=None):
                 "updated_at": at.isoformat() if hasattr(at, "isoformat") else str(at),
             })
         return out
-    return _call(cfg, run, []) or []
+    rows = _call(cfg, run, []) or []
+    # 2026-12-13：合并本地 JSONL 台账。没有数据库的机器（Windows 那台）只写本地，
+    # 库里查不到；有库但某台连不上时，那台的记录也只存在于本地文件。
+    # 同 (instance, task) 取较大次数，cap 互补，updated_at 取较新。
+    merged = {}
+    for row in list(rows) + _local_counter_rows(cfg, day, task):
+        if task and row.get("task") != task:
+            continue
+        key = (row.get("instance") or "", row.get("task") or "")
+        cur = merged.get(key)
+        if cur is None:
+            merged[key] = {
+                "instance": key[0], "task": key[1],
+                "value": int(row.get("value") or 0),
+                "cap": (int(row["cap"]) if row.get("cap") is not None else None),
+                "updated_at": row.get("updated_at") or "",
+            }
+            continue
+        cur["value"] = max(cur["value"], int(row.get("value") or 0))
+        if cur["cap"] is None and row.get("cap") is not None:
+            cur["cap"] = int(row["cap"])
+        if str(row.get("updated_at") or "") > str(cur.get("updated_at") or ""):
+            cur["updated_at"] = row.get("updated_at")
+    return sorted(merged.values(), key=lambda r: (r["task"], r["instance"]))
 
 
 def recent_tasks(cfg, limit=60):

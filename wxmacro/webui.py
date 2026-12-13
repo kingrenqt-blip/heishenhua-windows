@@ -132,8 +132,12 @@ def counters_payload(cfg, day=None):
         return {"day": day, "on": False, "why": "共享库模块未加载", "rows": []}
     conf = db.db_conf(cfg)
     if not conf.get("enabled"):
-        return {"day": day, "on": False,
-                "why": "未启用（ledger_db.enabled=false），各机只在本机记账", "rows": []}
+        # 2026-12-13：没启共享库（Windows 那台没装 PG / IP 错）时读本地 JSONL 台账，
+        # 控制台照样能看到打怪等任务的当日次数，而不是一片空白。
+        rows = db.counters(cfg, day) or []
+        return {"day": day, "on": False, "local": True,
+                "why": "未启用共享库（ledger_db.enabled=false），读本机 task_counter.jsonl",
+                "rows": rows}
     rows = db.counters(cfg, day) or []
     on = bool(db.available(cfg))
     return {"day": day, "on": on,
