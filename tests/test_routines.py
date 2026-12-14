@@ -2269,19 +2269,24 @@ class TestWorldbossRoutine(unittest.TestCase):
             self.assertNotAlmostEqual(pool[key], now + cd, delta=5)
         self.assertNotIn("a", pool)
 
-    def test_not_in_group_reply_triggers_self_summon_immediately(self):
-        # 2026-12-02：alive 状态下攻击收到「需在召唤它的群内战斗」→ 当轮立即
-        # 发「世界boss」召唤，不依赖下一 tick 的 alive/need_summon 状态。
+    def test_not_in_group_after_retry_marks_unknown_no_summon(self):
+        # 2026-12-14：「需在召唤它的群内战斗」= boss 活在别的群。切回 boss 群
+        # 仍被拒 → 状态未知、下轮重探；绝不自召唤、不写召唤冷却（旧逻辑曾把
+        # 活 boss 误判成「召唤冷却 34 分钟」，半个多小时没人打）。
         out = self._run(wb=self._alive_state(ticks=1), burst_blob=BOSS_NOT_IN_GROUP_BLOB,
                         query_replies=(BOSS_SUMMON_BLOB,))
-        self.assertEqual(out["probe"], "alive")
+        self.assertEqual(out["status"], "sent")
+        self.assertIn("下轮重新探测", out["why"])
         wb = self.state.data["worldboss"]
-        self.assertTrue(wb["alive"])
+        self.assertIsNone(wb["alive"])
         self.assertNotIn("need_summon", wb)
-        self.assertIsNone(wb["dead_at"])
-        # 召唤成功后下一轮才恢复技能攻击。
-        out2 = self._run(wb=wb)
-        self.assertEqual(out2["command"], "boss#e,boss#w,boss#q,boss#a")
+        self.assertIsNone(wb.get("dead_at"))
+        self.assertFalse(wb.get("summon_at"))
+        # 重探到 boss 存活 → 恢复攻击
+        out2 = self._run(wb=wb, query_replies=(BOSS_SUMMON_BLOB,))
+        self.assertEqual(out2["probe"], "alive")
+        out3 = self._run(wb=self.state.data["worldboss"])
+        self.assertEqual(out3["command"], "boss#e,boss#w,boss#q,boss#a")
 
     def test_not_in_group_does_not_wait_summon_min(self):
         # 关键：本群无 boss ≠ 我打死了 boss，不该等半小时召唤冷却
@@ -2300,6 +2305,44 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.assertEqual(self.switched, ["部落4~15本①群"])
         self.assertEqual(len(self.bursts), 2)        # 切群后重打一次才走召唤
         self.assertEqual(self.state.data["worldboss"].get("group_retry"), 0)
+
+    def test_retry_uses_remembered_boss_group(self):
+        # 记下的 boss 群优先于默认群（boss 可能召唤在非默认群）
+        wb = self._alive_state(ticks=1)
+        wb["boss_group"] = "柴鸡部落宗门群"
+        self._run(wb=wb, burst_blob=BOSS_NOT_IN_GROUP_BLOB)
+        self.assertEqual(self.switched, ["柴鸡部落宗门群"])
+
+    def test_group_retry_resets_silence_timer(self):
+        # 2026-12-14：切回 boss 群必须重置 180 秒沉默计时，否则几秒后就被旧计时切走
+        old = dict(scheduler._GROUP_STATE)
+        self.addCleanup(scheduler._GROUP_STATE.update, old)
+        scheduler._GROUP_STATE.update(name="某榜单群", silent_since=time.time() - 999)
+        wb = self._alive_state(ticks=1)
+        wb["boss_group"] = "柴鸡部落宗门群"
+        self._run(wb=wb, burst_blob=BOSS_NOT_IN_GROUP_BLOB)
+        self.assertEqual(scheduler._GROUP_STATE.get("name"), "柴鸡部落宗门群")
+        self.assertGreater(scheduler._GROUP_STATE.get("silent_since") or 0, time.time() - 30)
+
+    def test_auto_switch_suppressed_during_worldboss_round(self):
+        # 世界boss 轮次内禁止 180 秒沉默自动切群
+        token = scheduler._worldboss_round_ctx.set(True)
+        try:
+            self.assertFalse(scheduler._note_group_silent(self.cfg))
+        finally:
+            scheduler._worldboss_round_ctx.reset(token)
+
+    def test_probe_returns_to_boss_group(self):
+        # 状态未知重探时先回 boss 群，避免在榜单群把活 boss 误读成召唤冷却
+        old = dict(scheduler._GROUP_STATE)
+        self.addCleanup(scheduler._GROUP_STATE.update, old)
+        scheduler._GROUP_STATE.update(name="某榜单群", silent_since=time.time())
+        today = time.strftime("%Y-%m-%d")
+        wb = {"day": today, "alive": None, "ticks": 0,
+              "attacks": {"day": today, "count": 0}, "boss_group": "柴鸡部落宗门群"}
+        out = self._run(wb=wb, query_replies=(BOSS_SUMMON_BLOB,))
+        self.assertIn("柴鸡部落宗门群", self.switched)
+        self.assertEqual(out["probe"], "alive")
 
     def test_attack_uses_worldboss_specific_reply_filter(self):
         self._run(wb=self._alive_state(ticks=1))

@@ -20,6 +20,9 @@ _stop_ctx = contextvars.ContextVar("sched_stop", default=None)
 # routine 内部每发一条都要重新校验/切群，靠这个上下文把任务带进 _guard_chat，
 # 不用把 task 一路当参数传下去（几十个发送点）。
 _task_group_ctx = contextvars.ContextVar("sched_task_group", default=None)
+# 世界boss轮次标志（用户 2026-12-14）：轮次内禁止 180 秒沉默自动切群。
+# 实测 12:24 切回 boss 群仅 5 秒就被旧沉默计时切走，技能全打到别的群。
+_worldboss_round_ctx = contextvars.ContextVar("worldboss_round", default=False)
 
 # 世界boss 一轮要几分钟，放独立线程跑（run_loop 派发后不等待），
 # 同一时间只允许一个实例在跑，防止上一个还没结束下一轮又叠上去
@@ -3153,6 +3156,9 @@ def _note_group_silent(cfg, win=None, scale=None, what=""):
     try:
         # 任务自己锁了群的（乱斗必须百级群）不许乱换：换走也会被下次校验拽回来
         if _task_group_ctx.get():
+            return False
+        # 世界boss 同理：必须待在召唤群，轮次内不被沉默计时切走
+        if _worldboss_round_ctx.get():
             return False
         if not safety.auto_switch_enabled(cfg):
             return False
@@ -7967,6 +7973,31 @@ def _run_daguai(cfg, win, scale, state, task=None):
 
 
 def _run_worldboss(cfg, win, scale, state):
+    token = _worldboss_round_ctx.set(True)
+    try:
+        return _run_worldboss_inner(cfg, win, scale, state)
+    finally:
+        _worldboss_round_ctx.reset(token)
+
+
+def _current_group_name():
+    return str(_GROUP_STATE.get("name") or "")
+
+
+def _mark_boss_group(data):
+    """探测存活/打出伤害时记下 boss 所在群，之后被拒/探测都回到这个群。"""
+    g = _current_group_name()
+    if g:
+        data["boss_group"] = g
+
+
+def _switch_to_boss_group(cfg, win, target):
+    """切回 boss 群并重置沉默计时：否则旧计时会在下一次查询立刻把群切走。"""
+    act.switch_chat(cfg, win, target)
+    _GROUP_STATE.update(name=target, silent_since=time.time())
+
+
+def _run_worldboss_inner(cfg, win, scale, state):
     """世界boss 24 小时循环（用户 2026-11-20 规则）。
 
     - 打死后半小时才能再召唤：boss 已死/读不到就发「世界boss」查询/召唤，
@@ -8094,31 +8125,28 @@ def _run_worldboss(cfg, win, scale, state):
         # 这不是战斗也不是击杀 → 标成「本群无 boss」，当轮立即发「世界boss」
         # 召唤；不能依赖下一 tick 的本地状态，否则状态被其他流程覆盖后会继续空发。
         if not_in_group:
-            # 2026-12-13 用户「怎么不打世界boss」：这个拒绝多半不是 boss 死了，而是
-            # 当前停在白名单里的另一个群（榜单群/百级群），boss 其实活在默认群。
-            # 先切回默认群重打一轮，仍被拒才按「本群无 boss」立即召唤，
-            # 否则会把一整段召唤冷却白等掉（实测 16:02~16:30 满血 boss 没人打）。
-            target = safety.default_target(cfg)
+            # 2026-12-14 用户「秘境赶路怎么不做世界boss」：这句回执 = boss 活在
+            # 别的群，不等于本群无 boss。先切回记下的 boss 群（默认群兜底）重打；
+            # 仍被拒只标状态未知、下轮重探 —— 绝不自召唤、不写召唤冷却。
+            # 旧逻辑在此自召唤，撞上「召唤冷却 34 分钟」后每轮 skip，活 boss
+            # 半个多小时没人打（12:24 实测）。
+            target = data.get("boss_group") or safety.default_target(cfg)
             if target and not data.get("group_retry"):
                 data["group_retry"] = 1
                 state.save()
                 try:
-                    act.switch_chat(cfg, win, target)
+                    _switch_to_boss_group(cfg, win, target)
                 except Exception as exc:
                     record(cfg, "worldboss_group_retry", to=target, ok=False, why=str(exc)[:120])
                 else:
                     record(cfg, "worldboss_group_retry", to=target, ok=True)
                     return _run_worldboss(cfg, win, scale, state)
             data["group_retry"] = 0
-            data["alive"] = False
-            data["dead_at"] = None            # 不是打死的，不走 summon_min 半小时等待
-            data["summon_at"] = None          # 上次的召唤冷却到点标记一并清掉
-            data["last_summon_try"] = 0        # 清节流，当轮立刻召唤
-            data["need_summon"] = 1            # 强制跳过 attempt_min 的标记
+            data["alive"] = None
             state.save()
-            record(cfg, "worldboss_not_in_group", why="本群无 boss，当轮立即自己召唤",
+            record(cfg, "worldboss_not_in_group", why="回到boss群仍被拒，下轮重新探测",
                    raw=(blob or "")[:200])
-            return _run_worldboss(cfg, win, scale, state)
+            return {"status": "sent", "why": "回到boss群仍被拒，下轮重新探测"}
         if hit and hit.get("status") == "dead":
             data["alive"] = False
             data["group_retry"] = 0
@@ -8129,6 +8157,7 @@ def _run_worldboss(cfg, win, scale, state):
                     "why": "击杀回复，%.0f 分钟后可再召唤" % (summon_min / 60)}
         if hit and hit.get("status") == "alive":
             data["group_retry"] = 0
+            _mark_boss_group(data)
             state.save()
             return {"status": "sent", "command": ",".join(sent_cmds),
                     "hp": hit.get("hp"), "count": att["count"]}
@@ -8166,6 +8195,15 @@ def _run_worldboss(cfg, win, scale, state):
         return {"status": "skipped", "why": "召唤查询 %.0f 秒前刚发过" % (now - last_try)}
     data["last_summon_try"] = now
     state.save()
+    # 探测/召唤固定在 boss 群（记下的 boss_group，默认群兜底）：在榜单群查到
+    # 「召唤冷却中」会把别处还活着的 boss 误判成本群冷却，一停就是半小时。
+    probe_group = data.get("boss_group") or safety.default_target(cfg)
+    cur_group = _current_group_name()
+    if probe_group and cur_group and cur_group != probe_group:
+        try:
+            _switch_to_boss_group(cfg, win, probe_group)
+        except Exception:
+            pass  # 切不动就在当前群探，下次再试
     blob = _query_reply(cfg, win, scale, "世界boss",
                         accept=lambda b: any(k in b for k in ("boss", "魔王", "击杀", "冷却", "召唤", "进行中")),
                         timeout=20, changed=False)
@@ -8178,6 +8216,7 @@ def _run_worldboss(cfg, win, scale, state):
         data["ticks"] = 0
         data["unclear_streak"] = 0
         data["group_retry"] = 0
+        _mark_boss_group(data)
         state.save()
         return {"status": "sent", "probe": "alive", "why": "boss 存活，下轮开始攻击"}
     if status == "dead":
