@@ -2146,7 +2146,8 @@ class TestWorldbossRoutine(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, query_replies=(), wb=None, status_reply=None, burst_blob=BOSS_HIT_BLOB):
+    def _run(self, query_replies=(), wb=None, status_reply=None,
+             burst_blob=BOSS_HIT_BLOB, burst_blobs=None, switch_failures=()):
         task = next(t for t in self.cfg.tasks if t["name"] == "worldboss_loop")
         today = time.strftime("%Y-%m-%d")
         if wb is not None or "worldboss" not in self.state.data:
@@ -2156,16 +2157,21 @@ class TestWorldbossRoutine(unittest.TestCase):
             }
         self.state.save()
         replies = iter(query_replies)
+        burst_reply_iter = iter(burst_blobs) if burst_blobs is not None else None
         self.bursts = []
         self.switched = []
         self.collect_accepts = []
+        self.query_commands = []
 
         def fake_switch(cfg, win, name):
             self.switched.append(name)
+            if name in switch_failures:
+                raise RuntimeError("模拟切群失败")
             return True
 
         def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
                              changed=True, attempts=2, **kw):
+            self.query_commands.append(text)
             # 「状态」查询默认回满血（不触发回血），回血场景由 status_reply 覆盖
             if text == "状态":
                 return status_reply if status_reply is not None else "生命:157770/157770"
@@ -2180,6 +2186,8 @@ class TestWorldbossRoutine(unittest.TestCase):
 
         def fake_collect(*args, **kwargs):
             self.collect_accepts.append(kwargs.get("accept"))
+            if burst_reply_iter is not None:
+                return next(burst_reply_iter, "")
             return burst_blob
 
         with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
@@ -2391,12 +2399,75 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.assertEqual(out["command"], "boss#e,boss#w,boss#q,boss#a")
         self.assertEqual(self.state.data["worldboss"]["heal_cast"], now + 600)
 
-    def test_kill_reply_marks_dead(self):
-        out = self._run(wb=self._alive_state(ticks=1), burst_blob=BOSS_KILL_BLOB)
-        self.assertEqual(out["status"], "sent")
+    def test_kill_switches_next_group_and_attacks(self):
+        # 2026-12-15 用户：本群 Boss 击杀后自动切下一个群继续发技能，不死等召唤冷却。
+        first = "部落4~15本①群"
+        old = dict(scheduler._GROUP_STATE)
+        self.addCleanup(scheduler._GROUP_STATE.update, old)
+        scheduler._GROUP_STATE.update(name=first, silent_since=time.time())
+        with mock.patch.object(scheduler.safety, "target_needles",
+                               return_value=[first, "群2", "群3"]):
+            out = self._run(wb=self._alive_state(ticks=1),
+                            burst_blobs=(BOSS_KILL_BLOB, BOSS_HIT_BLOB))
+        self.assertEqual(self.switched, ["群2"])
+        self.assertEqual(self.bursts, [
+            ["boss#e", "boss#w", "boss#q", "boss#a"],
+            ["boss#a"],  # 换群不清共用冷却，只补发无 CD 的 a
+        ])
+        wb = self.state.data["worldboss"]
+        self.assertTrue(wb["alive"])
+        self.assertEqual(wb["boss_group"], "群2")
+        self.assertFalse(wb["rotation_active"])
+        self.assertEqual(wb["rotation_queue"], [])
+        self.assertEqual(out["hp"], 9725030)
+
+    def test_rotation_rejection_moves_to_following_group(self):
+        # 下一个群没有可攻击 Boss：不重切旧群、不召唤，继续往后找存活 Boss。
+        first = "部落4~15本①群"
+        old = dict(scheduler._GROUP_STATE)
+        self.addCleanup(scheduler._GROUP_STATE.update, old)
+        scheduler._GROUP_STATE.update(name=first, silent_since=time.time())
+        with mock.patch.object(scheduler.safety, "target_needles",
+                               return_value=[first, "群2", "群3"]):
+            self._run(wb=self._alive_state(ticks=1),
+                      burst_blobs=(BOSS_KILL_BLOB, BOSS_NOT_IN_GROUP_BLOB, BOSS_HIT_BLOB))
+        self.assertEqual(self.switched, ["群2", "群3"])
+        self.assertEqual(len(self.bursts), 3)
+        self.assertEqual(self.state.data["worldboss"]["boss_group"], "群3")
+        self.assertNotIn("世界boss", self.query_commands)
+
+    def test_rotation_switch_failure_skips_group(self):
+        # 单群切换失败只记账并跳过，不能中断后续群攻击。
+        first = "部落4~15本①群"
+        old = dict(scheduler._GROUP_STATE)
+        self.addCleanup(scheduler._GROUP_STATE.update, old)
+        scheduler._GROUP_STATE.update(name=first, silent_since=time.time())
+        with mock.patch.object(scheduler.safety, "target_needles",
+                               return_value=[first, "坏群", "好群"]):
+            self._run(wb=self._alive_state(ticks=1), switch_failures=("坏群",),
+                      burst_blobs=(BOSS_KILL_BLOB, BOSS_HIT_BLOB))
+        self.assertEqual(self.switched, ["坏群", "好群"])
+        self.assertEqual(self.state.data["worldboss"]["boss_group"], "好群")
+        self.assertTrue(self.state.data["worldboss"]["alive"])
+
+    def test_rotation_exhausted_waits_without_summon(self):
+        # 全部群都没有存活 Boss：停止本轮并走原冷却等待，不当轮发「世界boss」召唤。
+        first = "部落4~15本①群"
+        old = dict(scheduler._GROUP_STATE)
+        self.addCleanup(scheduler._GROUP_STATE.update, old)
+        scheduler._GROUP_STATE.update(name=first, silent_since=time.time())
+        with mock.patch.object(scheduler.safety, "target_needles",
+                               return_value=[first, "群2", "群3"]):
+            out = self._run(wb=self._alive_state(ticks=1),
+                            burst_blobs=(BOSS_KILL_BLOB, BOSS_NOT_IN_GROUP_BLOB,
+                                         BOSS_NOT_IN_GROUP_BLOB))
+        self.assertEqual(self.switched, ["群2", "群3"])
+        self.assertIn("各群均无存活", out["why"])
         wb = self.state.data["worldboss"]
         self.assertFalse(wb["alive"])
         self.assertIsNotNone(wb["dead_at"])
+        self.assertFalse(wb["rotation_active"])
+        self.assertNotIn("世界boss", self.query_commands)
 
     def test_unreadable_hit_reply_reprobes_next_tick(self):
         # 连发后读到的是别的消息（已死/刷屏顶掉）→ 转查询模式

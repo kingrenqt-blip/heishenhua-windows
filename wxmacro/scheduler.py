@@ -8020,11 +8020,52 @@ def _switch_to_boss_group(cfg, win, target):
     _GROUP_STATE.update(name=target, silent_since=time.time())
 
 
+def _worldboss_rotation_targets(cfg, current):
+    """从当前群之后开始循环排列目标群；只使用当前生效的勾选列表。"""
+    names, seen = [], set()
+    for name in safety.target_needles(cfg):
+        name = str(name).strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    if current in names:
+        idx = names.index(current)
+        names = names[idx + 1:] + names[:idx]
+    return [name for name in names if name != current]
+
+
+def _rotate_worldboss_group(cfg, win, scale, state, data, now, reason):
+    """击杀后逐群寻找存活 Boss；不在轮换过程中发「世界boss」主动召唤。"""
+    queue = list(data.get("rotation_queue") or [])
+    while queue:
+        target = queue.pop(0)
+        data.update(alive=True, dead_at=None, summon_at=None, group_retry=0,
+                    rotation_active=True, rotation_queue=queue)
+        state.save()
+        try:
+            _switch_to_boss_group(cfg, win, target)
+        except Exception as exc:
+            record(cfg, "worldboss_rotation_switch", to=target, ok=False,
+                   reason=reason, why=str(exc)[:120])
+            continue
+        data["boss_group"] = target
+        state.save()
+        record(cfg, "worldboss_rotation_switch", to=target, ok=True, reason=reason)
+        return _run_worldboss(cfg, win, scale, state)
+    data.update(alive=False, dead_at=now, summon_at=None, group_retry=0,
+                rotation_active=False, rotation_queue=[])
+    state.save()
+    record(cfg, "worldboss_rotation_done", why="各群均无存活 Boss，进入召唤冷却等待")
+    return {"status": "sent", "why": "各群均无存活 Boss，本轮停止并进入召唤冷却等待"}
+
+
 def _run_worldboss_inner(cfg, win, scale, state):
     """世界boss 24 小时循环（用户 2026-11-20 规则）。
 
     - 打死后半小时才能再召唤：boss 已死/读不到就发「世界boss」查询/召唤，
       死亡后等 summon_min_sec 再试，查询间隔至少 attempt_min_sec。
+      2026-12-15 起，本群确认击杀后先按生效目标群列表逐群切换攻击；被拒就续切，
+      轮换中不主动召唤，找到存活 Boss 后留群输出，全部无可打 Boss 才进入冷却等待。
     - 活着就每轮把四个技能各发一次（用户 2026-11-21）：用户 2026-11-22 改为
       技能连发——不再发「技能」看面板（只有争霸查面板），按秘境+世界boss 共用
       冷却池（2026-11-25 用户：同一组技能冷却共用）把 e>w>q 里到点的连发，a 无
@@ -8060,7 +8101,8 @@ def _run_worldboss_inner(cfg, win, scale, state):
     if data.get("day") != day:
         data.update(day=day, alive=None, ticks=0, dead_at=None, summon_at=None,
                     unclear_streak=0, quota_used=None, quota_total=None,
-                    quota_full_seen=False, group_retry=0)
+                    quota_full_seen=False, group_retry=0,
+                    rotation_active=False, rotation_queue=[])
     att = data.setdefault("attacks", {})
     if att.get("day") != day:
         att = data["attacks"] = {"day": day, "count": 0}
@@ -8148,6 +8190,11 @@ def _run_worldboss_inner(cfg, win, scale, state):
         # 这不是战斗也不是击杀 → 标成「本群无 boss」，当轮立即发「世界boss」
         # 召唤；不能依赖下一 tick 的本地状态，否则状态被其他流程覆盖后会继续空发。
         if not_in_group:
+            # 击杀后的跨群轮换中，被拒表示该群没有可打 Boss：直接续切下一群，
+            # 不回切旧群，也不走「世界boss」查询/召唤。
+            if data.get("rotation_active"):
+                return _rotate_worldboss_group(cfg, win, scale, state, data, now,
+                                               reason="not_in_group")
             # 2026-12-14 用户「秘境赶路怎么不做世界boss」：这句回执 = boss 活在
             # 别的群，不等于本群无 boss。先切回记下的 boss 群（默认群兜底）重打；
             # 仍被拒只标状态未知、下轮重探 —— 绝不自召唤、不写召唤冷却。
@@ -8171,24 +8218,38 @@ def _run_worldboss_inner(cfg, win, scale, state):
                    raw=(blob or "")[:200])
             return {"status": "sent", "why": "回到boss群仍被拒，下轮重新探测"}
         if hit and hit.get("status") == "dead":
+            # 本群 Boss 已击杀：立即从生效目标群的下一个开始逐群攻击，不再原地
+            # 死等半小时。找到存活 Boss 后清轮换状态并留在该群持续输出。
+            _mark_boss_group(data)
+            current = data.get("boss_group") or _current_group_name()
             data["alive"] = False
             data["group_retry"] = 0
             data["dead_at"] = now
             data["summon_at"] = None
+            data["rotation_active"] = True
+            data["rotation_queue"] = _worldboss_rotation_targets(cfg, current)
             state.save()
-            return {"status": "sent", "command": ",".join(sent_cmds), "count": att["count"],
-                    "why": "击杀回复，%.0f 分钟后可再召唤" % (summon_min / 60)}
+            record(cfg, "worldboss_killed", group=current,
+                   next_groups=data["rotation_queue"])
+            return _rotate_worldboss_group(cfg, win, scale, state, data, now,
+                                           reason="boss_killed")
         if hit and hit.get("status") == "alive":
             data["group_retry"] = 0
+            data["rotation_active"] = False
+            data["rotation_queue"] = []
             _mark_boss_group(data)
             state.save()
             return {"status": "sent", "command": ",".join(sent_cmds),
                     "hp": hit.get("hp"), "count": att["count"]}
-        # 无回复/读不到 boss 战内容（可能已死或刷屏被顶掉）→ 转查询模式重探
-        data["alive"] = None
+        # 无回复/读不到 boss 战内容（可能已死或刷屏被顶掉）→ 普通状态转查询重探；
+        # 轮换中不能直接查询（可能触发召唤），下轮继续当前群，明确被拒后再续切。
+        rotating = bool(data.get("rotation_active"))
+        data["alive"] = True if rotating else None
         state.save()
+        why = ("轮换群回复读不到，下轮继续当前群" if rotating else
+               "技能连发后无回复，转查询重探" if not blob else "回复读不到boss战内容，转查询重探")
         return {"status": "sent", "command": ",".join(sent_cmds), "count": att["count"],
-                "why": "技能连发后无回复，转查询重探" if not blob else "回复读不到boss战内容，转查询重探"}
+                "why": why}
 
     # 非存活：alive=False（已死等冷却）/ None（未知）→ 发「世界boss」查询/召唤
     # 2026-12-09：游戏回执给过具体剩余冷却（如「剩余1分23秒」）时按它到点重试，
