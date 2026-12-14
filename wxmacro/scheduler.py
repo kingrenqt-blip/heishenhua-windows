@@ -7164,6 +7164,26 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                       blob=(blob or "")[:300], day=day)
         return blob, info
 
+    def _recover_death(source):
+        """阵亡恢复：回血冷却时补发「药水」，确认恢复后才允许续打。"""
+        healed = _query_reply(
+            cfg, win, scale, heal_cmd,
+            accept=lambda b: any(k in b for k in ("回血成功", "血量已满", "技能冷却")),
+            timeout=20)
+        record_ledger(cfg, ledger, event="tower_heal", source=source,
+                      blob=(healed or "")[:200], floor=data.get("floor"), day=day)
+        if any(k in (healed or "") for k in ("回血成功", "血量已满")):
+            return True
+        if "技能冷却" not in (healed or ""):
+            return False
+        potion = _query_reply(
+            cfg, win, scale, "药水",
+            accept=lambda b: any(k in b for k in ("药水", "疗伤药", "回血成功", "血量已满")),
+            timeout=20)
+        record_ledger(cfg, ledger, event="tower_potion", source=source,
+                      blob=(potion or "")[:200], floor=data.get("floor"), day=day)
+        return any(k in (potion or "") for k in ("回血成功", "血量已满"))
+
     if data.get("done_day") == day:
         return {"status": "skipped",
                 "why": "今日摘星楼已收工：%s" % (data.get("done_reason") or "")}
@@ -7208,14 +7228,9 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         state.save()
         record_ledger(cfg, ledger, event="tower_resume_after_death",
                       floor=cur, day=day, blob=(daily_blob or "")[:200])
-        # 跨进程恢复时没有「本轮已回血」的内存前提：必须先回血并确认回执，
-        # 否则只能保留补打状态收本轮，不能对着阵亡状态盲发技能。
-        healed = _query_reply(
-            cfg, win, scale, heal_cmd,
-            accept=lambda b: "回血" in b or "技能冷却" in b, timeout=20)
-        record_ledger(cfg, ledger, event="tower_heal", source="daily-death-recovery",
-                      blob=(healed or "")[:200], floor=data.get("floor"), day=day)
-        if not healed:
+        # 跨进程恢复时没有「本轮已回血」的内存前提：必须先回血并确认回执；
+        # 回血仍在冷却则用「药水」兜底，未确认恢复前不能对着阵亡状态盲发技能。
+        if not _recover_death("daily-death-recovery"):
             return {"status": "sent-unconfirmed", "floor": data.get("floor"),
                     "why": "第 %s 层阵亡补打前回血未确认，本轮停手（不锁当天，下轮继续）"
                            % (data.get("floor") or "?")}
@@ -7499,12 +7514,12 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
             data["death_recovery_day"] = day
             data["entered_day"] = day
             state.save()
-            healed = _query_reply(
-                cfg, win, scale, heal_cmd,
-                # 只收真实回血/冷却回执；accept=True 会误收并发任务的魔王播报。
-                accept=lambda b: "回血" in b or "技能冷却" in b, timeout=20)
-            record_ledger(cfg, ledger, event="tower_heal", blob=(healed or "")[:200],
-                          floor=data.get("floor"), day=day)
+            # 只收真实回血/冷却回执；accept=True 会误收并发任务的魔王播报。
+            # 回血冷却时发「药水」恢复；两者都未确认则本轮停手，下轮继续补打。
+            if not _recover_death("skill-death-recovery"):
+                return {"status": "sent-unconfirmed", "floor": data.get("floor"),
+                        "why": "第 %s 层阵亡补打前回血未确认，本轮停手（不锁当天，下轮继续）"
+                               % (data.get("floor") or "?")}
             time.sleep(step_wait)
             continue
         if info["no_quota"]:

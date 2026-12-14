@@ -2895,7 +2895,8 @@ class TestZhaixingDeathGuard(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, daily_blob, skill_blobs=(), heal_reply="回血成功178144/178144"):
+    def _run(self, daily_blob, skill_blobs=(), heal_reply="回血成功178144/178144",
+             potion_reply="使用【神级疗伤药水】回血成功178144/178144"):
         queries = []
         replies = iter(skill_blobs)
 
@@ -2907,6 +2908,8 @@ class TestZhaixingDeathGuard(unittest.TestCase):
                 return "［24］摘星令（9）"
             if cmd == "回血":
                 return heal_reply
+            if cmd == "药水":
+                return potion_reply
             return ""
 
         with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
@@ -2953,6 +2956,36 @@ class TestZhaixingDeathGuard(unittest.TestCase):
         self.assertIn("补打", out["why"])
         self.assertIn("第 9 层", out["why"])
         self.assertEqual(self.state.data["zhaixing_tower"].get("floor"), 9)
+
+    def test_daily_death_heal_cooldown_uses_potion(self):
+        out, burst, queries = self._run(
+            self.DEATH_BLOB, [self.CLEAR_BLOB], heal_reply="回血技能冷却中，剩余120秒")
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("补打", out["why"])
+        self.assertEqual(queries, ["今日摘星", "回血", "药水"])
+        burst.assert_called_once()
+
+    def test_skill_death_heal_cooldown_uses_potion_and_continues(self):
+        out, burst, queries = self._run(
+            self.ALIVE_BATTLE_BLOB, [self.DEATH_REPORT, self.CLEAR_BLOB],
+            heal_reply="回血技能冷却中，剩余120秒")
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("补打", out["why"])
+        self.assertEqual(queries.count("回血"), 1)
+        self.assertEqual(queries.count("药水"), 1)
+        self.assertEqual(burst.call_count, 2)
+
+    def test_skill_death_potion_unconfirmed_stops_before_next_skill(self):
+        out, burst, queries = self._run(
+            self.ALIVE_BATTLE_BLOB, [self.DEATH_REPORT, self.CLEAR_BLOB],
+            heal_reply="回血技能冷却中，剩余120秒", potion_reply="")
+        self.assertEqual(out["status"], "sent-unconfirmed")
+        self.assertIn("回血未确认", out["why"])
+        self.assertEqual(queries[-2:], ["回血", "药水"])
+        self.assertEqual(burst.call_count, 1)
+        zt = self.state.data["zhaixing_tower"]
+        self.assertEqual(zt.get("death_recovery_day"), time.strftime("%Y-%m-%d"))
+        self.assertNotEqual(zt.get("done_day"), time.strftime("%Y-%m-%d"))
 
     def test_stale_daily_panel_is_not_a_new_death_reply(self):
         # 2026-12-06 现场：技能后 OCR 仍读到上一条今日摘星，不能当成再次阵亡反复回血。
