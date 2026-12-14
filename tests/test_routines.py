@@ -2765,6 +2765,39 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         self.assertIn("已满", out2["why"])
         self.assertEqual(self.plains, [])
 
+    def test_lower_game_reply_restores_remaining_quota(self):
+        # 本地发送已虚记 8 次，但游戏真实回执只有 2/8：回校后还剩 6 次，
+        # 不得再被 daily_max 或副本完成判断误拦，也不能被本轮 mark_fired 又加成 3。
+        day = time.strftime("%Y-%m-%d")
+        self.state.data.setdefault("daily_tasks", {}).setdefault("daguai", {})[day] = 8
+        out = self._run(hit_blob="灰烬猎犬被击败！经验+2828000 今日打怪2/8")
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(self.state.task_sent_today("daguai"), 2)
+        self.assertEqual(scheduler._daguai_game_progress(self.state), (2, 8))
+        self.assertFalse(scheduler._dd_daguai_done(self.cfg, self.state))
+        row = next(r for r in scheduler._counter_rows(self.cfg, self.state)
+                   if r[0] == "daguai")
+        self.assertEqual(row, ("daguai", 2, 8))
+        task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
+        self.state.data["tasks"]["daguai"]["last_fire"] = 0
+        self.assertTrue(self.state.due(task, self.cfg)[0])
+
+    def test_progress_probe_calibrates_local_overcount(self):
+        # 打怪入口被本地 8 次拦住时，状态探测仍能读取游戏 2/8 并解除本地封锁。
+        day = time.strftime("%Y-%m-%d")
+        self.state.data.setdefault("daily_tasks", {}).setdefault("daguai", {})[day] = 8
+        with mock.patch.object(scheduler, "_query_reply",
+                               return_value="状态：今日打怪 2/8，合欢魔主 1/5"):
+            out = scheduler._run_routine(self.cfg, object(), 2.0, "progress",
+                                         self.state, task={"name": "progress_probe"})
+        self.assertEqual(out["daguai"], 2)
+        self.assertFalse(out["full"])
+        self.assertEqual(self.state.task_sent_today("daguai"), 2)
+        # 校准结果必须落盘，重启后也不能恢复成旧的 8 次。
+        reloaded = safety.State(self.cfg)
+        self.assertEqual(reloaded.task_sent_today("daguai"), 2)
+        self.assertEqual(scheduler._daguai_game_progress(reloaded), (2, 8))
+
     def test_game_reply_reaches_limit_calibrates_full(self):
         # 游戏回执「今日打怪次数已达上限（8次）」→ 识别满额信号，当天停止空召唤
         out = self._run(summon_blob="今日打怪次数已达上限（8次），请明日0点后再来")

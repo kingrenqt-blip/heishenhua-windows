@@ -329,16 +329,18 @@ def _counter_rows(cfg, day=None, task=None):
         if cur is None:
             merged[key] = dict(item)
             continue
-        cur["value"] = max(int(cur.get("value") or 0), int(item.get("value") or 0))
-        if cur.get("cap") is None:
-            cur["cap"] = item.get("cap")
+        # 文件按时间追加，读取以最后一次写入为准；默认写入仍会取 max 防回退，
+        # 只有游戏回执的 authoritative 校准允许把虚高次数改小。
         if str(item.get("updated_at") or "") >= str(cur.get("updated_at") or ""):
+            cur["value"] = int(item.get("value") or 0)
+            if item.get("cap") is not None:
+                cur["cap"] = item.get("cap")
             cur["updated_at"] = item.get("updated_at")
     return list(merged.values())
 
 
-def set_counter(cfg, task, value, cap=None, day=None, instance=None):
-    """写当日任务次数（取较大值合并，重复写不会把次数改小）。"""
+def set_counter(cfg, task, value, cap=None, day=None, instance=None, authoritative=False):
+    """写当日次数；默认取大，游戏回执 authoritative 校准时允许向下修正。"""
     day = day or datetime.now().strftime("%Y-%m-%d")
     who = instance or instance_name(cfg)
     value = max(0, int(value or 0))
@@ -347,7 +349,8 @@ def set_counter(cfg, task, value, cap=None, day=None, instance=None):
         prev = _counter_rows(cfg, day, task)
         cur = next((r for r in prev if r.get("instance") == who), None)
         if cur is not None:
-            value = max(value, int(cur.get("value") or 0))
+            if not authoritative:
+                value = max(value, int(cur.get("value") or 0))
             if cap is None and cur.get("cap") is not None:
                 cap = int(cur["cap"])
         ok = _append_jsonl(_path(cfg, COUNTER_FILE), {

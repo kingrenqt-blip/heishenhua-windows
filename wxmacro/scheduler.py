@@ -3966,12 +3966,10 @@ def _counter_rows(cfg, state):
         if name == "hehuan_mozhu":
             continue  # 合欢按真实召唤次数单独写，不用任务触发轮次
         if name == "daguai":
-            # 2026-12-13：游戏回执已报「今日打怪 X/8」或「已达上限」时以游戏为准，
-            # 本地漏记也照游戏次数显示（控制台台账不再停在 6/8）。
+            # 游戏回执是真实完成次数；本地只是发送台账，漏记、多记都按游戏校准。
             gprog = _daguai_game_progress(state)
             if gprog:
-                rows.append((name, max(int(state.task_sent_today(name)), int(gprog[0])),
-                             int(gprog[1]) or cap))
+                rows.append((name, int(gprog[0]), int(gprog[1]) or cap))
                 continue
         rows.append((name, int(state.task_sent_today(name)), cap))
     # 合欢：真实召唤成功（游戏 5 次上限）
@@ -4006,7 +4004,9 @@ def _sync_counter(cfg, state, task=None, name=None):
     who = counter_instance(cfg)
     for key, value, cap in _counter_rows(cfg, state):
         try:
-            ledgerdb.set_counter(cfg, key, value, cap=cap, day=today, instance=who)
+            authoritative = key == "daguai" and _daguai_game_progress(state) is not None
+            ledgerdb.set_counter(cfg, key, value, cap=cap, day=today, instance=who,
+                                 authoritative=authoritative)
         except Exception:
             pass
 
@@ -4050,20 +4050,24 @@ def _dd_daguai_done(cfg, state, now_ts=None):
     2026-12-07：游戏战斗回执「今日打怪 X/8」优先——VM 上指令确认长期读不到，
     本地计数可能一直是 0，按游戏真实次数收尾，不再死等本地记满。"""
     gprog = _daguai_game_progress(state, now_ts)
-    if gprog and gprog[0] >= gprog[1]:
-        return True
+    if gprog:
+        return gprog[0] >= gprog[1]
     cap = _dd_daily_cap(cfg, "daguai")
     return bool(cap) and state.task_sent_today("daguai", now_ts) >= cap
 
 
 def _note_daguai_game_progress(state, blob, now_ts=None):
-    """战斗回执「今日打怪 X/8」→ 记下游戏侧真实次数，校准本地漏记。"""
+    """战斗/状态回执「今日打怪 X/8」→ 校准游戏真实次数及本地台账。"""
     prog = parse_daily_progress(blob)
     n, cap = prog.get("daguai"), prog.get("daguai_cap")
     if n is None or not cap:
         return None
     day = time.strftime("%Y-%m-%d", time.localtime(now_ts or time.time()))
     state.data["daguai_game"] = {"date": day, "count": int(n), "cap": int(cap)}
+    # 本地发送数可能高于真实完成数（回执丢失时仍会记发送）；必须允许向下校准，
+    # 否则 safety.due 的 daily_max 会在剩余次数未打完时提前拦住任务。
+    dt = state.data.setdefault("daily_tasks", {}).setdefault("daguai", {})
+    dt[day] = int(n)
     return int(n), int(cap)
 
 
@@ -4868,7 +4872,9 @@ def _run_garden(cfg, win, scale, state=None, task=None):
 
         # 一键种植：读回执判断是否缺种子（用户 2026-11-29），缺则去灵植商店买。
         # 每轮只读一次（4 页同指令），且放在收获之后，收获→补种顺序不乱。
-        if st["mature"] and not replant_checked:
+        # 2026-12-15：空闲空地同样触发补种——买了种子的下一轮靠它真正种上；
+        # 只在 mature 时补种会让全空地的园子永远不再种（实测 12 月 0 次补种）。
+        if (st["mature"] or st["idle"]) and not replant_checked:
             replant_checked = True
             executed.add(replant_cmd)
             rr = _query_reply(cfg, win, scale, replant_cmd,
@@ -5440,11 +5446,13 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                             accept=lambda b: "打怪" in b or "状态" in b or "血量" in b or "合欢" in b,
                             timeout=20, changed=False)
         parsed = parse_daily_progress(blob)
+        game_progress = _note_daguai_game_progress(state, blob)
         daguai_n = parsed.get("daguai", state.task_sent_today("daguai"))
         hehuan_n = parsed.get("hehuan", _hehuan_summons(state, day))
         full = daguai_n >= daguai_cap and hehuan_n >= hehuan_cap
         if full:
             state.data["progress_day"] = {"date": day, "fulfilled": True, "at": time.time()}
+        if full or game_progress:
             state.save()
         record_ledger(cfg, "progress", event="check", date=day,
                       daguai=daguai_n, daguai_cap=daguai_cap,

@@ -85,6 +85,20 @@ class TestCountersLocal(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["value"], 3)
 
+    def test_authoritative_counter_can_regress(self):
+        # 本地发送 8 次不代表游戏完成 8 次；真实回执 2/8 时必须能向下校准。
+        ledgerdb.set_counter(self.cfg, "daguai", 8, cap=8,
+                             day="2000-01-01", instance="ut")
+        ledgerdb.set_counter(self.cfg, "daguai", 2, cap=8, authoritative=True,
+                             day="2000-01-01", instance="ut")
+        rows = ledgerdb.counters(self.cfg, "2000-01-01", task="daguai")
+        self.assertEqual(rows[0]["value"], 2)
+        # 校准后普通写入仍保持只增不减。
+        ledgerdb.set_counter(self.cfg, "daguai", 1, cap=8,
+                             day="2000-01-01", instance="ut")
+        self.assertEqual(ledgerdb.counters(
+            self.cfg, "2000-01-01", task="daguai")[0]["value"], 2)
+
     def test_cap_kept_when_later_write_omits_it(self):
         ledgerdb.set_counter(self.cfg, "worldboss_summon", 1, cap=6,
                              day="2000-01-01", instance="ut")
