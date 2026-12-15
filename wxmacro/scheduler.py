@@ -1609,6 +1609,10 @@ def effective_tasks(cfg, state):
         # 一键觉醒阵灵的页面覆盖（序号/数量/库存/进度阈值）；None=回退 config
         for key in ("awaken_slots", "awaken_count", "awaken_min_stock", "awaken_max_progress"):
             t[key] = ov.get(key)
+        # 灵植园页面覆盖（2026-12-15 用户：种什么/购买种子/种几块地要能配）；
+        # None=回退 config.yaml 的 garden 段
+        for key in ("plant", "tier", "seed_buy", "seed_qty", "plant_lands"):
+            t[key] = ov.get(key)
         out.append(t)
     return out
 
@@ -1984,7 +1988,11 @@ def parse_boss_hit(blob):
     compact = blob.replace(" ", "")
     if "轮回boss" in compact:
         return None  # 轮回boss 是独立任务，与世界boss 无关 → 转查询重探
-    if any(k in compact for k in ("击杀", "阵亡", "已死")):
+    # 2026-12-15 实测击杀回执用的是「被击败」+「群内boss战已结束」，旧逻辑只认
+    # 击杀/阵亡/已死 → 击杀那一轮被当成 alive（同一块里也有「造成伤害」），
+    # boss 死后脚本还以为活着，继续在原群空发 boss#a/q/w/e，被机器人回
+    # 「世界 BOSS 需在召唤它的群内战斗」才转群。
+    if any(k in compact for k in ("击杀", "阵亡", "已死", "被击败", "boss战已结束")):
         return {"status": "dead"}
     m = re.search(r"(?:敌人|boss生命|生命)[：:](\d+)/(\d+)", compact)
     if m:
@@ -2674,10 +2682,15 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
                     tail = lines[cut + 1:] if cut is not None else lines
                     candidates = (_sky_blocks(tail, mentions=mentions) if cut is not None
                                   else [_last_sky_block(lines, mentions=mentions)])
-                    # 2026-11-30：长面板把 @ 锚点顶出可视区时 _sky_blocks 切出 0 块，
-                    # 兜底见 _fallback_query_blocks；仅 changed=False 只读查询启用。
-                    if not [b for b in candidates if b]:
-                        candidates = _fallback_query_blocks(lines, tail)
+                    # 2026-12-15 修复（排位任务连续多天「读不出战力/无回复」根因）：
+                    # 刷屏时面板被夹在播报中间，_sky_blocks/_last_sky_block 切出的块
+                    # 都是播报（非空但不命中 accept），旧逻辑因 candidates 非空而不触发
+                    # 兜底 → 超时判「无回复」。现改为：本轮候选块只要没有一块命中
+                    # accept，就追加 _fallback_query_blocks 扫描更广范围一起判。accept
+                    # 关键词足够专有（等级/战力/排位…），误命中别人群聊的概率极低；
+                    # candidates 全空时同样追加（与原行为一致，不回归）。
+                    if not any(b and accept(b) for b in candidates):
+                        candidates = candidates + _fallback_query_blocks(lines, tail)
                 for block in candidates:
                     if block and accept(block):
                         _note_group_reply(cfg)
@@ -4711,14 +4724,69 @@ RE_GARDEN_SEED_LACK = re.compile(
     r"(种子|灵植|聚灵草|血灵花|玄阳果|九转莲)[^\n]{0,12}(不足|不够|缺少|没有|耗尽|用尽|为零)"
     r"|(不足|不够|缺少|没有|耗尽|用尽|为零)[^\n]{0,12}(种子|灵植|聚灵草|血灵花|玄阳果|九转莲)")
 
+# 2026-12-15 用户：种几块地可配置（garden.plant_lands），逐块种需要空地序号。
+# 真实面板「① 普通土地\n【空闲】可种1～1阶」，序号圈号①-⑳/㉑-㉔或数字都认。
+RE_GARDEN_IDLE_PLOT = re.compile(r"([①-⑳㉑-㉔]|\d{1,2})\s*普通土地\s*\n?\s*【?空闲】?")
+GARDEN_MAX_PLOT = 24   # 园子总共 24 块地（序号①-㉔），超出必是误读
+
+
+def _garden_plot_no(token):
+    """土地序号 token → 数字；圈号①-⑳=1-20、㉑-㉔=21-24，认不出返回 None。"""
+    # isdigit() 对圈号①也返回 True 而 int() 不认，必须先限 ASCII
+    if token.isascii() and token.isdigit():
+        return int(token)
+    o = ord(token)
+    if 0x2460 <= o <= 0x2473:
+        return o - 0x2460 + 1
+    if 0x3251 <= o <= 0x3254:
+        return o - 0x3251 + 21
+    return None
+
+
+def _garden_plant_accept(b):
+    """种植/一键种植回执的 accept（逐块与一键共用）。
+
+    2026-12-15：「命令错误」是游戏对非法地块号的回执，必须读出记账，
+    否则日志只记「读不出」，种植#81/#87 这类误读查不出来。
+    """
+    return any(k in b for k in ("种植", "种子", "灵植", "不足", "缺少", "没有", "成功", "错误"))
+
 
 def _garden_page_state(blob):
     """解析「我的灵植园」正文（自动剔除页脚指令列表）。
 
-    返回 mature（待收灵植数）/ growing（生长中数）/ pest（虫害）/
+    返回 mature（待收灵植数）/ growing（生长中数）/ idle（空闲可种块数）/
+    idle_plots（空闲地序号列表，逐块种植用）/ pest（虫害）/
     lands（已开垦块数）/ cap（可开垦上限）。
     """
     body = (blob or "").split("指令：", 1)[0]   # 页脚从「指令：」开始，剔除
+    lands = RE_GARDEN_LANDS.search(body)
+    lands_no = int(lands.group(1)) if lands else None
+    cap = RE_GARDEN_CAP.search(body)
+    cap_no = int(cap.group(1)) if cap else None
+    # 2026-12-15 实测（种植#81/种植#87 被游戏回「命令错误」）：OCR 丢换行，
+    # 「可开垦上限:8」与下一行「1普通土地【空闲】」粘成「可开垦上限:81普通土地」，
+    # 上限读成 81、地块号也读成 81。上限 ≤24，多出的末位是地块号，逐个剥掉。
+    while cap_no is not None and cap_no > GARDEN_MAX_PLOT:
+        cap_no //= 10
+    # 2026-12-15：空地【空闲】可种1～1阶。用裸词「空闲」计数（带不带【】都中），
+    # 抗 OCR 括号抖动；页脚指令列表无此词，不会误计。
+    idle = body.count("空闲")
+    idle_plots = []
+    for m in RE_GARDEN_IDLE_PLOT.finditer(body):
+        token = m.group(1)
+        no = _garden_plot_no(token)
+        # 同上粘连：「上限:8」+「1普通土地【空闲】」→ token 读成 81。地块号是
+        # 末位数字且必 ≤ 已开垦块数，2 位数字超出时取末位（81→1、87→7）。
+        if (no and lands_no and no > lands_no
+                and token.isascii() and len(token) == 2):
+            no = int(token[-1])
+        # 认不出 / 超出 24 块 / 超出已开垦范围的地块绝不盲发指令
+        if (not no or no > GARDEN_MAX_PLOT
+                or (lands_no and no > lands_no)
+                or no in idle_plots):
+            continue
+        idle_plots.append(no)
     mature = growing = 0
     for _, seg in RE_GARDEN_PLOT.findall(body):
         seg = seg.strip()
@@ -4728,14 +4796,13 @@ def _garden_page_state(blob):
             growing += 1
         else:                       # 已成熟 / 可收获 / 100% 等非生长文案
             mature += 1
-    lands = RE_GARDEN_LANDS.search(body)
-    cap = RE_GARDEN_CAP.search(body)
-    return {"mature": mature, "growing": growing,
+    return {"mature": mature, "growing": growing, "idle": idle,
+            "idle_plots": idle_plots,
             # 「灵虫来袭」为 2026-11-29 22:39 真实回执文案（此前只认「虫害」等自造词，
             # 真实页面有虫不会除虫）
             "pest": any(k in body for k in ("虫害", "害虫", "生虫", "长虫", "灵虫")),
-            "lands": int(lands.group(1)) if lands else None,
-            "cap": int(cap.group(1)) if cap else None}
+            "lands": lands_no,
+            "cap": cap_no}
 
 
 def _garden_exec_hints(cfg, win, scale, blob, executed,
@@ -4802,9 +4869,19 @@ def _run_garden(cfg, win, scale, state=None, task=None):
        21:47 只查第 1 页），正文结构化解析（页脚「指令：…」帮助文本剔除）：
        有成熟灵植 → 收获；有虫害 → 除虫；已开垦 < 可开垦上限（≤24 才可信）
        且 garden.reclaim 未关 → 开垦#下一块；
-    3. 收获后发「一键种植#灵植#阶」并读回执：提示缺种子 → 去灵植商店
-       买「购买灵植#阶#序号#数量」（数量 garden.seed_qty 默认 6），
-       下一轮见空地再种；序号聚灵草=1/血灵花=2/玄阳果=3/九转莲=4；
+    3. 收获后、或见到【空闲】空地（2026-12-15 修复：此前只在有成熟时补种，
+       全空地会永远不发一键种植/买种子，种植链死锁）补种，方式二选一：
+       - garden.plant_lands=0（默认）：发「一键种植#灵植#阶」全种，每轮一次；
+       - garden.plant_lands=N：逐块发「种植#土地序号#灵植#阶」（序号取面板
+         空地编号，读不出序号的不盲种），本轮累计最多种 N 块；
+       种植回执提示缺种子 → garden.seed_buy 未关时去灵植商店买
+       「购买灵植#阶#序号#数量」（数量 garden.seed_qty 默认 6；
+       2026-12-15 商店实价：聚灵草 50万/血灵花 100万/玄阳果 150万/
+       九转莲 200万 金币一颗，土地档位必须不低于种子阶才能种植），
+       买后本轮停种，下一轮见空地再续；
+       序号聚灵草=1/血灵花=2/玄阳果=3/九转莲=4；
+       补种后统一补发一次「除虫」（2026-12-15 用户：种植完还要除虫；
+       2 小时成熟，下一轮 interval 到点先收获再补种，循环闭环）；
     4. 每日各一次：「灵植园升级」（garden.land_upgrade 可关）、
        「炼丹#破界丹」（garden.pill 可关）；用户 21:47 两个都关——没钱升级。
     回执读不出不盲发指令，全部动作记 record/台账，方便对着日志调参。
@@ -4816,7 +4893,12 @@ def _run_garden(cfg, win, scale, state=None, task=None):
     if gd.get("date") != day:
         gd.clear()
         gd["date"] = day
-    garden_cfg = (cfg.raw.get("garden") or {})
+    # 2026-12-15 用户：种什么/购买种子/种几块地做成可配置，且控制台卡片能直接改
+    # （覆盖存 state.task_cfg，None=回退 config.yaml 的 garden 段）。
+    garden_cfg = dict(cfg.raw.get("garden") or {})
+    for key in ("plant", "tier", "seed_buy", "seed_qty", "plant_lands"):
+        if task and task.get(key) is not None:
+            garden_cfg[key] = task[key]
     pages = int(garden_cfg.get("pages") or 4)
     executed = set()
     steps = []
@@ -4836,19 +4918,26 @@ def _run_garden(cfg, win, scale, state=None, task=None):
     plant = str(garden_cfg.get("plant") or "聚灵草")
     tier = int(garden_cfg.get("tier") or 1)
     seed_qty = int(garden_cfg.get("seed_qty") or 6)  # 缺种子时购买数量（用户定 6）
+    seed_buy = garden_cfg.get("seed_buy", True)      # 缺种子回执时是否自动购买
+    plant_lands = int(garden_cfg.get("plant_lands") or 0)  # >0：逐块种，本轮最多 N 块
+    planted = 0                  # 逐块模式本轮已发种植块数（跨页累计）
     replant_cmd = "一键种植#%s#%d" % (plant, tier)
     replant_checked = False  # 一键种植每轮只读一次回执（4 页同指令，去重）
     for p in range(1, pages + 1):
+        # accept 加「空闲」（2026-12-15）：6 块地全空闲时长面板把头部
+        # （灵植园等级/土地：x/x）顶出可视区，只剩 ④⑤⑥【空闲】+页脚，
+        # 旧四关键词全不命中 → 误判「读不出」，补种/买种子整段跳过。
         blob = _query_reply(cfg, win, scale, "我的灵植园#%d" % p,
                             accept=lambda b: any(k in b for k in
-                                ("灵植园等级", "生长中", "已成熟", "土地：")),
+                                ("灵植园等级", "生长中", "已成熟", "土地：", "空闲")),
                             timeout=20, changed=False, attempts=3)
         if not blob:
             steps.append({"step": "page", "page": p, "reply": "读不出"})
             continue
         st = _garden_page_state(blob)
         steps.append({"step": "page", "page": p, "mature": st["mature"],
-                      "growing": st["growing"], "pest": st["pest"],
+                      "growing": st["growing"], "idle": st["idle"],
+                      "pest": st["pest"],
                       "lands": st["lands"], "cap": st["cap"],
                       "reply": blob[:80]})
         acts = []
@@ -4870,21 +4959,59 @@ def _run_garden(cfg, win, scale, state=None, task=None):
             r = _send_plain(cfg, win, scale, cmd, wait=2.0)
             steps.append({"step": "page_exec", "cmd": cmd, "ok": bool(r.get("ok"))})
 
-        # 一键种植：读回执判断是否缺种子（用户 2026-11-29），缺则去灵植商店买。
-        # 每轮只读一次（4 页同指令），且放在收获之后，收获→补种顺序不乱。
+        # 补种：读回执判断是否缺种子（用户 2026-11-29），缺则去灵植商店买
+        # （seed_buy=false 时只记账不花钱）。放在收获之后，收获→补种顺序不乱。
         # 2026-12-15：空闲空地同样触发补种——买了种子的下一轮靠它真正种上；
         # 只在 mature 时补种会让全空地的园子永远不再种（实测 12 月 0 次补种）。
-        if (st["mature"] or st["idle"]) and not replant_checked:
-            replant_checked = True
-            executed.add(replant_cmd)
-            rr = _query_reply(cfg, win, scale, replant_cmd,
-                              accept=lambda b: any(k in b for k in
-                                  ("种植", "种子", "灵植", "不足", "缺少", "没有", "成功")),
-                              timeout=15, changed=False)
-            steps.append({"step": "replant", "cmd": replant_cmd,
-                          "reply": (rr or "读不出")[:120]})
-            if _garden_seed_short(rr, cfg):
-                _garden_buy_seed(cfg, win, scale, plant, tier, seed_qty, executed, steps)
+        if st["mature"] or st["idle"]:
+            if plant_lands > 0:
+                # 逐块模式（2026-12-15 用户：种几块地可配置）：按面板空地序号
+                # 发「种植#土地序号#灵植#阶」，本轮累计最多 plant_lands 块；
+                # 序号读不出的空地不盲种；缺种子 → 买种子并停本轮剩余种植。
+                for no in st["idle_plots"]:
+                    if planted >= plant_lands:
+                        break
+                    cmd = "种植#%d#%s#%d" % (no, plant, tier)
+                    if cmd in executed:
+                        continue
+                    executed.add(cmd)
+                    rr = _query_reply(cfg, win, scale, cmd,
+                                      accept=_garden_plant_accept,
+                                      timeout=15, changed=False)
+                    planted += 1  # 回执读不出也计数：指令已发，地可能已种上
+                    steps.append({"step": "plant", "cmd": cmd,
+                                  "reply": (rr or "读不出")[:120]})
+                    if _garden_seed_short(rr, cfg):
+                        if seed_buy:
+                            _garden_buy_seed(cfg, win, scale, plant, tier,
+                                             seed_qty, executed, steps)
+                        else:
+                            steps.append({"step": "seed_buy", "skipped": "seed_buy=false"})
+                        planted = plant_lands  # 停本轮剩余种植，下一轮再续
+                        break
+            elif not replant_checked:
+                replant_checked = True
+                executed.add(replant_cmd)
+                rr = _query_reply(cfg, win, scale, replant_cmd,
+                                  accept=_garden_plant_accept,
+                                  timeout=15, changed=False)
+                steps.append({"step": "replant", "cmd": replant_cmd,
+                              "reply": (rr or "读不出")[:120]})
+                if _garden_seed_short(rr, cfg):
+                    if seed_buy:
+                        _garden_buy_seed(cfg, win, scale, plant, tier,
+                                         seed_qty, executed, steps)
+                    else:
+                        steps.append({"step": "seed_buy", "skipped": "seed_buy=false"})
+
+    # 2026-12-15 用户：种植完还要发除虫（护理收尾，防 2 小时生长期被虫害卡住）。
+    # 灵植 2 小时成熟，与任务 interval_sec=7200 对齐：下一轮到点先收获再补种。
+    # 只在实际发出过种植（一键或逐块）后补除虫；本轮已因虫害除过则不重复。
+    if (replant_checked or planted) and "除虫" not in executed:
+        executed.add("除虫")
+        r = _send_plain(cfg, win, scale, "除虫", wait=2.0)
+        steps.append({"step": "chuchong_after_plant", "cmd": "除虫",
+                      "ok": bool(r.get("ok"))})
 
     # 3) 每日一次：升级 + 炼丹（garden.land_upgrade / garden.pill 可各自关闭，
     #    用户 2026-11-29 21:47：没钱升级，两个都停）
@@ -8336,6 +8463,14 @@ def _run_paiwei(cfg, win, scale, state):
     目标（战力最低的最先打，最稳）；每场最多 max_blows 刀，未分胜负就
     换下一个；每天最多 daily_people 人。20:00 定榜后跳过。榜单读不出战力
     时不动，绝不盲打。所有战斗回复原文记台账 .wxmacro/paiwei.jsonl。
+
+    2026-12-15 修复「排位一直没打成」：日志实测同一账号游戏机器人回复延迟
+    可达 130 秒（09:33:19 发「状态」，09:35:29 才回），而旧代码查角色/排位
+    只等 20 秒就判失败 → 几乎每轮都「读不出战力」。改为：
+    - 轮询窗口延长且可配置（role_timeout_sec / board_timeout_sec，默认 60 秒；
+      出刀 blow_timeout_sec 默认 45 秒）；
+    - 战力当天缓存到 state.data["paiwei_power"]，角色查询超时/读不出时复用
+      当天上次战力继续（战力短期变化小，宁可少打也不整轮放弃）。
     """
     sec = cfg.paiwei or {}
     skill = str(sec.get("skill") or "a")
@@ -8346,15 +8481,37 @@ def _run_paiwei(cfg, win, scale, state):
     except (TypeError, ValueError):
         max_ratio = 1.0
     max_ratio = max(1.0, max_ratio)
+    try:
+        role_timeout = int(sec.get("role_timeout_sec") or 60)
+        board_timeout = int(sec.get("board_timeout_sec") or 60)
+        blow_timeout = int(sec.get("blow_timeout_sec") or 45)
+    except (TypeError, ValueError):
+        role_timeout, board_timeout, blow_timeout = 60, 60, 45
+    role_timeout = max(20, role_timeout)
+    board_timeout = max(20, board_timeout)
+    blow_timeout = max(15, blow_timeout)
 
-    role = parse_role(_query_reply(cfg, win, scale, "角色", accept=lambda b: "等级" in b, timeout=20, changed=False))
+    today_key = time.strftime("%Y-%m-%d")
+    role = parse_role(_query_reply(cfg, win, scale, "角色",
+                                   accept=lambda b: "等级" in b,
+                                   timeout=role_timeout, changed=False))
     my_power = int(role.get("power") or 0)
-    if not my_power:
-        return {"status": "failed", "why": "角色回复读不出战力"}
+    if my_power:
+        if state is not None:
+            state.data["paiwei_power"] = {"date": today_key, "power": my_power}
+            state.save()
+    else:
+        # 角色面板没读到（多半是机器人排队、回复超时）：复用当天上次战力继续，
+        # 避免因一次读取失败整轮放弃。无当天缓存才判失败。
+        cached = (state.data.get("paiwei_power") if state is not None else None) or {}
+        if cached.get("date") == today_key and int(cached.get("power") or 0):
+            my_power = int(cached["power"])
+        else:
+            return {"status": "failed", "why": "角色回复读不出战力（且无当天战力缓存）"}
 
     blob = _query_reply(cfg, win, scale, "排位",
                         accept=lambda b: ("排位" in b) or ("#" in b and "名" in b),
-                        timeout=20, changed=False)
+                        timeout=board_timeout, changed=False)
     board = parse_paiwei(blob) if blob else {"rank": None, "settled": False, "targets": []}
     if state is not None:
         record_ledger(cfg, "paiwei", event="board", my_power=my_power,
@@ -8376,7 +8533,6 @@ def _run_paiwei(cfg, win, scale, state):
                        % round((max_ratio - 1) * 100),
                 "my_power": my_power, "targets": len(board["targets"])}
 
-    today_key = time.strftime("%Y-%m-%d")
     done = 0
     if state is not None:
         cur = state.data.get("paiwei_today") or {}
@@ -8394,7 +8550,8 @@ def _run_paiwei(cfg, win, scale, state):
         verdict = "undecided"
         for i in range(max_blows):
             cmd = "排位#%d#%s" % (t["rank"], skill)
-            reply = _query_reply(cfg, win, scale, cmd, accept=lambda b: True, timeout=15)
+            reply = _query_reply(cfg, win, scale, cmd, accept=lambda b: True,
+                                 timeout=blow_timeout)
             blows += 1
             verdict = classify_paiwei_reply(reply)
             if state is not None:
@@ -8834,7 +8991,12 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             return {"task": name, "status": "failed", "why": str(exc), "shot": path}
         # routine 返回 skipped（如打怪不在副本被拦）只记冷却不烧 daily_max 配额
         status = str(out.get("status") or "")
-        state.mark_fired(name, count=(status not in ("skipped", "failed")))
+        count = status not in ("skipped", "failed")
+        # 已有游戏真实次数时，不再叠加本地发送数；本轮回执已在 routine 内校准，
+        # 未读到新回执则留给下一轮状态探测校准，避免虚增后提前触及 daily_max。
+        if name == "daguai" and _daguai_game_progress(state):
+            count = False
+        state.mark_fired(name, count=count)
         # 2026-12-01：只有真正执行/确定了结果才占掉 at 时点。failed = 瞬时失败
         # （OCR 读不出、会话校验失败），不消耗时点，让宽限期内的下一 tick 重试；
         # 否则 08:25 一次「状态」读不出，当天的经验卡补货就永久丢了。
