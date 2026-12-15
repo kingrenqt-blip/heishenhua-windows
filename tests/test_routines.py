@@ -151,6 +151,14 @@ BOSS_HIT_BLOB = (
     "敌人：9725030/10000000 你：157770/157770 你对BOSS 累计伤害：274970（100.0%）"
 )
 BOSS_KILL_BLOB = "你击杀了【每日魔王】！奖励已按伤害分配，boss已消失"
+# 2026-12-15 实测击杀回执：用「被击败」「群内boss战已结束」，同一块里还有
+# 「造成伤害」，旧逻辑判成 alive，boss 死后继续在原群空发技能被机器人拒。
+BOSS_KILL_BEATEN_BLOB = (
+    "@龙霸天【伏魔掌】造成652586点伤害!光暴击!佛教【六字箴言】暴击后伤害×145%"
+    "(110%~200%)(652586点)【每日魔王】被击败!奖励池:经验20,000,000金币1,000,000"
+    "—按伤害分配——【龙霸天】伤害100.0%(10,428,637)本群今日剩余召唤:95/100"
+    "群内boss战已结束"
+)
 # 2026-11-23 用户截图：本群没召唤 boss 时发 boss#a/q 被机器人拒
 BOSS_NOT_IN_GROUP_BLOB = (
     "@龙霸天 世界 BOSS 需在召唤它的群内战斗，请回到该群使用【boss#a】或【boss#q/w/e】"
@@ -338,6 +346,8 @@ class TestParsers(unittest.TestCase):
         hit = scheduler.parse_boss_hit(BOSS_HIT_BLOB)
         self.assertEqual(hit, {"status": "alive", "hp": 9725030, "hp_max": 10000000})
         self.assertEqual(scheduler.parse_boss_hit(BOSS_KILL_BLOB), {"status": "dead"})
+        # 2026-12-15：击杀回执混着「造成伤害」，必须仍判 dead（否则空发技能被拒）
+        self.assertEqual(scheduler.parse_boss_hit(BOSS_KILL_BEATEN_BLOB), {"status": "dead"})
         # 2026-11-27：轮回boss 与 worldboss 是独立任务，任何轮回boss文字都不
         # 判 lunhui、不触发红线（战斗进行中 和 战报播报 都返回 None）。
         self.assertIsNone(scheduler.parse_boss_hit(BOSS_LUNHUI_BLOB))
@@ -2421,6 +2431,20 @@ class TestWorldbossRoutine(unittest.TestCase):
         self.assertEqual(wb["rotation_queue"], [])
         self.assertEqual(out["hp"], 9725030)
 
+    def test_kill_reply_with_beaten_wording_switches_group(self):
+        # 2026-12-15 实测击杀回执是「被击败/群内boss战已结束」，同一块还有
+        # 「造成伤害」。旧逻辑判 alive → 原群空发技能被机器人拒，白等 7 分钟。
+        first = "部落4~15本①群"
+        old = dict(scheduler._GROUP_STATE)
+        self.addCleanup(scheduler._GROUP_STATE.update, old)
+        scheduler._GROUP_STATE.update(name=first, silent_since=time.time())
+        with mock.patch.object(scheduler.safety, "target_needles",
+                               return_value=[first, "群2"]):
+            self._run(wb=self._alive_state(ticks=1),
+                      burst_blobs=(BOSS_KILL_BEATEN_BLOB, BOSS_HIT_BLOB))
+        self.assertEqual(self.switched, ["群2"])
+        self.assertEqual(self.state.data["worldboss"]["boss_group"], "群2")
+
     def test_rotation_rejection_moves_to_following_group(self):
         # 下一个群没有可攻击 Boss：不重切旧群、不召唤，继续往后找存活 Boss。
         first = "部落4~15本①群"
@@ -4428,12 +4452,25 @@ class TestGardenRoutine(unittest.TestCase):
                 "开垦#土地序号　土地升级#土地序号　灵植园升级　除虫"
                 % (lands, cap, plots,
                    "\n ⚠️发现虫害，请及时除虫" if pest else ""))
+    @staticmethod
+    def _page_idle():
+        # 2026-12-15 04:04 真实面板样式：6 块地全【空闲】可种1～1阶
+        plots = "\n\n".join(
+            "%s 普通土地\n   【空闲】可种1～1阶" % (chr(0x2460 + i))
+            for i in range(6))
+        return ("🌱【我的灵植园】\n灵植园等级：Lv.1\n灵植园经验：780/1000\n"
+                "土地：6/24\n可开垦上限：6\n\n%s\n\n"
+                "🐉 出战神兽：无\n第 1/4 页\n"
+                "指令：种植#土地#灵植#阶　一键种植#灵植#阶　收获\n"
+                "开垦#土地序号　土地升级#土地序号　灵植园升级　除虫" % plots)
+
     @classmethod
     def setUpClass(cls):
         cls.PAGE_GROWING = cls._page("生长中 25%")
         cls.PAGE_MATURE = cls._page("已成熟，可收获")
         cls.PAGE_CAPGAP = cls._page("生长中 25%", lands=3, cap=6)
         cls.PAGE_PEST = cls._page("生长中 25%", pest=True)
+        cls.PAGE_IDLE = cls._page_idle()
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="garden_routine_")
@@ -4449,8 +4486,10 @@ class TestGardenRoutine(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self):
-        task = next(t for t in self.cfg.tasks if t["name"] == "garden_care")
+    def _run(self, **task_ov):
+        # 2026-12-15：支持注入任务级覆盖（控制台卡片改的就是这些 key）
+        task = dict(next(t for t in self.cfg.tasks if t["name"] == "garden_care"))
+        task.update(task_ov)
 
         def fake_query(cfg, win, scale, text, accept, timeout=30, **kw):
             self.queries.append(text)
@@ -4614,6 +4653,209 @@ class TestGardenRoutine(unittest.TestCase):
         self.assertNotIn("收获", self.plains)
         self.assertNotIn("偷菜", self.plains)
         self.assertIn("炼丹#破界丹", self.queries)
+
+    def test_idle_state_parsed(self):
+        # 2026-12-15：空闲空地计数（裸词「空闲」，带不带【】都中）
+        st = scheduler._garden_page_state(self.PAGE_IDLE)
+        self.assertEqual(st["idle"], 6)
+        self.assertEqual(st["mature"], 0)
+        self.assertEqual(st["growing"], 0)
+        # 全生长中页不计空闲
+        self.assertEqual(scheduler._garden_page_state(self.PAGE_GROWING)["idle"], 0)
+
+    def test_idle_page_triggers_replant_and_seed_buy(self):
+        # 2026-12-15 死锁修复：6 块地全【空闲】（mature=0）也要发一键种植——
+        # 此前只在有成熟时补种，12 月整月 0 次补种、0 次买种子。
+        # 回执提示缺种子 → 同轮购买灵植#1#1#6，下一轮见空地再种。
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "种植失败，聚灵草种子不足"}
+        self._run()
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+        self.assertEqual(self.plains.count("购买灵植#1#1#6"), 1)
+        self.assertNotIn("收获", self.plains)  # 空地无成熟，不收获
+
+    def test_idle_page_seed_ok_never_buys(self):
+        # 空地补种成功 → 绝不买种子（自动花金币只在明确缺种子回执时）
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "一键种植成功，消耗聚灵草种子 6"}
+        self._run()
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+        for cmd in self.plains:
+            self.assertFalse(cmd.startswith("购买灵植#"), cmd)
+
+    def test_partial_page_idle_only_still_replants(self):
+        # 2026-12-15 04:04 真实场景：长面板头部（灵植园等级/土地：x/x）被顶出
+        # 可视区，只剩 ④⑤⑥【空闲】+页脚。accept 已加「空闲」能读出，
+        # 读出后 idle>0 必须触发补种。
+        partial = ("④ 普通土地\n【空闲】可种1～1阶\n⑤ 普通土地\n【空闲】可种1～1阶\n"
+                   "⑥ 普通土地\n【空闲】可种1～1阶\n🐉 出战神兽：无\n第 1/4 页\n"
+                   "指令：种植#土地#灵植#阶　一键种植#灵植#阶　收获\n"
+                   "开垦#土地序号　土地升级#土地序号　灵植园升级　除虫")
+        st = scheduler._garden_page_state(partial)
+        self.assertEqual(st["idle"], 3)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": partial,
+                        "一键种植": "一键种植成功"}
+        self._run()
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+
+    def test_mixed_growing_and_idle_replants(self):
+        # 混合页（生长中+空闲、无成熟）：空地也要补种，但不发收获
+        page = ("🌱【我的灵植园】\n灵植园等级：Lv.1\n土地：6/24\n可开垦上限：6\n\n"
+                "① 普通土地\n   【聚灵草】生长中 25%\n\n"
+                "② 普通土地\n   【空闲】可种1～1阶\n\n"
+                "🐉 出战神兽：无\n第 1/4 页\n"
+                "指令：种植#土地#灵植#阶　一键种植#灵植#阶　收获")
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": page}
+        self._run()
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+        self.assertNotIn("收获", self.plains)
+
+    # ---- 2026-12-15 用户：购买种子和种几块地可配置 ----
+    # 灵植商店#1 实价：聚灵草 50万/血灵花 100万/玄阳果 150万/九转莲 200万 金币；
+    # 土地档位必须不低于种子阶。plant_lands>0 时逐块「种植#土地序号#灵植#阶」。
+    PAGE_IDLE_P2 = ("🌱【我的灵植园】\n灵植园等级：Lv.3\n灵植园经验：1426/3000\n"
+                    "土地：7/24\n可开垦上限：8\n\n"
+                    "⑦ 普通土地\n   【空闲】可种1～1阶\n\n"
+                    "🐉 出战神兽：无\n第 2/4 页\n"
+                    "指令：种植#土地#灵植#阶　一键种植#灵植#阶　收获\n"
+                    "开垦#土地序号　土地升级#土地序号　灵植园升级　除虫")
+
+    def test_idle_plots_numbers_parsed(self):
+        # 空地序号：圈号①-⑥→1-6；已种/生长中的地不进 idle_plots
+        st = scheduler._garden_page_state(self.PAGE_IDLE)
+        self.assertEqual(st["idle_plots"], [1, 2, 3, 4, 5, 6])
+        st2 = scheduler._garden_page_state(self.PAGE_IDLE_P2)
+        self.assertEqual(st2["idle_plots"], [7])
+        self.assertEqual(scheduler._garden_page_state(self.PAGE_GROWING)["idle_plots"], [])
+        self.assertEqual(scheduler._garden_page_state(self.PAGE_MATURE)["idle_plots"], [])
+
+    def test_plant_lands_per_plot_mode(self):
+        # plant_lands=2：逐块发种植#序号#聚灵草#1，最多种 2 块，不发一键种植
+        self.cfg.raw.setdefault("garden", {}).update(
+            pages=1, plant_lands=2, reclaim=False, land_upgrade=False, pill=False)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "种植#": "种植成功"}
+        self._run()
+        self.assertEqual(self.queries.count("种植#1#聚灵草#1"), 1)
+        self.assertEqual(self.queries.count("种植#2#聚灵草#1"), 1)
+        self.assertEqual(self.queries.count("种植#3#聚灵草#1"), 0)
+        self.assertNotIn("一键种植#聚灵草#1", self.queries)
+        for cmd in self.plains:
+            self.assertFalse(cmd.startswith("购买灵植#"), cmd)
+
+    def test_plant_lands_seed_short_buys_and_stops(self):
+        # 逐块种植回执缺种子 → 买 seed_qty 颗并停本轮剩余种植（下轮再续）
+        self.cfg.raw.setdefault("garden", {}).update(
+            pages=1, plant_lands=3, seed_qty=6,
+            reclaim=False, land_upgrade=False, pill=False)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "种植#1#": "种植失败，聚灵草种子不足"}
+        self._run()
+        self.assertEqual(self.queries.count("种植#1#聚灵草#1"), 1)
+        self.assertEqual(self.plains.count("购买灵植#1#1#6"), 1)
+        self.assertEqual(self.queries.count("种植#2#聚灵草#1"), 0)
+
+    def test_seed_buy_disabled_never_buys(self):
+        # seed_buy=false：一键模式缺种子也只记账，绝不花金币
+        self.cfg.raw.setdefault("garden", {}).update(
+            pages=1, seed_buy=False, reclaim=False, land_upgrade=False, pill=False)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "种植失败，聚灵草种子不足"}
+        self._run()
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+        for cmd in self.plains:
+            self.assertFalse(cmd.startswith("购买灵植#"), cmd)
+
+    def test_plant_lands_across_pages(self):
+        # 7 块地（第 1 页①-⑥ + 第 2 页⑦）plant_lands=7 → 跨页累计各种一块
+        self.cfg.raw.setdefault("garden", {}).update(
+            pages=2, plant_lands=7, reclaim=False, land_upgrade=False, pill=False)
+        self.replies = {"查探灵植园": self.SPY_EMPTY,
+                        "我的灵植园#1": self.PAGE_IDLE,
+                        "我的灵植园#2": self.PAGE_IDLE_P2,
+                        "种植#": "种植成功"}
+        self._run()
+        for no in range(1, 8):
+            self.assertEqual(self.queries.count("种植#%d#聚灵草#1" % no), 1)
+        self.assertNotIn("一键种植#聚灵草#1", self.queries)
+
+    def test_chuchong_after_replant_once(self):
+        # 2026-12-15 用户：种植完还要发除虫。一键补种后补一次除虫；
+        # 本轮已因虫害除过（executed 去重）则不重复发。
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "一键种植成功"}
+        self._run()
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+        self.assertEqual(self.plains.count("除虫"), 1)
+
+    def test_chuchong_after_per_plot_planting(self):
+        # 逐块模式种完同样补一次除虫
+        self.cfg.raw.setdefault("garden", {}).update(
+            pages=1, plant_lands=2, reclaim=False, land_upgrade=False, pill=False)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "种植#": "种植成功"}
+        self._run()
+        self.assertEqual(self.queries.count("种植#1#聚灵草#1"), 1)
+        self.assertEqual(self.plains.count("除虫"), 1)
+
+    def test_no_planting_no_extra_chuchong(self):
+        # 全生长中（无成熟无空地）：不种植就不补除虫；有虫害的除虫照常只一次
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_GROWING}
+        self._run()
+        self.assertNotIn("除虫", self.plains)
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_PEST}
+        self._run()
+        self.assertEqual(self.plains.count("除虫"), 1)  # 仅虫害那次，无补发
+
+    # ---- 2026-12-15 用户：购买种子/种几块地在控制台卡片可配（task 覆盖优先） ----
+    def test_task_override_seed_qty(self):
+        # 卡片里把每次购买数量改成 3 → 买 3 颗，不再用 config 的 6
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "种植失败，聚灵草种子不足"}
+        self._run(seed_qty=3)
+        self.assertEqual(self.plains.count("购买灵植#1#1#3"), 1)
+        self.assertNotIn("购买灵植#1#1#6", self.plains)
+
+    def test_task_override_seed_buy_off(self):
+        # 卡片里关掉「自动购买种子」→ 即便缺种子也不花金币
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "种植失败，聚灵草种子不足"}
+        self._run(seed_buy=False)
+        for cmd in self.plains:
+            self.assertFalse(cmd.startswith("购买灵植#"), cmd)
+
+    def test_task_override_plant_lands(self):
+        # 卡片里设「每轮种 2 块」→ 逐块种植，超出不种
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "种植#": "种植成功"}
+        self._run(plant_lands=2)
+        self.assertEqual(self.queries.count("种植#1#聚灵草#1"), 1)
+        self.assertEqual(self.queries.count("种植#2#聚灵草#1"), 1)
+        self.assertEqual(self.queries.count("种植#3#聚灵草#1"), 0)
+
+    def test_task_override_plant_type_and_buy_seq(self):
+        # 2026-12-15 用户：种植作物可选（聚灵草/血灵花/玄阳果/九转莲）。
+        # 选血灵花 → 一键种植#血灵花#1，缺种子买「购买灵植#1#2#数量」（序号2）
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "种植失败，血灵花种子不足"}
+        self._run(plant="血灵花")
+        self.assertEqual(self.queries.count("一键种植#血灵花#1"), 1)
+        self.assertEqual(self.plains.count("购买灵植#1#2#6"), 1)
+        self.assertNotIn("一键种植#聚灵草#1", self.queries)
+
+    def test_task_override_plant_per_plot_mode(self):
+        # 逐块模式下作物同样跟着配置走
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "种植#": "种植成功"}
+        self._run(plant="玄阳果", plant_lands=1)
+        self.assertEqual(self.queries.count("种植#1#玄阳果#1"), 1)
+
+    def test_task_override_tier(self):
+        # 种子阶可配：tier=2 → 一键种植#聚灵草#2
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "一键种植成功"}
+        self._run(tier=2)
+        self.assertEqual(self.queries.count("一键种植#聚灵草#2"), 1)
 
 
 class _FakeClock:

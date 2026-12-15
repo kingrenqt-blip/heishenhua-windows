@@ -282,6 +282,39 @@ def task_rows(cfg, state):
                 row[key + "_default"] = val
                 row[key] = task.get(key) if task.get(key) is not None else val
             row["command"] = str(sec.get("awaken_cmd") or "一键觉醒阵灵#{slot}#{count}")
+        if task.get("routine") == "garden":
+            # 2026-12-15 用户：种什么/买种子/种几块地在卡片上直接可配。
+            # 空 = 回退 config.yaml 的 garden 段。
+            sec = cfg.raw.get("garden") or {}
+            row["seed_buy_default"] = bool(sec.get("seed_buy", True))
+            row["seed_qty_default"] = int(sec.get("seed_qty") or 6)
+            row["plant_lands_default"] = int(sec.get("plant_lands") or 0)
+            row["plant_default"] = str(sec.get("plant") or "聚灵草")
+            row["tier_default"] = int(sec.get("tier") or 1)
+            row["seed_buy"] = (row["seed_buy_default"] if task.get("seed_buy") is None
+                               else bool(task.get("seed_buy")))
+            row["seed_qty"] = (row["seed_qty_default"] if task.get("seed_qty") is None
+                               else int(task.get("seed_qty")))
+            row["plant_lands"] = (row["plant_lands_default"] if task.get("plant_lands") is None
+                                  else int(task.get("plant_lands")))
+            row["garden_plant"] = (row["plant_default"] if task.get("plant") is None
+                                   else str(task.get("plant")))
+            row["garden_tier"] = (row["tier_default"] if task.get("tier") is None
+                                  else int(task.get("tier")))
+            # 「灵植商店#阶」实价（2026-12-15 真实回执）：一阶单价/成熟时长
+            row["garden_plants"] = [
+                {"name": "聚灵草", "price": "50万", "hours": 2},
+                {"name": "血灵花", "price": "100万", "hours": 3},
+                {"name": "玄阳果", "price": "150万", "hours": 4},
+                {"name": "九转莲", "price": "200万", "hours": 6},
+            ]
+            buy = ("买%d颗" % row["seed_qty"]) if row["seed_buy"] else "不买"
+            plant = ("一键全种" if row["plant_lands"] <= 0
+                     else "每轮种%d块" % row["plant_lands"])
+            row["command"] = "查探灵植园/收获/一键种植#%s#%d/除虫/缺种子%s" % (
+                row["garden_plant"], row["garden_tier"], buy)
+            row["plan"] = "%s · %s %d阶 · %s" % (
+                row.get("plan") or "", row["garden_plant"], row["garden_tier"], plant)
         rows.append(row)
     return rows
 
@@ -527,8 +560,8 @@ const CARD_GROUPS = [
    tasks:['worldboss_loop']},
   {id:'daily',    icon:'🎁', title:'签到领奖',   desc:'每日签到 · 每日领奖 · 十级奖励',
    tasks:['daily_sign','daily_rewards','daily_level10']},
-  {id:'resource', icon:'💎', title:'资源任务',   desc:'寻宝 · 轮回 · 财富台账 · 黑市 · 灵植园 · 万灵探索',
-   tasks:['spend_treasure','lunhui_boss','wealth_snapshot','heishi_scan','garden_care','wanling']},
+  {id:'resource', icon:'💎', title:'资源任务',   desc:'寻宝 · 轮回 · 财富台账 · 黑市 · 万灵探索',
+   tasks:['spend_treasure','lunhui_boss','wealth_snapshot','heishi_scan','wanling']},
   {id:'zhenfa',   icon:'🔮', title:'阵法系统',   desc:'阵法检查 · 乾天阵材料 · 阵灵 · 一键觉醒 · 刻画 · 升级',
    tasks:['zhenfa_check','zhenfa_mats','zhenling_awaken','zhenfa_carve','zhenfa_upgrade']},
   {id:'growth',   icon:'⬆️', title:'养成升级',   desc:'一键升级 · 装备升级 · 经验卡',
@@ -637,7 +670,8 @@ function render(){
 // 2026-12-09 用户：摘星任务从「副本与资源」里拿出来，每个任务单独一张卡；
 // 其余归属同一功能的任务仍然合并成分组卡（全部拆开太细、不好找）。
 // 2026-12-09 用户：乱斗报名与四技能也在首页独立显示，不收进争霸分组。
-const SOLO_TASKS = ['spend_zhaixing','zhaixing_tower','luandou_signup','luandou_a'];
+// 2026-12-15 用户：灵植园从资源任务拆出，在首页独立显示。
+const SOLO_TASKS = ['spend_zhaixing','zhaixing_tower','luandou_signup','luandou_a','garden_care'];
 function taskCardHtml(n){
   const r = rowByName(n);
   if (!r) return '';
@@ -679,7 +713,7 @@ function homeHtml(){
     const off = r.enabled === false;
     return `
     <div class="home-card" onclick="switchTab('${n}')">
-      <div class="hc-icon">${n==='zhaixing_tower'?'🗼':'⭐'}</div>
+      <div class="hc-icon">${n==='zhaixing_tower'?'🗼':n==='garden_care'?'🌱':'⭐'}</div>
       <div class="hc-body">
         <div class="hc-title">${esc(r.label||r.name)} <span class="${off?'bad':'ok'}">${off?'停用':'启用'}</span></div>
         <div class="hc-desc">${esc(r.command)} · ${esc(r.plan)}</div>
@@ -689,7 +723,7 @@ function homeHtml(){
     </div>`;
   }).join('');
   return `<div class="home-head">
-    <div><h2>功能导航</h2><div class="kv dim">摘星两个任务各自单独一张卡；其余任务按功能合并成分组卡，点卡片进详情。</div></div>
+    <div><h2>功能导航</h2><div class="kv dim">摘星、乱斗与灵植园任务各自单独一张卡；其余任务按功能合并成分组卡，点卡片进详情。</div></div>
     <div><button onclick="onApi('/api/scheduler/start', this, '已启动：定时循环 + 秘境')">启动定时循环</button>
     <button class="stop" onclick="onApi('/api/scheduler/stop', this, '已停止：定时循环 + 秘境')">停止</button></div>
   </div>
@@ -1581,6 +1615,26 @@ function taskHtml(r){
      <div class="kv dim">配置默认：数量 ${r.awaken_count_default} · 保留 ${r.awaken_min_stock_default} · 进度 ${r.awaken_max_progress_default}%；清空输入框 = 回退默认</div>
      <div class="row"><button onclick="saveCfg('${r.name}')">保存觉醒配置</button></div>
    </div>` : ''}
+   ${r.routine==='garden' ? `<div class="row">
+     <h3>灵植园设置</h3>
+     <div class="kv dim">种什么、买多少、每轮种几块都在这里改；留空/选「用配置默认」= 回退 config.yaml（当前默认：${esc(r.plant_default)} ${r.tier_default}阶 · 购买${r.seed_buy_default?'开':'关'} ${r.seed_qty_default}颗 · ${r.plant_lands_default>0?'每轮'+r.plant_lands_default+'块':'一键全种'}）。</div>
+     <div class="row">
+       <label>种植作物
+         <select id="t-garden-plant">
+           <option value="">用配置默认（${esc(r.plant_default)}）</option>
+           ${(r.garden_plants||[]).map(x => `<option value="${x.name}" ${x.name===r.garden_plant?'selected':''}>${x.name}（${x.price}金币/颗 · ${x.hours}小时成熟）</option>`).join('')}
+         </select>
+       </label>
+       <label>种子阶 <input type="number" id="t-garden-tier" class="tiny" min="1" max="9" value="${r.garden_tier}"></label>
+     </div>
+     <div class="kv dim">土地档位必须不低于种子阶才能种植；换作物后购买指令自动跟着变（购买灵植#阶#序号#数量，序号 1聚灵草 2血灵花 3玄阳果 4九转莲）。</div>
+     <label class="switch"><input type="checkbox" id="t-seed-buy" ${r.seed_buy?'checked':''}> 缺种子时自动购买（关闭=只记日志，不花金币）</label>
+     <div class="row">
+       <label>每次购买数量（颗） <input type="number" id="t-seed-qty" class="tiny" min="1" max="999" value="${r.seed_qty}"></label>
+       <label>每轮种几块地（0=全部） <input type="number" id="t-plant-lands" class="tiny" min="0" max="24" value="${r.plant_lands}"></label>
+     </div>
+     <div class="row"><button onclick="saveCfg('${r.name}')">保存灵植园设置</button></div>
+   </div>` : ''}
    <div class="row"><button class="ghost" onclick="runNow('${r.name}')">立即执行一次（真的发消息）</button></div>
    <pre id="t-res" class="res"></pre>
   </div>`;
@@ -1715,12 +1769,27 @@ async function saveCfg(name){
     num('t-awaken-min-stock');
     num('t-awaken-max-progress');
   }
+  if (document.getElementById('t-seed-buy')){
+    body.seed_buy = document.getElementById('t-seed-buy').checked;
+    const num = id => { const el = document.getElementById(id); if (!el) return;
+      const v = String(el.value || '').trim(); body[id] = v === '' ? null : Number(v); };
+    num('t-seed-qty');
+    num('t-plant-lands');
+    const pl = document.getElementById('t-garden-plant');
+    if (pl) body.plant = pl.value || null;
+    num('t-garden-tier');
+  }
 
   const r = await post('/api/tasks/' + encodeURIComponent(name) + '/cfg', body);
   await loadTasks();
+  // 保存成功后重绘：输入框回显服务端真实值，避免「改了又变回」看不清到底存了什么
+  if (r && r.ok && rowByName(name)) render();
   const res = document.getElementById('t-res');
   if (res) res.textContent = JSON.stringify(r, null, 2);
-  toast('已保存' + (r && r.ok ? '' : '：' + ((r && (r.why || r.error)) || '失败')));
+  const row = rowByName(name);
+  toast('已保存' + (r && r.ok
+        ? (row && row.routine==='garden' ? '：' + row.plan : '')
+        : '：' + ((r && (r.why || r.error)) || '失败')));
 }
 
 async function runNow(name){
@@ -2969,6 +3038,54 @@ def make_handler(control):
                     for key, lo, hi in (("awaken_count", 1, 999),
                                         ("awaken_min_stock", 0, 9999),
                                         ("awaken_max_progress", 0, 100)):
+                        if key not in body:
+                            continue
+                        raw = body[key]
+                        if raw is None:
+                            patch[key] = None
+                            continue
+                        try:
+                            val = int(raw)
+                        except (TypeError, ValueError):
+                            self.send_response(400)
+                            self.end_headers()
+                            return
+                        if not lo <= val <= hi:
+                            self.send_response(400)
+                            self.end_headers()
+                            return
+                        patch[key] = val
+                    # 灵植园（2026-12-15）：种什么/几阶/购买开关与数量/每轮种几块；
+                    # null=撤销覆盖，回退 config.yaml
+                    if "plant" in body:
+                        val = body["plant"]
+                        if val is None:
+                            patch["plant"] = None
+                        elif str(val) in scheduler.GARDEN_PLANT_SEQ:
+                            patch["plant"] = str(val)
+                        else:
+                            self.send_response(400)
+                            self.end_headers()
+                            return
+                    if "tier" in body:
+                        val = body["tier"]
+                        if val is None:
+                            patch["tier"] = None
+                        else:
+                            try:
+                                iv = int(val)
+                            except (TypeError, ValueError):
+                                self.send_response(400)
+                                self.end_headers()
+                                return
+                            if not 1 <= iv <= 9:
+                                self.send_response(400)
+                                self.end_headers()
+                                return
+                            patch["tier"] = iv
+                    if "seed_buy" in body:
+                        patch["seed_buy"] = None if body["seed_buy"] is None else bool(body["seed_buy"])
+                    for key, lo, hi in (("seed_qty", 1, 999), ("plant_lands", 0, 24)):
                         if key not in body:
                             continue
                         raw = body[key]
