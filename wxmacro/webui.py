@@ -849,6 +849,7 @@ function logsHtml(){
    <div class="kv dim">任务执行、手动操作、异常，每 2 秒自动刷新，显示最近 200 条；<b>最新在最上面</b>，打开/刷新自动停在最新，往上翻历史时不会被拉回</div>
    <div class="row" style="margin:8px 0">
     <button class="filter-btn${LOG_FILTER==='all'?' on':''}" id="log-filter-all" onclick="setLogFilter('all')">全部</button>
+    <button class="filter-btn${LOG_FILTER==='sent'?' on':''}" id="log-filter-sent" onclick="setLogFilter('sent')">只看发送</button>
     <button class="filter-btn${LOG_FILTER==='error'?' on':''}" id="log-filter-error" onclick="setLogFilter('error')">只看异常</button>
     <span class="kv dim" id="log-count" style="margin:0">—</span>
    </div>
@@ -868,7 +869,7 @@ const EV_LABEL = {
   ui:'操作', layout_changed:'布局变化',
   xp_card:'经验卡', zhengba:'争霸', liujie_first:'六界榜首',
   liujie_winner_backfill:'榜首补录', auto_switch:'自动切群',
-  support_first_random:'首场随机应援'
+  support_first_random:'首场随机应援', mission:'秘境'
 };
 
 function fmtLogRow(e){
@@ -877,9 +878,20 @@ function fmtLogRow(e){
   let s = t + '  ' + label;
   if (e.event === 'task_fire') s += ' ' + (e.task||'') + '：' + (e.status||'');
   if (e.event === 'liujie_first') s += ' ' + (e.name||'') + '（下次应援不押该组）';
+  if (e.event === 'sent') s += ' ' + (e.task||'');
   const extra = e.why || e.command || e.detail || e.action || '';
   if (extra) s += '：' + extra;
+  // 发送准确性（2026-12-15）：confirm.ok=false 就是「发了但没确认到」，
+  // 必须显眼标出来，别让它混在正常发送里
+  if (e.event === 'sent' && e.confirm && e.confirm.ok === false) s += '  ⚠未确认发送';
   return s;
+}
+
+// 「只看发送」：定时任务写 event=sent，秘境线程写 event=mission 且 detail 以「已发送」开头
+function isSentLog(e){
+  if (!e) return false;
+  if (e.event === 'sent') return true;
+  return e.event === 'mission' && String(e.detail || '').indexOf('已发送') === 0;
 }
 
 // newestAtTop=true：/api/logs 是「新的在前」，最新在顶部；false：秘境日志按时间正序，最新在底部。
@@ -914,11 +926,13 @@ function isErrorLog(e){
 }
 
 function setLogFilter(mode){
-  LOG_FILTER = (mode === 'error') ? 'error' : 'all';
+  LOG_FILTER = (mode === 'error' || mode === 'sent') ? mode : 'all';
   const a = document.getElementById('log-filter-all');
   const b = document.getElementById('log-filter-error');
+  const c = document.getElementById('log-filter-sent');
   if (a) a.className = 'filter-btn' + (LOG_FILTER === 'all' ? ' on' : '');
   if (b) b.className = 'filter-btn' + (LOG_FILTER === 'error' ? ' on' : '');
+  if (c) c.className = 'filter-btn' + (LOG_FILTER === 'sent' ? ' on' : '');
   const el = document.getElementById('log');
   if (el) delete el.dataset.logInit;  // 切筛选后重新贴最新，别沿用旧滚动位置
   renderLogRows();
@@ -928,12 +942,17 @@ function renderLogRows(){
   const log = document.getElementById('log');
   if (!log || CUR !== 'logs') return;
   const errs = LOG_ROWS.filter(isErrorLog);
-  const rows = LOG_FILTER === 'error' ? errs : LOG_ROWS;
+  const sents = LOG_ROWS.filter(isSentLog);
+  const rows = LOG_FILTER === 'error' ? errs
+      : (LOG_FILTER === 'sent' ? sents : LOG_ROWS);
   paintLog(log, rows.map(fmtLogRow).join('\\n')
-      || (LOG_FILTER === 'error' ? '（最近 200 条里没有异常）' : '（暂无日志）'), true);
+      || (LOG_FILTER === 'error' ? '（最近 200 条里没有异常）'
+          : (LOG_FILTER === 'sent' ? '（最近 200 条里没有外发指令）' : '（暂无日志）')), true);
   const cnt = document.getElementById('log-count');
   if (cnt) cnt.textContent = '最近 ' + LOG_ROWS.length + ' 条，'
-      + (LOG_FILTER === 'error' ? '异常 ' + rows.length + ' 条' : '含异常 ' + errs.length + ' 条');
+      + (LOG_FILTER === 'error' ? '异常 ' + rows.length + ' 条'
+          : (LOG_FILTER === 'sent' ? '外发 ' + rows.length + ' 条'
+              : '含异常 ' + errs.length + ' 条、外发 ' + sents.length + ' 条'));
 }
 
 async function fetchLogs(){
