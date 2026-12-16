@@ -1756,6 +1756,32 @@ class Mission:
             self.thread.start()
             return True
 
+    def reset_today(self, clear_entered=False):
+        """复位今日界域台账：清掉 blocked（默认保留 entered），允许再进这些界。
+
+        2026-12-16：误判会把界域记进 blocked，凑齐 6 界就假报「今日全部做完」，
+        而「重启秘境」只清 _finished、台账还在，一起来立刻又收工。这里连台账
+        一起清，不用重启整个控制台服务。clear_entered=True 时连已进入的界也清
+        （会重新尝试进今天已经打过的界，通常不用）。
+        """
+        rec = self.today_realms()
+        dropped = list(rec.get("blocked") or [])
+        rec["blocked"] = []
+        if clear_entered:
+            dropped += list(rec.get("entered") or [])
+            rec["entered"] = []
+        self._finished = False
+        self._finished_reason = None
+        self._error = None
+        self._realm_fail_streak = 0
+        self._phase = "已复位：今日界域台账已清空"
+        self._save()
+        self.log("今日界域台账已复位（清掉：%s；保留已进入：%s）" %
+                 ("、".join(dropped) or "无",
+                  "、".join(rec.get("entered") or []) or "无"), "win")
+        return {"ok": True, "cleared": dropped,
+                "entered": list(rec.get("entered") or [])}
+
     def stop(self, timeout=8.0):
         """置停止标志并等线程退场，返回是否真的停了。
 

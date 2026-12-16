@@ -1430,6 +1430,7 @@ function missionHtml(){
   <div>
    <button class="stop" onclick="onApi('/api/mission/stop', this, '秘境已停止')">停止秘境（应急）</button>
    <button onclick="onApi('/api/mission/start', this, '秘境已启动')">重启秘境（清停机标记）</button>
+   <button onclick="onApi('/api/mission/reset_today', this, '今日界域台账已复位，可再点「重启秘境」')">重置今日台账</button>
    <button onclick="askGain(this)">查今日收益</button>
    <button onclick="askToday(this)">查今日探索</button>
   </div>
@@ -2544,6 +2545,14 @@ class Control:
         return {"ok": True, "stopped": bool(done),
                 "phase": self.mission.snapshot()["phase"]}
 
+    def reset_mission_today(self):
+        """秘境页「重置今日台账」：清掉误判的 blocked，不用重启服务就能再进这些界。"""
+        out = self.mission.reset_today()
+        scheduler.record(self.cfg, "ui", action="mission",
+                         detail="重置今日界域台账（清掉：%s）" %
+                                ("、".join(out.get("cleared") or []) or "无"))
+        return out
+
     def reload_cfg(self):
         """停止/启动定时循环时热加载 config.yaml，改任务不必重启整个服务。
 
@@ -2974,6 +2983,7 @@ def make_handler(control):
             routes = {
                 "/api/mission/start": control.start_mission,
                 "/api/mission/stop": control.stop_mission,
+                "/api/mission/reset_today": control.reset_mission_today,
                 "/api/scheduler/start": control.start_scheduler,
                 "/api/scheduler/stop": control.stop_scheduler,
             }
