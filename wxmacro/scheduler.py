@@ -8650,11 +8650,21 @@ def _run_paiwei(cfg, win, scale, state):
     # 用户 2026-12-16：不再按战力筛，直接挑战「我的名次 - 20」（可选挑战区间
     # 最前面那一档，赢一场直接跳 20 名）；名次-20 不在列表里（榜尾不足 20 人）
     # 时退回可选列表里名次最靠前的一个。战力只记台账，不再当挑战门槛。
-    want = board["rank"] - 20
+    # 用户 2026-12-16：打不过就「减 1」再挑战——目标从「名次-20」往自己方向退一档
+    # （174 打不过 → 175 → 176 …），赢了清零，回到最靠前的一档。offset 存 state，
+    # 跨轮次生效，避免同一档位反复送人头。
+    try:
+        offset = int((state.data.get("paiwei_offset") if state is not None else 0) or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    want = board["rank"] - 20 + max(0, offset)
+    if board.get("rank"):
+        want = max(1, min(want, board["rank"] - 1))
     by_rank = {t["rank"]: t for t in board["targets"]}
     target = by_rank.get(want)
     if target is None and board["targets"]:
-        target = min(board["targets"], key=lambda t: t["rank"])
+        # 榜单里没有这一档：挑离目标最近的一档（不再总是退回最前面那档）
+        target = min(board["targets"], key=lambda t: abs(t["rank"] - want))
     if target is None and board.get("rank") and board["rank"] > 20:
         # 榜单只读到名次、没有可选列表：按「名次-20」盲打（名次规则由游戏校验）
         target = {"rank": want}
@@ -8693,13 +8703,18 @@ def _run_paiwei(cfg, win, scale, state):
                           target_name=target.get("name"), blow=i + 1, verdict=verdict,
                           raw=reply[:200])
         if verdict == "win":
+            if state is not None:
+                state.data["paiwei_offset"] = 0      # 赢了回到最靠前的一档
             up = re.search(r"第(\d+)名", reply or "")
             if up and state is not None:
                 state.data["paiwei_rank"] = {"date": today_key, "rank": int(up.group(1))}
             break
         # 输了就收手：真实回执「你已阵亡，气血已自动回满 / 防守方回满，排名不变」，
-        # 药水多余，继续砍也是送人头。
+        # 药水多余，继续砍也是送人头。下一轮目标退一档（偏移 +1，最多退到名次-1）。
         if verdict == "lose":
+            if state is not None:
+                state.data["paiwei_offset"] = min(19, max(0, offset) + 1)
+                state.save()
             break
     done += 1
     if state is not None:

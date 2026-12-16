@@ -354,6 +354,7 @@ paiwei:
   role_timeout_sec: 120
   board_timeout_sec: 150
   blow_timeout_sec: 90
+  mission_quiet_sec: 180
 
 # 花钻自动（每天定时一次）：先发「属性」查面板，钻石 > min_diamonds 才执行
 # 寻宝boss#50 消耗 300×50=15000 钻，召唤后自动发 寻宝#a/寻宝#q 打到结算
@@ -985,14 +986,15 @@ tasks:
   # - 目标 = 我的名次 - 20，直接挑战（可选区间最前一档，赢一场跳 20 名）；
   # - 每场最多 4 次出手（「可以发四个技能」），技能按 a → q → w → e 轮换；
   # - 阵亡后先发「药水」补血再接着砍；
-  # - 只在其他任务都空闲时才做（idle_only），每天 05:00 开始、19:45 结束。
+  # - 只在其他任务都空闲时才做（idle_only），每天 05:00 开始、19:45 结束，20 分钟一轮。
+  # - 打不过就退一档（名次-20 → -19 → …），赢了回到最靠前的一档。
   # 20:00 定榜后 routine 自动跳过；每天最多 5 人。
   - name: paiwei_challenge
     label: 排位挑战
     command: 排位
     enabled: true
     window: ["05:00-19:45"]
-    interval_sec: 600
+    interval_sec: 1200
     idle_only: true
     routine: paiwei
   # 排位奖励：20:00 定榜后领取当日结算奖励（纯领取，无消耗；用户 2026-11-20 要求每天领）

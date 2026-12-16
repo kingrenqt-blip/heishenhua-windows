@@ -5276,6 +5276,15 @@ class TestPaiweiRoutine(unittest.TestCase):
         self.assertEqual(out["results"][0]["verdict"], "win")
         self.assertEqual(self.state.data["paiwei_today"]["people"], 1)
 
+    def test_lose_steps_back_one_rank(self):
+        # 打不过就退一档：167 输 → 下一轮打 168；赢了 offset 清零回到最前一档
+        self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB, PAIWEI_BATTLE_LOSE_BLOB])
+        self.assertEqual(self.state.data.get("paiwei_offset"), 1)
+        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
+                                  "你击败了【李四】，排名上升至第168名"])
+        self.assertEqual(queries[2], "排位#168#a")
+        self.assertEqual(self.state.data.get("paiwei_offset"), 0)
+
     def test_lose_stops_at_once(self):
         # 真实回执：💖你已阵亡，气血已自动回满 → 输了立刻收手，不喝药水不补刀
         out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB, PAIWEI_BATTLE_LOSE_BLOB])
