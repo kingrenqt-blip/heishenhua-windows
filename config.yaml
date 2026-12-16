@@ -12,10 +12,13 @@ webui:
 
 # 定时上传运行日志到独立私有仓库，按微信号昵称分目录；不影响微信任务。
 # 缺失或 enabled=false 时完全关闭；失败只写 log_upload 日志，下轮重试。
+# 当天 JSONL 进同名日期文件夹（<微信号>/YYYYmmdd/YYYYmmdd.jsonl），
+# mission.log 留实例根目录（累计大文件只存最新一份，靠 git diff 增量）；
+# interval_sec=86400 即每天推送一次；进程重启会立即补推一次兜底。
 log_upload:
   enabled: true
   repo: git@github.com:kingrenqt-blip/heishenhua-logs.git
-  interval_sec: 1800
+  interval_sec: 86400
 
 # 软件自动更新（Windows 计划任务 wxmacro-daily-update：拉取代码 → 停旧控制台 → 重启）。
 # 控制台可设按天/周/月或指定时间单次执行，完整覆盖保存到 .wxmacro/auto_update_schedule.json，

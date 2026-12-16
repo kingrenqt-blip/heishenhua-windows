@@ -30,7 +30,12 @@ def safe_instance(value):
 
 
 def source_files(cfg):
-    """只返回每日 JSONL 与 mission.log，其他状态、截图和配置一律不带入。"""
+    """只返回每日 JSONL 与 mission.log，其他状态、截图和配置一律不带入。
+
+    每日 JSONL 进同名日期文件夹（20261216/20261216.jsonl），即「当天日志一个文件夹」；
+    mission.log 是累计追加的大文件，只在实例根目录保留最新一份（靠 git diff 增量），
+    不每天整份复制，避免仓库膨胀。
+    """
     out = []
     log_dir = os.path.join(cfg.state_dir, "logs")
     try:
@@ -41,7 +46,8 @@ def source_files(cfg):
         if re.fullmatch(r"\d{8}\.jsonl", name):
             src = os.path.join(log_dir, name)
             if os.path.isfile(src):
-                out.append((src, "logs/" + name))
+                day = name[:8]  # YYYYmmdd，当天日志进同名日期文件夹
+                out.append((src, day + "/" + name))
     mission = os.path.join(cfg.state_dir, "mission.log")
     if os.path.isfile(mission):
         out.append((mission, "mission.log"))

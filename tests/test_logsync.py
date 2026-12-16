@@ -69,7 +69,7 @@ class TestLogSources(unittest.TestCase):
         add_sources(self.cfg)
         out = logsync.source_files(self.cfg)
         rel = sorted(rel for _, rel in out)
-        self.assertEqual(rel, ["logs/20261205.jsonl", "mission.log"])
+        self.assertEqual(rel, ["20261205/20261205.jsonl", "mission.log"])
         for src, _ in out:
             self.assertTrue(os.path.isfile(src))
 
@@ -102,12 +102,13 @@ class TestGitSync(unittest.TestCase):
         checkout = os.path.join(self.dir, "checkout")
         subprocess.run(["git", "clone", self.remote, checkout],
                        check=True, capture_output=True)
-        with open(os.path.join(checkout, "龙霸天", "logs", "20261205.jsonl"),
+        with open(os.path.join(checkout, "龙霸天", "20261205", "20261205.jsonl"),
                   encoding="utf-8") as fh:
             self.assertIn("task_fire", fh.read())
         with open(os.path.join(checkout, "龙霸天", "mission.log"), encoding="utf-8") as fh:
             self.assertIn("秘境日志", fh.read())
-        self.assertFalse(os.path.exists(os.path.join(checkout, "龙霸天", "logs", "notes.txt")))
+        self.assertFalse(os.path.exists(
+            os.path.join(checkout, "龙霸天", "20261205", "notes.txt")))
 
         second = logsync.sync_once(self.cfg, "龙霸天")
         self.assertEqual(second["status"], "sent", second)
