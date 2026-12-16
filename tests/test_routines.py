@@ -5224,7 +5224,7 @@ class TestPaiweiRoutine(unittest.TestCase):
         # 屏上没有面板、机器人也不回：只发一次查询，本轮绝不盲打
         out, queries = self._run([ROLE_BLOB])
         self.assertEqual(out["status"], "sent")
-        self.assertIn("等面板", out["why"])
+        self.assertIn("等下一轮", out["why"])
         self.assertEqual(queries, ["角色", "排位"])
         self.assertTrue(self.state.data.get("paiwei_board_ask"))
 

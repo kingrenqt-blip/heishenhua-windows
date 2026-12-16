@@ -8631,10 +8631,21 @@ def _run_paiwei(cfg, win, scale, state):
                 state.data["paiwei_board_ask"] = {"date": today_key, "ts": time.time()}
                 state.save()
                 record_ledger(cfg, "paiwei", event="board_ask")
-            return {"status": "sent",
-                    "why": "屏上没有排位面板，已发「排位」查询；等面板到屏上再按名次-20 挑战",
-                    "my_power": my_power}
+            # 面板还没到屏上，但当天名次是已知的（上一轮读到的）：直接按「名次-20」
+            # 出手，不再空等面板——用户 2026-12-16「没发技能啊」，出手比读榜重要。
+            cached_rank = (state.data.get("paiwei_rank") or {}) if state is not None else {}
+            if cached_rank.get("date") == today_key and int(cached_rank.get("rank") or 0) > 20:
+                blob = "名次:%d" % int(cached_rank["rank"])
+                if state is not None:
+                    record_ledger(cfg, "paiwei", event="board_source", source="cache",
+                                  rank=int(cached_rank["rank"]))
+            else:
+                return {"status": "sent",
+                        "why": "屏上没有排位面板且无当天名次缓存，已发「排位」查询，等下一轮",
+                        "my_power": my_power}
     board = parse_paiwei(blob) if blob else {"rank": None, "settled": False, "targets": []}
+    if state is not None and board.get("rank"):
+        state.data["paiwei_rank"] = {"date": today_key, "rank": int(board["rank"])}
     if state is not None:
         record_ledger(cfg, "paiwei", event="board", my_power=my_power,
                       max_power_ratio=max_ratio,
@@ -8655,6 +8666,9 @@ def _run_paiwei(cfg, win, scale, state):
     target = by_rank.get(want)
     if target is None and board["targets"]:
         target = min(board["targets"], key=lambda t: t["rank"])
+    if target is None and board.get("rank") and board["rank"] > 20:
+        # 榜单只读到名次、没有可选列表：按「名次-20」盲打（名次规则由游戏校验）
+        target = {"rank": want}
     if target is None:
         return {"status": "skipped", "why": "榜单里没有可挑战的目标", "rank": board["rank"]}
 
@@ -8675,8 +8689,12 @@ def _run_paiwei(cfg, win, scale, state):
     verdict = "undecided"
     for i in range(max_blows):
         cmd = "排位#%d#%s" % (target["rank"], skills[i % len(skills)])
-        reply = _query_reply(cfg, win, scale, cmd, accept=lambda b: True,
-                             timeout=blow_timeout)
+        # accept 不能是 True：群里同时有秘境/财富/状态/世界boss播报，accept=True
+        # 会把别人的面板当成本刀回执（2026-12-16 实测 4 刀全记成 unknown）。
+        reply = _query_reply(
+            cfg, win, scale, cmd,
+            accept=lambda b: any(k in b for k in ("排位", "排名", "阵亡", "击败", "挑战")),
+            timeout=blow_timeout)
         blows += 1
         verdict = classify_paiwei_reply(reply)
         if state is not None:
@@ -8684,6 +8702,9 @@ def _run_paiwei(cfg, win, scale, state):
                           target_name=target.get("name"), blow=i + 1, verdict=verdict,
                           raw=reply[:200])
         if verdict == "win":
+            up = re.search(r"第(\d+)名", reply or "")
+            if up and state is not None:
+                state.data["paiwei_rank"] = {"date": today_key, "rank": int(up.group(1))}
             break
         if verdict == "lose":
             if drank:
