@@ -339,6 +339,9 @@ zhenfa:
 # 纯 PVP 无消耗（指令大全与历次公告均未提到钻石/轮回石消耗）
 # 2026-12-15：实测游戏机器人回复延迟可达 130 秒，role/board 轮询窗口放宽到 60 秒；
 # 战力当天缓存到 state，角色查询超时时复用当天上次战力。
+# 2026-12-16 实测：排位面板回执晚到约 120 秒（截图 16:44:38 发秘境、
+# 16:46:52 才见「名次:194」面板），60 秒窗口内 accept 永远不命中 →
+# 每轮都判「排位查询无回复」。role/board 窗口分别放宽到 120/150 秒。
 # 2026-12-16 用户：目标不再按战力筛，max_power_ratio 只留在台账里做参考。
 # skills：每场出手顺序，默认 a→q→w→e「可以发四个技能」；若游戏只认 a，
 # 改成 skills: [a] 即可。
@@ -348,8 +351,8 @@ paiwei:
   max_blows: 4
   daily_people: 5
   max_power_ratio: 1.15
-  role_timeout_sec: 60
-  board_timeout_sec: 60
+  role_timeout_sec: 120
+  board_timeout_sec: 150
   blow_timeout_sec: 45
 
 # 花钻自动（每天定时一次）：先发「属性」查面板，钻石 > min_diamonds 才执行

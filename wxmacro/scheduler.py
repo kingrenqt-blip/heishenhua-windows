@@ -8548,9 +8548,11 @@ def _run_paiwei(cfg, win, scale, state):
     blow_timeout = max(15, blow_timeout)
 
     today_key = time.strftime("%Y-%m-%d")
+    # attempts=1：回执晚到 120 秒时，等一次就够；多试一轮会把 SEND_LOCK 占满
+    # 4 分钟，其他任务全被堵住。没等到下一轮（10 分钟后）再查。
     role = parse_role(_query_reply(cfg, win, scale, "角色",
                                    accept=lambda b: "等级" in b,
-                                   timeout=role_timeout, changed=False))
+                                   timeout=role_timeout, changed=False, attempts=1))
     my_power = int(role.get("power") or 0)
     if my_power:
         if state is not None:
@@ -8565,9 +8567,12 @@ def _run_paiwei(cfg, win, scale, state):
         else:
             return {"status": "failed", "why": "角色回复读不出战力（且无当天战力缓存）"}
 
+    # 2026-12-16：面板本身能读（accept/parse 都对），失败全是「等得太短」——
+    # 截图实测回执晚到约 120 秒，所以 board 窗口放到 150 秒且只等一轮。
     blob = _query_reply(cfg, win, scale, "排位",
-                        accept=lambda b: ("排位" in b) or ("#" in b and "名" in b),
-                        timeout=board_timeout, changed=False)
+                        accept=lambda b: ("排位" in b) or ("#" in b and "名" in b)
+                        or ("名次" in b) or ("可选挑战" in b),
+                        timeout=board_timeout, changed=False, attempts=1)
     board = parse_paiwei(blob) if blob else {"rank": None, "settled": False, "targets": []}
     if state is not None:
         record_ledger(cfg, "paiwei", event="board", my_power=my_power,
