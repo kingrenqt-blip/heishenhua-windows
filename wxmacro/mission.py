@@ -63,6 +63,19 @@ REALM_UNAVAILABLE = (
     "当前不在该界", "不在该界", "今日已进", "已进过", "不可再进",
     "今日已扫", "无法重复进入", "当天已进过",
 )
+# 只有明确表示「该界今天已进过 / 不可再进」的回复，才能把界域记入今日 blocked。
+# 状态页（双修中 / 入副本探索中）、位置反馈（当前不在该界）都不算今日拒绝——
+# 2026-12-16：进入神界/巫界时读到屏幕残留的「双修中/副本探索中」状态页，被
+# 误判成失败并标记 blocked，凑齐 6 界就假报「今日全部做完」。收窄到下面这些
+# 硬拒绝词，没命中就只走自愈重试，不污染今天的界域台账。
+REALM_DAILY_REFUSED = (
+    "今日已进", "已进过", "不可再进", "当天已进过", "无法重复进入", "今日已扫",
+)
+# 角色状态页（非秘境进入回执）：机器人没回「进入秘境」时，消息区残留的这类
+# 页面会被 orphan-fallback 当成回复收下。绝不能当进入结果，更不能据此拉黑界域。
+STATUS_PAGE_HINTS = (
+    "我的状态", "双修中", "入副本", "副本探索中", "持续时长", "当前血量",
+)
 ENTER_FAIL_MARKERS = (
     "不足", "没有", "失败", "无法", "不在秘境", "已进过", "不可再进", "今日已",
     "请先", "需要",
@@ -161,6 +174,8 @@ def _accept_enter(b):
     """
     if _is_zhenfa_reply(b):
         return False   # 阵法页脚含「不足/进入秘境」，绝不能当进入回复收下
+    if _is_role_status_page(b):
+        return False   # 双修中 / 入副本探索中等状态页是串台，不是进入回执
     return any(k in b for k in (
         "界域", "地点", "本地探索", "进入秘境", "坐骑", "通行令", "落地",
         "不在秘境", "不足", "无法", "失败", "已进", "进过", "不可再进", "消耗",
@@ -238,6 +253,19 @@ def _is_status_page(b):
     迟到的状态页误当成指令回执（2026-11-29 用户截图：每 30 秒重复提交）。"""
     return any(k in b for k in ("本地探索", "【探索地点】", "【秘境地图】",
                                 "坐骑速度", "【前往#编号】"))
+
+
+def _is_role_status_page(b):
+    """角色状态页（双修中 / 入副本探索中等），不是秘境指令回执。
+
+    机器人没回「进入秘境」时，消息区残留的这类状态页会被 orphan-fallback
+    当成回复收下。绝不能当进入结果，更不能据此把界域标记成今日不可再进——
+    否则「没做完」会被凑齐 6 界、误报成「全部做完」（2026-12-16 神界/巫界事故）。
+    注意与 _is_status_page 区分：后者用于提交任务判定，关键词含「本地探索」，
+    会误拦进入成功回复，故进入判定单独用本函数。
+    """
+    s = ocr.normalize(b or "")
+    return any(k in s for k in STATUS_PAGE_HINTS)
 
 
 def _accept_submit(b):
@@ -3455,7 +3483,11 @@ class Mission:
             self._error = msg + "；已停止重进，避免刷屏/重复耗令"
             self._phase = "出错"
             self.log(self._error, "error")
-        if any(k in (reply or "") for k in REALM_UNAVAILABLE):
+        # 只有明确的今日拒绝词才把该界记入今日 blocked；状态页 / 串台回复
+        # 只走自愈重试，不污染今日界域台账——否则「没做完」会被凑齐 6 界、
+        # 误报成「今日全部做完」（2026-12-16 神界/巫界事故）。
+        if not _is_role_status_page(reply) and \
+                any(k in (reply or "") for k in REALM_DAILY_REFUSED):
             self._mark_unavailable(name, why)
 
     def _enter_with_pass(self):
