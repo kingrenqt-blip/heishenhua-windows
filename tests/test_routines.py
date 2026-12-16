@@ -1,4 +1,5 @@
 import json
+import json
 import os
 import shutil
 import sys
@@ -7734,6 +7735,37 @@ class TestBurstSendResilient(unittest.TestCase):
         self.assertFalse(out[0]["ok"])
         self.assertIn("截图失败", out[0]["why"])
         self.assertTrue(out[1]["ok"])
+
+
+class TestMissionBusyGate(unittest.TestCase):
+    """排位让路：秘境线程最近还在发指令时算「不空闲」（用户 2026-12-16）。"""
+
+    def _cfg(self, td):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(state_dir=td, paiwei={})
+
+    def _write(self, td, ts):
+        os.makedirs(os.path.join(td, "logs"), exist_ok=True)
+        path = os.path.join(td, "logs", time.strftime("%Y%m%d") + ".jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": ts, "event": "mission", "detail": "已发送：秘境"},
+                                ensure_ascii=False) + "\n")
+
+    def test_busy_when_mission_spoke_recently(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._write(td, time.strftime("%Y-%m-%dT%H:%M:%S"))
+            self.assertTrue(scheduler._mission_recent_busy(self._cfg(td)))
+
+    def test_idle_after_mission_quiet(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 300))
+            self._write(td, old)
+            self.assertFalse(scheduler._mission_recent_busy(self._cfg(td)))
+
+    def test_idle_without_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(scheduler._mission_recent_busy(self._cfg(td)))
 
 
 if __name__ == "__main__":

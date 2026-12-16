@@ -8471,6 +8471,36 @@ def _run_worldboss_inner(cfg, win, scale, state):
     return {"status": "sent", "probe": "unclear", "streak": streak, "why": "召唤回复读不到状态"}
 
 
+def _mission_recent_busy(cfg, within=None):
+    """秘境线程最近还在发指令 → 算「不空闲」，排位让路（用户 2026-12-16）。
+
+    秘境跑在 webui 的独立线程里，调度拿不到它的 phase，只能看当天日志里最后
+    一条 mission 事件的落点：within 秒内还在发（探索/技能/秘境查询）就当忙，
+    静默超过 within 秒才轮到排位。秘境刷屏会把排位回执顶出消息区，所以这个让路
+    是必须的；2026-12-16 实测秘境一天有 77 段 ≥2 分钟的空档，够排位凑满 5 人。
+    """
+    if within is None:
+        within = float((cfg.paiwei or {}).get("mission_quiet_sec") or 120)
+    path = os.path.join(cfg.state_dir, "logs", time.strftime("%Y%m%d") + ".jsonl")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 200000))
+            tail = fh.read().decode("utf-8", "ignore").splitlines()
+    except OSError:
+        return False
+    for line in reversed(tail):
+        if '"event": "mission"' not in line:
+            continue
+        try:
+            ts = json.loads(line).get("ts") or ""
+            when = time.mktime(time.strptime(ts, "%Y-%m-%dT%H:%M:%S"))
+        except (TypeError, ValueError):
+            return False
+        return (time.time() - when) < within
+    return False
+
+
 def _paiwei_drink_potion(cfg, win, scale, target, state):
     """排位阵亡后喝「药水」补血，补完接着出手（用户 2026-12-16）。"""
     reply = _query_reply(
@@ -9357,10 +9387,11 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                         # （本次事故根因）。西行早用 skipped 绕过此坑（见 6064 注释）。
                         record(cfg, "task_day_halt", task=task["name"], why=out.get("why"))
                     state.fingerprint = None
-                # 普通任务都跑完了，才轮到空闲任务；本 tick 有任何普通任务执行或
-                # 后台任务在跑就不做（用户 2026-12-16：其他任务空闲时才做这个）。
+                # 普通任务都跑完了，才轮到空闲任务；本 tick 有任何普通任务执行、
+                # 后台任务在跑、或秘境线程还在发指令，就不做
+                # （用户 2026-12-16：其他任务空闲时才做这个）。
                 for task, reason in idle_tasks:
-                    if _stopped() or busy_tick or _bg_inflight:
+                    if _stopped() or busy_tick or _bg_inflight or _mission_recent_busy(cfg):
                         break
                     try:
                         out = execute_task(cfg, state, task, execute, reason)
