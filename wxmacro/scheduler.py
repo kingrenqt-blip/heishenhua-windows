@@ -1932,8 +1932,11 @@ def parse_paiwei(blob):
 def classify_paiwei_reply(blob):
     """排位战斗回复 → win / lose / undecided / unknown。
 
-    实测格式还没抓到（定榜后才做的排位），先靠关键词兜底；每次战斗回复
-    原文都会记 .wxmacro/paiwei.jsonl，拿到真实格式后再收紧。
+    2026-12-16 实测格式（用户贴的真实回执）：
+        ======战斗详情====== 『龙霸』🆚『屿🏝』 ⚔第3刀：伤害0 …
+        💖你已阵亡，气血已自动回满
+        ======排位结果====== ❌失败！被防守方反击致死，防守方回满，排名不变
+    关键词兜底：阵亡/失败→lose，击败/排名上升→win，未分胜负→undecided。
     """
     if not blob:
         return "unknown"
@@ -8536,20 +8539,6 @@ def _mission_recent_busy(cfg, within=None):
     return False
 
 
-def _paiwei_drink_potion(cfg, win, scale, target, state):
-    """排位阵亡后喝「药水」补血，补完接着出手（用户 2026-12-16）。"""
-    reply = _query_reply(
-        cfg, win, scale, "药水",
-        accept=lambda b: any(k in b for k in ("药水", "疗伤", "回血成功", "血量已满",
-                                              "血量恢复", "生命恢复")),
-        timeout=20)
-    ok = any(k in (reply or "") for k in ("回血成功", "血量已满", "血量恢复", "生命恢复"))
-    if state is not None:
-        record_ledger(cfg, "paiwei", event="potion", target_rank=target.get("rank"),
-                      ok=ok, raw=(reply or "")[:200])
-    return ok
-
-
 def _run_paiwei(cfg, win, scale, state):
     """排位挑战。
 
@@ -8557,7 +8546,7 @@ def _run_paiwei(cfg, win, scale, state):
     - 目标 = 我的名次 - 20，直接挑战（可选区间最前面那一档，赢一场跳 20 名）；
       名次-20 不在列表里时退回可选列表里名次最靠前的一个；
     - 每场「可以发四个技能」：最多 4 次出手，技能按 a → q → w → e 轮换；
-    - 阵亡后先发「药水」补血，再接着出手（每场只喝一次）；
+    - 输了立刻收手（实测阵亡后气血自动回满，无需药水，再砍也是送人头）；
     - 只在其他任务空闲时做（task.idle_only），05:00-19:45 窗口内跑。
     旧的战力筛选（max_power_ratio）只留在台账里做参考，不再拦截挑战。
     2026-12-15 的超时兜底保留：查角色/排位/出刀各自可配 timeout，角色读不出
@@ -8685,15 +8674,17 @@ def _run_paiwei(cfg, win, scale, state):
     skills = [str(s).strip().lower() for s in (sec.get("skills") or []) if str(s).strip()]
     skills = skills or ["a", "q", "w", "e"]
     blows = 0
-    drank = False
     verdict = "undecided"
     for i in range(max_blows):
         cmd = "排位#%d#%s" % (target["rank"], skills[i % len(skills)])
         # accept 不能是 True：群里同时有秘境/财富/状态/世界boss播报，accept=True
         # 会把别人的面板当成本刀回执（2026-12-16 实测 4 刀全记成 unknown）。
+        # 真实回执形如「======战斗详情======」「======排位结果====== ❌失败！」，
+        # 用这两个强标记 + 战斗关键词判定。
         reply = _query_reply(
             cfg, win, scale, cmd,
-            accept=lambda b: any(k in b for k in ("排位", "排名", "阵亡", "击败", "挑战")),
+            accept=lambda b: any(k in b for k in ("战斗详情", "排位结果", "排位", "排名",
+                                                  "阵亡", "击败", "挑战")),
             timeout=blow_timeout)
         blows += 1
         verdict = classify_paiwei_reply(reply)
@@ -8706,17 +8697,16 @@ def _run_paiwei(cfg, win, scale, state):
             if up and state is not None:
                 state.data["paiwei_rank"] = {"date": today_key, "rank": int(up.group(1))}
             break
+        # 输了就收手：真实回执「你已阵亡，气血已自动回满 / 防守方回满，排名不变」，
+        # 药水多余，继续砍也是送人头。
         if verdict == "lose":
-            if drank:
-                break
-            drank = True
-            _paiwei_drink_potion(cfg, win, scale, target, state)
+            break
     done += 1
     if state is not None:
         state.data["paiwei_today"] = {"date": today_key, "people": done}
         state.save()
     result = {"rank": target["rank"], "name": target.get("name"),
-              "blows": blows, "verdict": verdict, "potion": drank}
+              "blows": blows, "verdict": verdict}
     return {"status": "sent", "my_power": my_power, "rank": board["rank"],
             "target": target["rank"], "results": [result]}
 

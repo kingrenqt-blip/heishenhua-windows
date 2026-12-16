@@ -137,6 +137,17 @@ PAIWEI_CHALLENGE_BLOB = (
     "#167【张三丰】战力500123#168【李四】战力445000#169【王五】战力430000#170【赵六】战力555555"
 )
 
+# 2026-12-16 用户贴的真实排位战斗回执（输：第3刀被反击致死）
+PAIWEI_BATTLE_LOSE_BLOB = (
+    "@龙霸天 ======战斗详情====== 『龙霸』🆚『屿🏝』 "
+    "⚔『龙霸』对『屿🏝』发起了一招【伏魔掌】未命中目标（目标闪避）造成伤害[0] "
+    "⚔第3刀：伤害0 💖防守方：298518/298518 "
+    "⚔『屿🏝』对『龙霸』发起反击【符咒击】命中目标触发暴击💥造成伤害[508474] "
+    "⚔第3刀·反击：伤害508474 💖进攻方：0/181775 "
+    "💖你已阵亡，气血已自动回满 ======排位结果====== ❌失败！被防守方反击致死，"
+    "防守方回满（298,518），排名不变"
+)
+
 # 2026-11-20 实测世界boss 回复（真实 OCR，含分行噪声）
 BOSS_SUMMON_BLOB = (
     "【龙霸天】成功召唤出全域强敌【每日魔王】 等级参考:lv.105 "
@@ -5265,17 +5276,13 @@ class TestPaiweiRoutine(unittest.TestCase):
         self.assertEqual(out["results"][0]["verdict"], "win")
         self.assertEqual(self.state.data["paiwei_today"]["people"], 1)
 
-    def test_lose_drinks_potion_and_keeps_hitting(self):
-        # 阵亡后先发「药水」补血，再接着出手；第二次阵亡才收手
-        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
-                                  "你被反击击败，阵亡",
-                                  "药水疗伤，回血成功",
-                                  "你被反击击败，阵亡"])
-        self.assertEqual(queries, ["角色", "排位", "排位#167#a", "药水", "排位#167#q"])
+    def test_lose_stops_at_once(self):
+        # 真实回执：💖你已阵亡，气血已自动回满 → 输了立刻收手，不喝药水不补刀
+        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB, PAIWEI_BATTLE_LOSE_BLOB])
+        self.assertEqual(queries, ["角色", "排位", "排位#167#a"])
         result = out["results"][0]
-        self.assertTrue(result["potion"])
         self.assertEqual(result["verdict"], "lose")
-        self.assertEqual(result["blows"], 2)
+        self.assertEqual(result["blows"], 1)
 
     def test_four_blows_cycle_skills(self):
         # 「可以发四个技能」：a → q → w → e，四个打完未分胜负就收本轮
