@@ -8471,6 +8471,41 @@ def _run_worldboss_inner(cfg, win, scale, state):
     return {"status": "sent", "probe": "unclear", "streak": streak, "why": "召唤回复读不到状态"}
 
 
+def _visible_paiwei_panel(cfg, win):
+    """不发指令，直接从屏幕上现有的排位面板读榜单（2026-12-16）。
+
+    实测机器人对「排位」的回复极慢（同一群里「状态」几秒就回，排位面板 60/150
+    秒都等不到，往往十几分钟后才出现在屏上）。可屏幕上早有一块「名次/可选挑战」
+    面板（用户手动查的，或上一轮查询的迟到回执），直接解析它比再发一条指令稳。
+    取纵向最靠下（最新）的一块，且必须同时读出名次和可选目标才认。
+    """
+    lines = ocr.recognize(capture.crop_ratio(capture.capture(win), cfg.region("messages")))
+    w = max(((l.x + l.w) for l in lines), default=1) or 1
+    segs, buf, top = [], [], None
+    for ln in lines:
+        if ln.x > 0.55 * w:          # 右侧自己发的指令气泡，隔断
+            if buf:
+                segs.append((top or 0, "".join(buf)))
+                buf, top = [], None
+            continue
+        if top is None:
+            top = ln.y
+        buf.append(ocr.normalize(ln.text))
+    if buf:
+        segs.append((top or 0, "".join(buf)))
+    best = None
+    for seg_top, text in segs:
+        if ("名次" in text and "#" in text) or "可选挑战" in text:
+            if best is None or seg_top > best[0]:
+                best = (seg_top, text)
+    if best is None:
+        return ""
+    parsed = parse_paiwei(best[1])
+    if parsed.get("rank") and parsed.get("targets"):
+        return best[1]
+    return ""
+
+
 def _mission_recent_busy(cfg, within=None):
     """秘境线程最近还在发指令 → 算「不空闲」，排位让路（用户 2026-12-16）。
 
@@ -8567,12 +8602,38 @@ def _run_paiwei(cfg, win, scale, state):
         else:
             return {"status": "failed", "why": "角色回复读不出战力（且无当天战力缓存）"}
 
-    # 2026-12-16：面板本身能读（accept/parse 都对），失败全是「等得太短」——
-    # 截图实测回执晚到约 120 秒，所以 board 窗口放到 150 秒且只等一轮。
-    blob = _query_reply(cfg, win, scale, "排位",
-                        accept=lambda b: ("排位" in b) or ("#" in b and "名" in b)
-                        or ("名次" in b) or ("可选挑战" in b),
-                        timeout=board_timeout, changed=False, attempts=1)
+    # 2026-12-16：机器人对「排位」的回复极慢（60/150 秒都等不到，往往十几分钟
+    # 后才到），而屏上通常已有一块排位面板（用户手动查的/上一轮迟到的回执）。
+    # 先不发指令、直接读屏上面板；屏上没有才发「排位」查询，最多等 150 秒。
+    blob = _visible_paiwei_panel(cfg, win)
+    if blob:
+        if state is not None:
+            record_ledger(cfg, "paiwei", event="board_source", source="screen")
+    else:
+        # 机器人对「排位」的回执极慢（十几分钟），同步等待只会堵住 SEND_LOCK 还等
+        # 不到。这里改成只发查询、8 秒就撤，回执照样落在群消息区；下一轮（10 分钟
+        # 后）先读屏上面板，读到就开打。查询本身节流 8 分钟，避免刷屏。
+        asked = (state.data.get("paiwei_board_ask") or {}) if state is not None else {}
+        try:
+            last_ask = float(asked.get("ts") or 0)
+        except (TypeError, ValueError):
+            last_ask = 0.0
+        resp = ""
+        ok_to_ask = asked.get("date") != today_key or time.time() - last_ask > 480
+        if ok_to_ask:
+            resp = _query_reply(cfg, win, scale, "排位", accept=lambda b: True,
+                                timeout=8, changed=False, attempts=1)
+        # 8 秒内就回来了（机器人不忙时）就直接用，别白等下一轮
+        if resp and parse_paiwei(resp).get("rank"):
+            blob = resp
+        else:
+            if ok_to_ask and state is not None:
+                state.data["paiwei_board_ask"] = {"date": today_key, "ts": time.time()}
+                state.save()
+                record_ledger(cfg, "paiwei", event="board_ask")
+            return {"status": "sent",
+                    "why": "屏上没有排位面板，已发「排位」查询；等面板到屏上再按名次-20 挑战",
+                    "my_power": my_power}
     board = parse_paiwei(blob) if blob else {"rank": None, "settled": False, "targets": []}
     if state is not None:
         record_ledger(cfg, "paiwei", event="board", my_power=my_power,

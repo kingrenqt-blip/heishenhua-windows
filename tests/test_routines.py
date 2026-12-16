@@ -4355,6 +4355,7 @@ class TestXpCardRoutine(unittest.TestCase):
                         return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
              mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
              mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "_visible_paiwei_panel", return_value=""), \
              mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
             out = scheduler.execute_task(self.cfg, self.state, task, True)
         return out, queries
@@ -5187,7 +5188,7 @@ class TestPaiweiRoutine(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, query_replies=(), pre_state=None):
+    def _run(self, query_replies=(), pre_state=None, screen_panel=""):
         task = next(t for t in self.cfg.tasks if t["name"] == "paiwei_challenge")
         if pre_state:
             self.state.data.update(pre_state)
@@ -5208,6 +5209,7 @@ class TestPaiweiRoutine(unittest.TestCase):
                         return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
              mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
              mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "_visible_paiwei_panel", return_value=screen_panel), \
              mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
             out = scheduler.execute_task(self.cfg, self.state, task, True)
         return out, queries
@@ -5217,6 +5219,21 @@ class TestPaiweiRoutine(unittest.TestCase):
         self.assertEqual(out["status"], "skipped")
         self.assertIn("定榜", out["why"])
         self.assertEqual(queries, ["角色", "排位"])
+
+    def test_defers_when_no_panel_and_reply_slow(self):
+        # 屏上没有面板、机器人也不回：只发一次查询，本轮绝不盲打
+        out, queries = self._run([ROLE_BLOB])
+        self.assertEqual(out["status"], "sent")
+        self.assertIn("等面板", out["why"])
+        self.assertEqual(queries, ["角色", "排位"])
+        self.assertTrue(self.state.data.get("paiwei_board_ask"))
+
+    def test_uses_visible_panel_without_query(self):
+        # 机器人「排位」回执太慢（60/150 秒都等不到）：屏上已有面板就直接用，不发查询
+        out, queries = self._run([ROLE_BLOB, "你击败了【张三丰】，排名上升至第167名"],
+                                 screen_panel=PAIWEI_CHALLENGE_BLOB)
+        self.assertEqual(queries, ["角色", "排位#167#a"])
+        self.assertEqual(out["results"][0]["verdict"], "win")
 
     def test_challenges_stronger_target_directly(self):
         # 2026-12-16 用户：名次-20 直接挑战，战力再高也照打
