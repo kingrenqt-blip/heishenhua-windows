@@ -287,7 +287,9 @@ def task_rows(cfg, state):
             # 空 = 回退 config.yaml 的 garden 段。
             sec = cfg.raw.get("garden") or {}
             row["seed_buy_default"] = bool(sec.get("seed_buy", True))
-            row["seed_qty_default"] = int(sec.get("seed_qty") or 6)
+            # 0 = 按空地自动买，不能用 `or 6`（会把 0 吞成 6）
+            row["seed_qty_default"] = (6 if sec.get("seed_qty") is None
+                                       else int(sec.get("seed_qty")))
             row["plant_lands_default"] = int(sec.get("plant_lands") or 0)
             row["plant_default"] = str(sec.get("plant") or "聚灵草")
             row["tier_default"] = int(sec.get("tier") or 1)
@@ -308,7 +310,8 @@ def task_rows(cfg, state):
                 {"name": "玄阳果", "price": "150万", "hours": 4},
                 {"name": "九转莲", "price": "200万", "hours": 6},
             ]
-            buy = ("买%d颗" % row["seed_qty"]) if row["seed_buy"] else "不买"
+            buy = ("按空地自动买" if row["seed_qty"] <= 0
+                   else "买%d颗" % row["seed_qty"]) if row["seed_buy"] else "不买"
             plant = ("一键全种" if row["plant_lands"] <= 0
                      else "每轮种%d块" % row["plant_lands"])
             row["command"] = "查探灵植园/收获/一键种植#%s#%d/除虫/缺种子%s" % (
@@ -1647,10 +1650,10 @@ function taskHtml(r){
        </label>
        <label>种子阶 <input type="number" id="t-garden-tier" class="tiny" min="1" max="9" value="${r.garden_tier}"></label>
      </div>
-     <div class="kv dim">土地档位必须不低于种子阶才能种植；换作物后购买指令自动跟着变（购买灵植#阶#序号#数量，序号 1聚灵草 2血灵花 3玄阳果 4九转莲）。</div>
+     <div class="kv dim">数量填 0 = 自动：一键模式按缺种子回执「需要X(当前Y)」补差、读不出按空地数；逐块模式按本轮剩余待种块数。土地档位必须不低于种子阶；购买指令自动跟随作物（序号 1聚灵草 2血灵花 3玄阳果 4九转莲）。</div>
      <label class="switch"><input type="checkbox" id="t-seed-buy" ${r.seed_buy?'checked':''}> 缺种子时自动购买（关闭=只记日志，不花金币）</label>
      <div class="row">
-       <label>每次购买数量（颗） <input type="number" id="t-seed-qty" class="tiny" min="1" max="999" value="${r.seed_qty}"></label>
+       <label>每次购买数量（颗，0=按空地自动） <input type="number" id="t-seed-qty" class="tiny" min="0" max="999" value="${r.seed_qty}"></label>
        <label>每轮种几块地（0=全部） <input type="number" id="t-plant-lands" class="tiny" min="0" max="24" value="${r.plant_lands}"></label>
      </div>
      <div class="row"><button onclick="saveCfg('${r.name}')">保存灵植园设置</button></div>
@@ -1781,23 +1784,23 @@ async function saveCfg(name){
     body.at = at.length ? at : null;   // 一个都没选 = 撤销覆盖，回退 config.yaml
   }
   if (document.getElementById('t-slots')) body.slots = slotSeq.length ? slotSeq.slice() : null;
+  // 2026-12-16 修复：body 的 key 必须是后端字段名，不能拿 DOM id 直接当 key
+  // （否则 t-seed-qty 发到后端，后端找 seed_qty 永远找不到 → 数字框改了存不上）。
+  const num = (id, key) => { const el = document.getElementById(id); if (!el) return;
+    const v = String(el.value || '').trim(); body[key] = v === '' ? null : Number(v); };
   if (document.getElementById('t-awaken-slots')){
     body.awaken_slots = awakenSeq.length ? awakenSeq.slice() : null;
-    const num = id => { const el = document.getElementById(id); if (!el) return;
-      const v = String(el.value || '').trim(); body[id] = v === '' ? null : Number(v); };
-    num('t-awaken-count');
-    num('t-awaken-min-stock');
-    num('t-awaken-max-progress');
+    num('t-awaken-count', 'awaken_count');
+    num('t-awaken-min-stock', 'awaken_min_stock');
+    num('t-awaken-max-progress', 'awaken_max_progress');
   }
   if (document.getElementById('t-seed-buy')){
     body.seed_buy = document.getElementById('t-seed-buy').checked;
-    const num = id => { const el = document.getElementById(id); if (!el) return;
-      const v = String(el.value || '').trim(); body[id] = v === '' ? null : Number(v); };
-    num('t-seed-qty');
-    num('t-plant-lands');
+    num('t-seed-qty', 'seed_qty');
+    num('t-plant-lands', 'plant_lands');
     const pl = document.getElementById('t-garden-plant');
     if (pl) body.plant = pl.value || null;
-    num('t-garden-tier');
+    num('t-garden-tier', 'tier');
   }
 
   const r = await post('/api/tasks/' + encodeURIComponent(name) + '/cfg', body);
@@ -3114,7 +3117,7 @@ def make_handler(control):
                             patch["tier"] = iv
                     if "seed_buy" in body:
                         patch["seed_buy"] = None if body["seed_buy"] is None else bool(body["seed_buy"])
-                    for key, lo, hi in (("seed_qty", 1, 999), ("plant_lands", 0, 24)):
+                    for key, lo, hi in (("seed_qty", 0, 999), ("plant_lands", 0, 24)):
                         if key not in body:
                             continue
                         raw = body[key]

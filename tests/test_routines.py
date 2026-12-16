@@ -4756,6 +4756,20 @@ class TestGardenRoutine(unittest.TestCase):
         self.assertEqual(scheduler._garden_page_state(self.PAGE_GROWING)["idle_plots"], [])
         self.assertEqual(scheduler._garden_page_state(self.PAGE_MATURE)["idle_plots"], [])
 
+    def test_glued_cap_digit_not_used_as_plot(self):
+        # 2026-12-15 真实回执：OCR 丢换行，「可开垦上限：8」与下一行「1普通土地
+        # 【空闲】」粘成「可开垦上限：81普通土地【空闲】」。旧解析把地块号读成
+        # 81/87 → 发「种植#81#聚灵草#1」被游戏回「命令错误」。上限取前缀、
+        # 地块号取末位（且不超已开垦块数）。
+        page = ("🌱【我的灵植园】\n灵植园等级：Lv.3\n土地：7/24\n可开垦上限：8"
+                "1普通土地【空闲】可种1～1阶2普通土地【空闲】可种1～1阶"
+                "7普通土地【空闲】可种1～1阶\n🐉 出战神兽：无\n第 2/4 页\n"
+                "指令：种植#土地#灵植#阶　一键种植#灵植#阶　收获")
+        st = scheduler._garden_page_state(page)
+        self.assertEqual(st["cap"], 8)
+        self.assertEqual(st["lands"], 7)
+        self.assertEqual(st["idle_plots"], [1, 2, 7])
+
     def test_plant_lands_per_plot_mode(self):
         # plant_lands=2：逐块发种植#序号#聚灵草#1，最多种 2 块，不发一键种植
         self.cfg.raw.setdefault("garden", {}).update(
@@ -4883,6 +4897,38 @@ class TestGardenRoutine(unittest.TestCase):
                         "一键种植": "一键种植成功"}
         self._run(tier=2)
         self.assertEqual(self.queries.count("一键种植#聚灵草#2"), 1)
+
+    # ---- 2026-12-16 用户：seed_qty=0 按空地自动计算购买数量 ----
+    def test_auto_seed_qty_from_receipt_need_current(self):
+        # 真实回执「【聚灵草种子】不足，需要7（当前1)」→ 补差买 6 颗
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "【聚灵草种子】不足，需要7（当前1)"}
+        self._run(seed_qty=0)
+        self.assertEqual(self.plains.count("购买灵植#1#1#6"), 1)
+
+    def test_auto_seed_qty_fallback_idle_count(self):
+        # 回执没有需要/当前数字 → 按当页空地数（PAGE_IDLE 6 块空闲）买 6 颗
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "一键种植": "种植失败，聚灵草种子不足"}
+        self._run(seed_qty=0)
+        self.assertEqual(self.plains.count("购买灵植#1#1#6"), 1)
+
+    def test_auto_seed_qty_per_plot_remaining(self):
+        # 逐块模式 plant_lands=3：第 1 块就缺种子 → 买本轮剩余待种 3 块
+        self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
+                        "种植#1#": "种植失败，聚灵草种子不足"}
+        self._run(seed_qty=0, plant_lands=3)
+        self.assertEqual(self.plains.count("购买灵植#1#1#3"), 1)
+
+    def test_auto_seed_qty_zero_not_swallowed_by_default(self):
+        # 回归：seed_qty=0 不能被 `or 6` 吞掉；helper 直接验证
+        st = {"idle": 4}
+        self.assertEqual(scheduler._garden_seed_buy_qty(0, st, "", 0, 0), 4)
+        self.assertEqual(
+            scheduler._garden_seed_buy_qty(0, st, "需要9（当前2)", 0, 0), 7)
+        self.assertEqual(scheduler._garden_seed_buy_qty(5, st, "", 0, 0), 5)
+        # 逐块：第 2 块失败（planted=2）→ 剩余 3-2+1=2
+        self.assertEqual(scheduler._garden_seed_buy_qty(0, st, "", 3, 2), 2)
 
 
 class _FakeClock:
@@ -5314,6 +5360,26 @@ class TestPaiweiRoutine(unittest.TestCase):
 
     def test_role_without_power_fails(self):
         out, queries = self._run(["等级：105 金币：123", PAIWEI_CHALLENGE_BLOB])
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("战力", out["why"])
+
+    def test_role_timeout_uses_same_day_power_cache(self):
+        # 2026-12-15：游戏机器人回复延迟可达 130s，查角色常常超时读不出。
+        # 有当天战力缓存时应复用缓存继续排位，而不是整轮放弃。
+        today = time.strftime("%Y-%m-%d")
+        out, queries = self._run(
+            ["", PAIWEI_CHALLENGE_BLOB, "你击败了【张三丰】，排名上升至第167名"],
+            pre_state={"paiwei_power": {"date": today, "power": 445497}},
+        )
+        self.assertEqual(queries[:3], ["角色", "排位", "排位#167#a"])
+        self.assertEqual(out["results"][0]["verdict"], "win")
+
+    def test_role_timeout_ignores_stale_power_cache(self):
+        # 缓存是隔天的不可复用（战力/名次会变），无当天缓存仍判失败。
+        out, queries = self._run(
+            ["", PAIWEI_CHALLENGE_BLOB],
+            pre_state={"paiwei_power": {"date": "2000-01-01", "power": 445497}},
+        )
         self.assertEqual(out["status"], "failed")
         self.assertIn("战力", out["why"])
 
