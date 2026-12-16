@@ -23,6 +23,9 @@ _task_group_ctx = contextvars.ContextVar("sched_task_group", default=None)
 # 世界boss轮次标志（用户 2026-12-14）：轮次内禁止 180 秒沉默自动切群。
 # 实测 12:24 切回 boss 群仅 5 秒就被旧沉默计时切走，技能全打到别的群。
 _worldboss_round_ctx = contextvars.ContextVar("worldboss_round", default=False)
+# 秘境赶路插的一轮（用户 2026-12-16）：为 True 时该轮世界boss 跳过状态探测/查询的
+# 等待，直接连发技能。由 _worldboss_bg 按 reason 含「赶路」设置，仅作用于这一轮。
+_worldboss_travel_ctx = contextvars.ContextVar("worldboss_travel", default=False)
 
 # 世界boss 一轮要几分钟，放独立线程跑（run_loop 派发后不等待），
 # 同一时间只允许一个实例在跑，防止上一个还没结束下一轮又叠上去
@@ -4752,6 +4755,25 @@ RE_GARDEN_IDLE_PLOT = re.compile(r"([①-⑳㉑-㉔]|\d{1,2})\s*普通土地\s*\
 GARDEN_MAX_PLOT = 24   # 园子总共 24 块地（序号①-㉔），超出必是误读
 
 
+# 缺种子回执里的数量信息：「【聚灵草种子】不足，需要7（当前1)」（真实回执）
+RE_GARDEN_SEED_NEED = re.compile(r"需要\s*(\d+)[^\d]{0,8}当前\s*(\d+)")
+
+
+def _garden_seed_buy_qty(seed_qty, st, rr, plant_lands, planted):
+    """购买数量：seed_qty>0 用固定值；<=0 = 按空地自动算（2026-12-16 用户）。
+    一键模式：优先按缺种子回执「需要X（当前Y)」补差 X-Y（买缺的那部分），
+    回执读不出数量就按当页空地数；逐块模式：买本轮剩余待种块数（含失败这块）。
+    """
+    if seed_qty > 0:
+        return seed_qty
+    if plant_lands > 0:
+        return max(1, plant_lands - planted + 1)
+    m = RE_GARDEN_SEED_NEED.search(rr or "")
+    if m:
+        return max(1, int(m.group(1)) - int(m.group(2)))
+    return max(1, st["idle"])
+
+
 def _garden_plot_no(token):
     """土地序号 token → 数字；圈号①-⑳=1-20、㉑-㉔=21-24，认不出返回 None。"""
     # isdigit() 对圈号①也返回 True 而 int() 不认，必须先限 ASCII
@@ -4939,7 +4961,9 @@ def _run_garden(cfg, win, scale, state=None, task=None):
     #    已开垦 < 可开垦上限 → 开垦#下一块。本轮去重，绝不发占位符指令。
     plant = str(garden_cfg.get("plant") or "聚灵草")
     tier = int(garden_cfg.get("tier") or 1)
-    seed_qty = int(garden_cfg.get("seed_qty") or 6)  # 缺种子时购买数量（用户定 6）
+    # 0 = 按空地自动算购买数量（2026-12-16）；不能用 `or 6`，会把 0 吞成 6
+    _raw_qty = garden_cfg.get("seed_qty")
+    seed_qty = 6 if _raw_qty is None else int(_raw_qty)
     seed_buy = garden_cfg.get("seed_buy", True)      # 缺种子回执时是否自动购买
     plant_lands = int(garden_cfg.get("plant_lands") or 0)  # >0：逐块种，本轮最多 N 块
     planted = 0                  # 逐块模式本轮已发种植块数（跨页累计）
@@ -5005,8 +5029,10 @@ def _run_garden(cfg, win, scale, state=None, task=None):
                                   "reply": (rr or "读不出")[:120]})
                     if _garden_seed_short(rr, cfg):
                         if seed_buy:
-                            _garden_buy_seed(cfg, win, scale, plant, tier,
-                                             seed_qty, executed, steps)
+                            _garden_buy_seed(
+                                cfg, win, scale, plant, tier,
+                                _garden_seed_buy_qty(seed_qty, st, rr, plant_lands, planted),
+                                executed, steps)
                         else:
                             steps.append({"step": "seed_buy", "skipped": "seed_buy=false"})
                         planted = plant_lands  # 停本轮剩余种植，下一轮再续
@@ -5021,8 +5047,10 @@ def _run_garden(cfg, win, scale, state=None, task=None):
                               "reply": (rr or "读不出")[:120]})
                 if _garden_seed_short(rr, cfg):
                     if seed_buy:
-                        _garden_buy_seed(cfg, win, scale, plant, tier,
-                                         seed_qty, executed, steps)
+                        _garden_buy_seed(
+                            cfg, win, scale, plant, tier,
+                            _garden_seed_buy_qty(seed_qty, st, rr, plant_lands, planted),
+                            executed, steps)
                     else:
                         steps.append({"step": "seed_buy", "skipped": "seed_buy=false"})
 
@@ -6146,6 +6174,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         return _run_jiuzhou(cfg, win, scale, state, task)
     if kind == "luandou":
         return _run_luandou(cfg, win, scale, state)
+    if kind == "xiezu":
+        return _run_xiezu(cfg, win, scale, state, task)
     if kind == "letai_signup":
         return _run_letai_signup(cfg, win, scale, state, task)
     if kind == "letai":
@@ -6706,6 +6736,99 @@ def _run_luandou(cfg, win, scale, state):
         return {"status": "failed", "why": "技能连发一条都没发出去（输入框校验失败）"}
     return {"status": "sent", "fired": fired,
             "cooling": [k for k, _ in cooling],
+            "why": "已连发 %s" % "、".join(cmds)}
+
+
+# ---- 宗门联赛·域外邪族（用户 2026-12-16：四个技能都能发）----
+# 旧配置是一条纯指令任务，每 150 秒只发「邪族#a」；用户实测邪族支持 a/q/w/e，
+# 改成与乱斗同款连发：一轮把四条技能都打出去，每发一条都是独立伤害。
+XIEZU_SKILLS = ("a", "q", "w", "e")
+XIEZU_STOP_WORDS = ("邪族已结束", "邪族活动结束", "已消灭", "已阵亡", "被击败")
+
+
+def _run_xiezu(cfg, win, scale, state, task=None):
+    """域外邪族进攻：一轮连发 邪族#a/q/w/e，散场当天停机。
+
+    - 当天第一轮先单发「邪族#a」探路：活动没开/已结束只白刷一条，不会连刷四条
+      （乱斗 2026-12-07 的教训）；确认还在再补 q/w/e。
+    - 后续每轮直接四条连发，发完统一读一次回复判散场。
+    - 命中 halt_on（默认 XIEZU_STOP_WORDS）→ 记 state.xiezu.halt + task_halt，
+      due() 当天不再派发，不刷到窗口末尾。
+    - 邪族技能冷却约 60 秒，任务 interval_sec=150 大于冷却，不会白发。
+    """
+    if state is None:
+        return {"status": "failed", "why": "缺状态"}
+    day = time.strftime("%Y-%m-%d")
+    name = (task or {}).get("name") or "xiezu_a"
+    d = state.data.setdefault("xiezu", {})
+    if d.get("day") != day:
+        d.update(day=day, halt=None, rounds=0, probe_passed=False, last=None)
+        state.save()
+    if d.get("halt"):
+        return {"status": "skipped", "why": "今日邪族已停：%s" % d["halt"]}
+
+    halt_words = (task or {}).get("halt_on") or XIEZU_STOP_WORDS
+
+    def halted(blob):
+        text = ocr.normalize(blob or "")
+        for word in halt_words:
+            if word in text:
+                return word
+        return None
+
+    def stop(reason, fired, cmds, blob):
+        d["halt"] = reason
+        state.data.setdefault("task_halt", {})[name] = day
+        state.save()
+        record(cfg, "xiezu", action="halt", why=reason, fired=fired,
+               reply=(blob or "")[:200])
+        record_ledger(cfg, "xiezu", event="halt", why=reason, cmds=cmds,
+                      reply=(blob or "")[:160])
+        return {"status": "halted", "fired": fired,
+                "why": "回复「%s」，今日邪族停止" % reason}
+
+    cmds, fired = [], []
+    if not d.get("probe_passed"):
+        pre = _pre_sky_block(cfg, win)
+        sends = _burst_send(cfg, win, scale, ["邪族#a"])
+        cmds.append("邪族#a")
+        fired.append({"skill": "a", "ok": sends[0]["ok"] if sends else False})
+        blob = _collect_burst_replies(cfg, win, pre, want=1, tail=3)
+        hit = halted(blob)
+        if hit:
+            return stop(hit, fired, cmds, blob)
+        rest = list(XIEZU_SKILLS[1:])
+        pre2 = _pre_sky_block(cfg, win)
+        sends2 = _burst_send(cfg, win, scale, ["邪族#%s" % s for s in rest])
+        blob = (blob or "") + "\n" + (_collect_burst_replies(
+            cfg, win, pre2, want=len(rest), tail=3) or "")
+        cmds += ["邪族#%s" % s for s in rest]
+        fired += [{"skill": s, "ok": snd["ok"]}
+                  for s, snd in zip(rest, sends2 or [])]
+        d["probe_passed"] = True
+    else:
+        pre = _pre_sky_block(cfg, win)
+        sends = _burst_send(cfg, win, scale,
+                            ["邪族#%s" % s for s in XIEZU_SKILLS])
+        cmds = ["邪族#%s" % s for s in XIEZU_SKILLS]
+        blob = _collect_burst_replies(cfg, win, pre, want=len(cmds), tail=3)
+        fired = [{"skill": s, "ok": snd["ok"]}
+                 for s, snd in zip(XIEZU_SKILLS, sends or [])]
+
+    hit = halted(blob)
+    if hit:
+        return stop(hit, fired, cmds, blob)
+
+    d["rounds"] = int(d.get("rounds") or 0) + 1
+    d["last"] = time.time()
+    state.save()
+    record(cfg, "xiezu", action="fire", fired=fired, round=d["rounds"],
+           reply=(blob or "")[:200])
+    record_ledger(cfg, "xiezu", event="fire", round=d["rounds"],
+                  fired=[f["skill"] for f in fired])
+    if not any(f["ok"] for f in fired):
+        return {"status": "failed", "why": "技能一条都没发出去（输入框校验失败）"}
+    return {"status": "sent", "fired": fired,
             "why": "已连发 %s" % "、".join(cmds)}
 
 
@@ -8260,6 +8383,20 @@ def _run_worldboss_inner(cfg, win, scale, state):
     alive = data.get("alive")
     dead_at = data.get("dead_at")
 
+    # 秘境赶路插的一轮（用户 2026-12-16「赶路时发世界boss技能，不要等待」）：
+    # 跳过「状态」查询与「世界boss」探测的等待，直接把技能连发出去，靠技能回复
+    # 判断 boss 存活/击杀/不在本群。只有「明确已死且仍在召唤冷却中」才跳过——
+    # 那种情况发技能只是空发；状态未知（alive=None）也照发，不再先探测等一轮。
+    travel = bool(_worldboss_travel_ctx.get(False))
+    if travel:
+        # 赶路轮不轻信缓存的 alive / 召唤冷却：alive=False 往往是本群击杀后、或「各群
+        # 暂时都没 boss」时记下的陈旧状态，但别人随时可能召唤出活 boss（用户 2026-12-16：
+        # 世界boss 可切群打，且当前群 boss 没死）。信任陈旧状态会陷入「越等越不探测、
+        # 状态越旧」的死循环——明明天前群 boss 活着却判成已死。直接发技能，用回复判定
+        # 真实状态：本群活则命中；不在本群/已死则由技能回执触发切回 boss 群或跨群轮换，
+        # 而不是干等自己的召唤冷却。
+        alive = True  # 真实状态由技能回复判定
+
     if alive:
         ticks = int(data.get("ticks") or 0) + 1
         data["ticks"] = ticks
@@ -8279,9 +8416,12 @@ def _run_worldboss_inner(cfg, win, scale, state):
             return {"status": "skipped",
                     "why": "今日世界BOSS已进攻 %s/%s，停止发技能"
                            % (used if used is not None else total, total)}
-        status = _query_reply(cfg, win, scale, "状态",
-                              accept=lambda b: "血" in b or "生命" in b or "进攻" in b or "召唤" in b,
-                              timeout=20, changed=False)
+        # 赶路轮不等「状态」查询（20 秒）：status=None 时配额解析与回血自然跳过，
+        # 进攻额度沿用缓存的 quota_full_seen / quota_used 门禁，不会超发。
+        status = None if travel else _query_reply(
+            cfg, win, scale, "状态",
+            accept=lambda b: "血" in b or "生命" in b or "进攻" in b or "召唤" in b,
+            timeout=20, changed=False)
         quota = parse_boss_quota(status or "")
         if quota:
             was_full = bool(data.get("quota_full_seen"))
@@ -9331,6 +9471,8 @@ def _worldboss_bg(cfg, state, task, execute, reason, stop_event):
     # 本进程 Event，也能响应其它实例写入的磁盘停止广播
     token = _stop_ctx.set(stop_event) if stop_event is not None else None
     cfg_token = _stop_cfg_ctx.set(cfg)
+    # 赶路插的一轮：标记 travel，让 _run_worldboss_inner 跳过状态探测直接发技能。
+    travel_token = _worldboss_travel_ctx.set("赶路" in (reason or ""))
     try:
         # 2026-11-23：点停止前已经派发出去的那一轮，旧版照样把技能打完
         # （台账 22:48:26 就是在 22:48:21 停止之后发的指令），停止按钮看起来没用。
@@ -9350,6 +9492,7 @@ def _worldboss_bg(cfg, state, task, execute, reason, stop_event):
         if token is not None:
             _stop_ctx.reset(token)
         _stop_cfg_ctx.reset(cfg_token)
+        _worldboss_travel_ctx.reset(travel_token)
 
 
 def _record_log_upload(cfg, out):

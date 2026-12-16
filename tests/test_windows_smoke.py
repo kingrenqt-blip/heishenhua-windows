@@ -169,7 +169,8 @@ class TestWindowsPackage(unittest.TestCase):
             "assert any('已结束' in k for k in by['xiezu_a']['halt_on'])\n"
             # 2026-12-01：去掉过于宽泛的「不存在」，防止 20:00 未开服时误杀当天
             "assert '不存在' not in by['xiezu_a']['halt_on']\n"
-            "assert by['xiezu_a']['command'] == '邪族#a'\n"
+            "assert by['xiezu_a']['command'] == '邪族#a/q/w/e'\n"
+            "assert by['xiezu_a']['routine'] == 'xiezu'\n"
             "assert by['feisheng_signup']['enabled'] is False\n"
             "assert by['feisheng_a']['enabled'] is False\n"
             "assert by['feisheng_reward']['enabled'] is False\n"
