@@ -8311,7 +8311,9 @@ def _rotate_worldboss_group(cfg, win, scale, state, data, now, reason):
     queue = list(data.get("rotation_queue") or [])
     while queue:
         target = queue.pop(0)
-        data.update(alive=True, dead_at=None, summon_at=None, group_retry=0,
+        # 轮换只改变当前攻击群；保留来源群的真实召唤冷却，全部无可打 Boss
+        # 时仍能按游戏回执到点重试。找到存活 Boss 后再清旧冷却。
+        data.update(alive=True, group_retry=0,
                     rotation_active=True, rotation_queue=queue)
         state.save()
         try:
@@ -8324,8 +8326,10 @@ def _rotate_worldboss_group(cfg, win, scale, state, data, now, reason):
         state.save()
         record(cfg, "worldboss_rotation_switch", to=target, ok=True, reason=reason)
         return _run_worldboss(cfg, win, scale, state)
-    data.update(alive=False, dead_at=now, summon_at=None, group_retry=0,
+    data.update(alive=False, group_retry=0,
                 rotation_active=False, rotation_queue=[])
+    if not data.get("summon_at"):
+        data["dead_at"] = now
     state.save()
     record(cfg, "worldboss_rotation_done", why="各群均无存活 Boss，进入召唤冷却等待")
     return {"status": "sent", "why": "各群均无存活 Boss，本轮停止并进入召唤冷却等待"}
@@ -8336,8 +8340,8 @@ def _run_worldboss_inner(cfg, win, scale, state):
 
     - 打死后半小时才能再召唤：boss 已死/读不到就发「世界boss」查询/召唤，
       死亡后等 summon_min_sec 再试，查询间隔至少 attempt_min_sec。
-      2026-12-15 起，本群确认击杀后先按生效目标群列表逐群切换攻击；被拒就续切，
-      轮换中不主动召唤，找到存活 Boss 后留群输出，全部无可打 Boss 才进入冷却等待。
+      2026-12-17 起，本群确认击杀后先原地发一次「世界boss」：已有/新召唤 Boss
+      就原地续打；明确召唤冷却才按生效目标群列表逐群切换攻击，找到存活 Boss 后留群输出。
     - 活着就每轮把四个技能各发一次（用户 2026-11-21）：用户 2026-11-22 改为
       技能连发——不再发「技能」看面板（只有争霸查面板），按秘境+世界boss 共用
       冷却池（2026-11-25 用户：同一组技能冷却共用）把 e>w>q 里到点的连发，a 无
@@ -8507,25 +8511,50 @@ def _run_worldboss_inner(cfg, win, scale, state):
                    raw=(blob or "")[:200])
             return {"status": "sent", "why": "回到boss群仍被拒，下轮重新探测"}
         if hit and hit.get("status") == "dead":
-            # 本群 Boss 已击杀：立即从生效目标群的下一个开始逐群攻击，不再原地
-            # 死等半小时。找到存活 Boss 后清轮换状态并留在该群持续输出。
+            # 2026-12-17：本群击杀后先原地发一次「世界boss」。已有/新召唤 Boss
+            # 就原地续打；明确召唤冷却才跨群用技能寻找其他存活 Boss。
             _mark_boss_group(data)
             current = data.get("boss_group") or _current_group_name()
-            data["alive"] = False
-            data["group_retry"] = 0
-            data["dead_at"] = now
-            data["summon_at"] = None
-            data["rotation_active"] = True
-            data["rotation_queue"] = _worldboss_rotation_targets(cfg, current)
+            data.update(alive=False, group_retry=0, dead_at=now, summon_at=None,
+                        rotation_active=False, rotation_queue=[],
+                        last_summon_try=now)
             state.save()
-            record(cfg, "worldboss_killed", group=current,
-                   next_groups=data["rotation_queue"])
-            return _rotate_worldboss_group(cfg, win, scale, state, data, now,
-                                           reason="boss_killed")
+            record(cfg, "worldboss_killed", group=current)
+            summon_blob = _query_reply(
+                cfg, win, scale, "世界boss",
+                accept=lambda b: any(k in b for k in
+                                     ("boss", "魔王", "击杀", "冷却", "召唤", "进行中")),
+                timeout=20, changed=False)
+            summon_status = classify_boss_status(summon_blob or "")
+            record(cfg, "worldboss_probe", status=summon_status,
+                   trigger="post_kill", raw=(summon_blob or "")[:300])
+            if summon_status == "alive":
+                data.update(alive=True, dead_at=None, summon_at=None, ticks=0,
+                            unclear_streak=0, group_retry=0,
+                            rotation_active=False, rotation_queue=[])
+                _mark_boss_group(data)
+                state.save()
+                return _run_worldboss(cfg, win, scale, state)
+            if summon_status == "dead":
+                left = parse_boss_summon_left(summon_blob or "")
+                data["rotation_active"] = True
+                data["rotation_queue"] = _worldboss_rotation_targets(cfg, current)
+                if left is not None:
+                    data["dead_at"] = None
+                    data["summon_at"] = now + left + 5
+                state.save()
+                return _rotate_worldboss_group(cfg, win, scale, state, data, now,
+                                               reason="post_kill_cooldown")
+            data["alive"] = None
+            state.save()
+            return {"status": "sent", "probe": "unclear",
+                    "why": "击杀后召唤回复读不到状态，下轮重探"}
         if hit and hit.get("status") == "alive":
             data["group_retry"] = 0
             data["rotation_active"] = False
             data["rotation_queue"] = []
+            data["dead_at"] = None
+            data["summon_at"] = None
             _mark_boss_group(data)
             state.save()
             return {"status": "sent", "command": ",".join(sent_cmds),
