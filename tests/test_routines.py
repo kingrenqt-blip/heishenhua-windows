@@ -35,7 +35,8 @@ zhenfa:
 zhaixing_tower: {daily_cutoff_hour: 24}
 paiwei:
   skill: a
-  max_blows: 5
+  skills: [a, q, w, e]
+  max_blows: 4
   daily_people: 5
 worldboss:
   summon_min_sec: 1800
@@ -323,6 +324,19 @@ class TestParsers(unittest.TestCase):
         out = scheduler.parse_paiwei("可挑战对象#167【张三丰】战力500123")
         self.assertIsNone(out["rank"])
         self.assertEqual(out["targets"][0]["power"], 500123)
+
+    def test_parse_paiwei_real_challenge_board(self):
+        # 2026-12-16 实测：名次后面没有「名」字，战力前面是 🔥
+        blob = ("======我的排位======🏆名次：207💖血量：181775.00"
+                "⚔可选：第187–206名挑战（前方最多20名）"
+                "#187 【安琪】🔥608457#194 【鲲之】🔥576612")
+        out = scheduler.parse_paiwei(blob)
+        self.assertEqual(out["rank"], 207)
+        self.assertEqual(out["blood"], 181775)
+        self.assertFalse(out["settled"])
+        self.assertEqual(out["targets"][0],
+                         {"rank": 187, "name": "安琪", "power": 608457})
+        self.assertEqual(out["targets"][1]["power"], 576612)
 
     def test_classify_paiwei_reply(self):
         self.assertEqual(scheduler.classify_paiwei_reply(""), "unknown")
@@ -5157,8 +5171,9 @@ class TestOwnedBurstReplies(unittest.TestCase):
 
 
 class TestPaiweiRoutine(unittest.TestCase):
-    """排位挑战：打战力不高于我×max_power_ratio 的目标（默认只打更低的）；
-    定榜/读不出战力时不动；每场最多5刀、每天最多5人。"""
+    """排位挑战（2026-12-16 用户规则）：目标 = 我的名次 - 20 直接挑战，
+    不再按战力筛；每场最多 4 次出手 a→q→w→e；阵亡先喝「药水」再接着砍；
+    定榜/读不出名次时不动；每天最多 5 人。"""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="paiwei_exec_")
@@ -5202,58 +5217,56 @@ class TestPaiweiRoutine(unittest.TestCase):
         self.assertIn("定榜", out["why"])
         self.assertEqual(queries, ["角色", "排位"])
 
-    def test_skips_when_no_weaker_targets(self):
-        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB.replace("战力445000", "战力600000").replace("战力430000", "战力610000")])
-        self.assertEqual(out["status"], "skipped")
-        self.assertIn("本轮不挑战", out["why"])
-        self.assertEqual(queries, ["角色", "排位"])
+    def test_challenges_stronger_target_directly(self):
+        # 2026-12-16 用户：名次-20 直接挑战，战力再高也照打
+        blob = ("@sky当前名次:第187名可挑战对象(共2人)"
+                "#167【张三丰】战力990000#168【李四】战力1000000")
+        out, queries = self._run([ROLE_BLOB, blob,
+                                  "你击败了【张三丰】，排名上升至第167名"])
+        self.assertEqual(queries, ["角色", "排位", "排位#167#a"])
+        self.assertEqual(out["results"][0]["verdict"], "win")
 
-    def test_skips_when_board_has_no_power(self):
-        out, queries = self._run([ROLE_BLOB, "当前名次:第187名可挑战#167【张三丰】#168【李四】"])
-        self.assertEqual(out["status"], "skipped")
-        self.assertIn("本轮不挑战", out["why"])
+    def test_challenges_target_without_power(self):
+        out, queries = self._run([ROLE_BLOB, "当前名次:第187名可挑战#167【张三丰】#168【李四】",
+                                  "你击败了【张三丰】"])
+        self.assertEqual(queries[2], "排位#167#a")
 
-    def test_challenges_slightly_stronger_target_within_ratio(self):
-        # 2026-12-06 用户：擂台赛报名要全服前200，战力差不太多也可挑战
-        self.cfg.paiwei["max_power_ratio"] = 1.15
+    def test_falls_back_to_top_rank_when_minus20_missing(self):
+        # 名次-20 不在可选列表里（榜尾不足 20 人）→ 退可选列表里名次最靠前的
         blob = ("@sky当前名次:第230名可挑战对象(共2人)"
                 "#225【强者甲】战力480000#220【强者乙】战力555555")
         out, queries = self._run([ROLE_BLOB, blob,
-                                  "你击败了【强者甲】，排名上升至第225名"])
-        self.assertEqual(queries, ["角色", "排位", "排位#225#a"])
+                                  "你击败了【强者乙】，排名上升至第220名"])
+        self.assertEqual(queries, ["角色", "排位", "排位#220#a"])
         self.assertEqual(out["results"][0]["verdict"], "win")
 
-    def test_challenges_weakest_first_and_wins(self):
-        out, queries = self._run([
-            ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
-            "你击败了【王五】，排名上升至第169名",
-            "你击败了【李四】，排名上升至第168名",
-        ])
-        self.assertEqual(queries, ["角色", "排位", "排位#169#a", "排位#168#a"])
-        results = out["results"]
-        self.assertEqual([r["verdict"] for r in results], ["win", "win"])
-        self.assertEqual(self.state.data["paiwei_today"]["people"], 2)
-
-    def test_lose_stops_round(self):
-        out, queries = self._run([
-            ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
-            "你被反击击败，阵亡",
-        ])
-        self.assertEqual(queries, ["角色", "排位", "排位#169#a"])
-        self.assertEqual(out["results"][0]["verdict"], "lose")
+    def test_challenges_rank_minus_20(self):
+        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
+                                  "你击败了【张三丰】，排名上升至第167名"])
+        self.assertEqual(queries, ["角色", "排位", "排位#167#a"])
+        self.assertEqual(out["results"][0]["verdict"], "win")
         self.assertEqual(self.state.data["paiwei_today"]["people"], 1)
 
-    def test_max_blows_then_switch_target(self):
-        replies = [ROLE_BLOB, PAIWEI_CHALLENGE_BLOB]
-        replies += ["双方难分胜负"] * 5   # 第一目标 5 刀未分胜负
-        replies += ["你击败了【李四】，排名上升至第168名"]
+    def test_lose_drinks_potion_and_keeps_hitting(self):
+        # 阵亡后先发「药水」补血，再接着出手；第二次阵亡才收手
+        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
+                                  "你被反击击败，阵亡",
+                                  "药水疗伤，回血成功",
+                                  "你被反击击败，阵亡"])
+        self.assertEqual(queries, ["角色", "排位", "排位#167#a", "药水", "排位#167#q"])
+        result = out["results"][0]
+        self.assertTrue(result["potion"])
+        self.assertEqual(result["verdict"], "lose")
+        self.assertEqual(result["blows"], 2)
+
+    def test_four_blows_cycle_skills(self):
+        # 「可以发四个技能」：a → q → w → e，四个打完未分胜负就收本轮
+        replies = [ROLE_BLOB, PAIWEI_CHALLENGE_BLOB] + ["双方难分胜负"] * 4
         out, queries = self._run(replies)
-        self.assertEqual(queries.count("排位#169#a"), 5)
-        self.assertEqual(queries[-1], "排位#168#a")
+        self.assertEqual(queries, ["角色", "排位", "排位#167#a", "排位#167#q",
+                                   "排位#167#w", "排位#167#e"])
         self.assertEqual(out["results"][0]["verdict"], "undecided")
-        self.assertEqual(out["results"][0]["blows"], 5)
-        self.assertEqual(out["results"][1]["verdict"], "win")
-        self.assertEqual(self.state.data["paiwei_today"]["people"], 2)
+        self.assertEqual(out["results"][0]["blows"], 4)
 
     def test_daily_people_cap(self):
         today = time.strftime("%Y-%m-%d")
@@ -5275,17 +5288,16 @@ class TestPaiweiRoutine(unittest.TestCase):
 
         self._run([
             ROLE_BLOB, PAIWEI_CHALLENGE_BLOB,
-            "你击败了【王五】，排名上升至第169名",
-            "你击败了【李四】，排名上升至第168名",
+            "你击败了【张三丰】，排名上升至第167名",
         ])
         path = os.path.join(self.cfg.state_dir, "paiwei.jsonl")
         with open(path, encoding="utf-8") as fh:
             rows = [_json.loads(l) for l in fh if l.strip()]
-        self.assertEqual([r["event"] for r in rows], ["board", "blow", "blow"])
+        self.assertEqual([r["event"] for r in rows], ["board", "blow"])
         self.assertEqual(rows[0]["my_power"], 445497)
-        self.assertEqual(rows[1]["target_rank"], 169)
+        self.assertEqual(rows[0]["rank"], 187)
+        self.assertEqual(rows[1]["target_rank"], 167)
         self.assertEqual(rows[1]["verdict"], "win")
-        self.assertEqual(rows[2]["target_rank"], 168)
 
 
 class TestLedger(unittest.TestCase):

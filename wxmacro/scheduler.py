@@ -1890,22 +1890,41 @@ def parse_bag_spirits(blob):
 
 
 def parse_paiwei(blob):
-    """「排位」回复 → {rank, settled, targets: [{rank, name, power?}]}。
+    """「排位」回复 → {rank, blood, settled, targets: [{rank, name, power?}]}。
 
-    定榜后只显示前 20 名名字；挑战期预期带「可挑战」对象与战力。
-    OCR 常吞掉 #N 或名字，所以解析宽容：逐项找 #N【名字】，名字后紧跟的
-    4 位以上数字当作战力（读不到就是 None，调用方不得据此盲打）。
+    2026-12-16 实测（挑战期，真实回执）：
+        @龙霸天 ======我的排位====== 🏆名次：207 💖血量：181775.00
+        ⚔可选：第187–206名挑战（前方最多20名）
+        #187 【安琪】🔥608457 …
+    旧解析要求「名次…N名」且战力必须带「战力：」前缀，真实回执里名次后面
+    没有「名」字、战力前面是 🔥 表情 → 名次和战力全读不出，排位永远跳过。
+    现在按 #N 把整块切开逐条解析：名次去掉「名」的要求，战力取该条里最后
+    一串 4 位以上数字（🔥/战力 前缀都兼容），血量单独取一份。
     """
-    compact = blob.replace(" ", "")
-    out = {"rank": None, "settled": False, "targets": []}
-    m = re.search(r"(?:最终名次|当前名次|名次|排名)[：:]?第?(\d+)名", compact)
+    text = blob or ""
+    out = {"rank": None, "blood": None, "settled": False, "targets": []}
+    m = re.search(r"(?:最终名次|当前名次|名次|排名)[：:]?\s*第?\s*(\d+)", text)
     if m:
         out["rank"] = int(m.group(1))
-    out["settled"] = "已结算" in compact or "最终名次" in compact
-    for m in re.finditer(r"#(\d{1,4})[【\[［]([^】\]］#]{1,12})[】\]］](?:战力[：:]?)?(\d{4,})?", compact):
-        t = {"rank": int(m.group(1)), "name": m.group(2)}
-        if m.group(3):
-            t["power"] = int(m.group(3))
+    mb = re.search(r"(?:血量|生命)[：:]?\s*(\d+(?:\.\d+)?)", text)
+    if mb:
+        out["blood"] = int(float(mb.group(1)))
+    out["settled"] = "已结算" in text or "最终名次" in text
+    for chunk in re.split(r"(?=#\d{1,4})", text):
+        m = re.match(r"\s*#(\d{1,4})", chunk)
+        if not m:
+            continue
+        rest = chunk[m.end():]
+        t = {"rank": int(m.group(1))}
+        nm = re.search(r"[【\[［]([^】\]］]{1,12})[】\]］]", rest)
+        if nm:
+            t["name"] = nm.group(1)
+        pw = re.findall(r"\d{4,}", rest)
+        if pw:
+            t["power"] = int(pw[-1])
+        # 只有编号没有名字/战力（定榜榜单里 #4、#13 这种空条目）直接跳过
+        if "name" not in t and "power" not in t:
+            continue
         out["targets"].append(t)
     return out
 
@@ -8452,25 +8471,32 @@ def _run_worldboss_inner(cfg, win, scale, state):
     return {"status": "sent", "probe": "unclear", "streak": streak, "why": "召唤回复读不到状态"}
 
 
+def _paiwei_drink_potion(cfg, win, scale, target, state):
+    """排位阵亡后喝「药水」补血，补完接着出手（用户 2026-12-16）。"""
+    reply = _query_reply(
+        cfg, win, scale, "药水",
+        accept=lambda b: any(k in b for k in ("药水", "疗伤", "回血成功", "血量已满",
+                                              "血量恢复", "生命恢复")),
+        timeout=20)
+    ok = any(k in (reply or "") for k in ("回血成功", "血量已满", "血量恢复", "生命恢复"))
+    if state is not None:
+        record_ledger(cfg, "paiwei", event="potion", target_rank=target.get("rank"),
+                      ok=ok, raw=(reply or "")[:200])
+    return ok
+
+
 def _run_paiwei(cfg, win, scale, state):
     """排位挑战。
 
-    用户 2026-11-19：只挑战战力低于我的；2026-12-06 补充：擂台赛报名要求
-    全服前 200，战力差不太多也可以打 → 允许挑战战力略高于自己的目标
-    （paiwei.max_power_ratio，默认 1.0 = 仍只打更低的）。
-
-    查「角色」拿我方战力 → 查「排位」拿榜单 → 打战力不高于我×比值的
-    目标（战力最低的最先打，最稳）；每场最多 max_blows 刀，未分胜负就
-    换下一个；每天最多 daily_people 人。20:00 定榜后跳过。榜单读不出战力
-    时不动，绝不盲打。所有战斗回复原文记台账 .wxmacro/paiwei.jsonl。
-
-    2026-12-15 修复「排位一直没打成」：日志实测同一账号游戏机器人回复延迟
-    可达 130 秒（09:33:19 发「状态」，09:35:29 才回），而旧代码查角色/排位
-    只等 20 秒就判失败 → 几乎每轮都「读不出战力」。改为：
-    - 轮询窗口延长且可配置（role_timeout_sec / board_timeout_sec，默认 60 秒；
-      出刀 blow_timeout_sec 默认 45 秒）；
-    - 战力当天缓存到 state.data["paiwei_power"]，角色查询超时/读不出时复用
-      当天上次战力继续（战力短期变化小，宁可少打也不整轮放弃）。
+    2026-12-16 用户规则（本条为准，旧战力门槛已废）：
+    - 目标 = 我的名次 - 20，直接挑战（可选区间最前面那一档，赢一场跳 20 名）；
+      名次-20 不在列表里时退回可选列表里名次最靠前的一个；
+    - 每场「可以发四个技能」：最多 4 次出手，技能按 a → q → w → e 轮换；
+    - 阵亡后先发「药水」补血，再接着出手（每场只喝一次）；
+    - 只在其他任务空闲时做（task.idle_only），05:00-19:45 窗口内跑。
+    旧的战力筛选（max_power_ratio）只留在台账里做参考，不再拦截挑战。
+    2026-12-15 的超时兜底保留：查角色/排位/出刀各自可配 timeout，角色读不出
+    时复用当天缓存的战力（游戏机器人回复延迟可达 130 秒）。
     """
     sec = cfg.paiwei or {}
     skill = str(sec.get("skill") or "a")
@@ -8525,13 +8551,16 @@ def _run_paiwei(cfg, win, scale, state):
     if board.get("rank") is None:
         return {"status": "skipped", "why": "榜单读不出我的名次", "my_power": my_power}
 
-    power_cap = my_power * max_ratio
-    candidates = [t for t in board["targets"] if t.get("power") and t["power"] < power_cap]
-    if not candidates:
-        return {"status": "skipped",
-                "why": "榜单读不出可挑战的目标（战力上限 +%d%%），本轮不挑战"
-                       % round((max_ratio - 1) * 100),
-                "my_power": my_power, "targets": len(board["targets"])}
+    # 用户 2026-12-16：不再按战力筛，直接挑战「我的名次 - 20」（可选挑战区间
+    # 最前面那一档，赢一场直接跳 20 名）；名次-20 不在列表里（榜尾不足 20 人）
+    # 时退回可选列表里名次最靠前的一个。战力只记台账，不再当挑战门槛。
+    want = board["rank"] - 20
+    by_rank = {t["rank"]: t for t in board["targets"]}
+    target = by_rank.get(want)
+    if target is None and board["targets"]:
+        target = min(board["targets"], key=lambda t: t["rank"])
+    if target is None:
+        return {"status": "skipped", "why": "榜单里没有可挑战的目标", "rank": board["rank"]}
 
     done = 0
     if state is not None:
@@ -8541,34 +8570,38 @@ def _run_paiwei(cfg, win, scale, state):
     if done >= daily_people:
         return {"status": "skipped", "why": "今日已挑战 %d 人（上限 %d）" % (done, daily_people)}
 
-    candidates.sort(key=lambda t: t["power"])
-    results = []
-    for t in candidates:
-        if done >= daily_people:
-            break
-        blows = 0
-        verdict = "undecided"
-        for i in range(max_blows):
-            cmd = "排位#%d#%s" % (t["rank"], skill)
-            reply = _query_reply(cfg, win, scale, cmd, accept=lambda b: True,
-                                 timeout=blow_timeout)
-            blows += 1
-            verdict = classify_paiwei_reply(reply)
-            if state is not None:
-                record_ledger(cfg, "paiwei", event="blow", target_rank=t["rank"],
-                              target_name=t.get("name"), blow=i + 1, verdict=verdict,
-                              raw=reply[:200])
-            if verdict in ("win", "lose"):
-                break
-        done += 1
-        results.append({"rank": t["rank"], "name": t.get("name"), "blows": blows, "verdict": verdict})
+    # 「可以发四个技能」：每场最多 max_blows 次出手，技能默认 a → q → w → e 轮换；
+    # 阵亡后先发「药水」补血再接着砍（用户 2026-12-16），每场只喝一次。
+    skills = [str(s).strip().lower() for s in (sec.get("skills") or []) if str(s).strip()]
+    skills = skills or ["a", "q", "w", "e"]
+    blows = 0
+    drank = False
+    verdict = "undecided"
+    for i in range(max_blows):
+        cmd = "排位#%d#%s" % (target["rank"], skills[i % len(skills)])
+        reply = _query_reply(cfg, win, scale, cmd, accept=lambda b: True,
+                             timeout=blow_timeout)
+        blows += 1
+        verdict = classify_paiwei_reply(reply)
         if state is not None:
-            state.data["paiwei_today"] = {"date": today_key, "people": done}
-            state.save()
-        if verdict == "lose":
-            # 战力更低的对手都打输了，判断失灵，本轮停手
+            record_ledger(cfg, "paiwei", event="blow", target_rank=target["rank"],
+                          target_name=target.get("name"), blow=i + 1, verdict=verdict,
+                          raw=reply[:200])
+        if verdict == "win":
             break
-    return {"status": "sent", "my_power": my_power, "rank": board["rank"], "results": results}
+        if verdict == "lose":
+            if drank:
+                break
+            drank = True
+            _paiwei_drink_potion(cfg, win, scale, target, state)
+    done += 1
+    if state is not None:
+        state.data["paiwei_today"] = {"date": today_key, "people": done}
+        state.save()
+    result = {"rank": target["rank"], "name": target.get("name"),
+              "blows": blows, "verdict": verdict, "potion": drank}
+    return {"status": "sent", "my_power": my_power, "rank": board["rank"],
+            "target": target["rank"], "results": [result]}
 
 
 def execute_spend(cfg, state, task, execute, reason=""):
@@ -9256,6 +9289,11 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                 if win_open_now:
                     tick_tasks = ([t for t in tick_tasks if t["name"] == pending_name]
                                   + [t for t in tick_tasks if t["name"] != pending_name])
+                # 空闲任务（task.idle_only，如排位挑战「其他任务都空闲时才做」）：
+                # 本 tick 先照常派发普通任务，只有一条普通任务都没执行、也没有后台
+                # 任务（世界boss/摘星/轮回）在跑时，才轮到空闲任务。
+                idle_tasks = []
+                busy_tick = False
                 for task in tick_tasks:
                     if _stopped():
                         break
@@ -9270,6 +9308,9 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                         continue
                     if not due and force_boss:
                         reason = "秘境赶路请求插一轮（绕过 interval 门禁）"
+                    if task.get("idle_only"):
+                        idle_tasks.append((task, reason))
+                        continue
                     # 世界boss 一轮（查询+回血+技能面板+4 个技能）要几分钟，
                     # 在独立线程里跑，主循环不被它堵住，其他任务照常按时执行。
                     # 发送层面由 act.SEND_LOCK 按「发指令+读回复」事务串行
@@ -9288,10 +9329,12 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                             daemon=True,
                             name="%s-bg" % task.get("routine"),
                         ).start()
+                        busy_tick = True
                         continue
                     # 单个任务自己抛异常不能带走整晚调度（2026-11-21 18:00 六界应援
                     # 曾让 run_loop 直接退出）。记台账跳过，下一 tick 再试；
                     # 截图/窗口级的致命错误仍由外层 except 终止并亮到状态区。
+                    busy_tick = True
                     try:
                         out = execute_task(cfg, state, task, execute, reason)
                     except Exception as exc:
@@ -9312,6 +9355,26 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                         # 绝不能 return 退出整个 run_loop —— 否则乱斗 19:06 散场会把
                         # 当晚 19:40 擂台报名、20:00 擂台进攻、世界boss、双修等全部带走
                         # （本次事故根因）。西行早用 skipped 绕过此坑（见 6064 注释）。
+                        record(cfg, "task_day_halt", task=task["name"], why=out.get("why"))
+                    state.fingerprint = None
+                # 普通任务都跑完了，才轮到空闲任务；本 tick 有任何普通任务执行或
+                # 后台任务在跑就不做（用户 2026-12-16：其他任务空闲时才做这个）。
+                for task, reason in idle_tasks:
+                    if _stopped() or busy_tick or _bg_inflight:
+                        break
+                    try:
+                        out = execute_task(cfg, state, task, execute, reason)
+                    except Exception as exc:
+                        traceback.print_exc()
+                        act.release_all()
+                        record(cfg, "task_error", task=task["name"],
+                               why="%s: %s" % (type(exc).__name__, exc))
+                        state.fingerprint = None
+                        continue
+                    _safe_print(json.dumps(out, ensure_ascii=False))
+                    record(cfg, "task_fire", task=task["name"],
+                           status=out.get("status"), why=out.get("why"))
+                    if out.get("status") == "halted":
                         record(cfg, "task_day_halt", task=task["name"], why=out.get("why"))
                     state.fingerprint = None
             except capture.WindowNotFound as exc:
