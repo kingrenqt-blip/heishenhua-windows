@@ -2004,15 +2004,24 @@ let _pollFails = 0;
 let _bootId = '';
 // 本机今日次数（.wxmacro/task_counter.jsonl）：10 秒一次
 let _cntAt = 0;
-// 已知计数的中文标签；表里按库里实际出现的 task 动态出列，未知名原样显示
-const CNT_LABEL = {daguai:'打怪', hehuan:'合欢魔主', worldboss_summon:'世界boss召唤',
-  zhaixing_exchange:'摘星兑换', luandou_a:'乱斗', xixing_nan:'西行闯劫难',
-  xiezu_a:'邪族', feisheng_signup:'飞升报名', feisheng_a:'飞升台',
-  jiuzhou_battle:'九州进攻'};
-const cntLabel = k => CNT_LABEL[k] || k;
+// 台账列名的中文标签：优先用任务配置里的 label（/api/tasks），
+// CNT_LABEL 只补历史/已改名的任务（旧版 hehuan、xixing_nan 等），最后才回退原名
+const CNT_LABEL = {daguai:'打怪', hehuan:'合欢魔主', hehuan_mozhu:'合欢魔主',
+  worldboss_summon:'世界boss召唤', zhaixing_exchange:'摘星兑换', luandou_a:'乱斗',
+  xixing_nan:'西行闯劫难', xiezu_a:'邪族进攻', feisheng_signup:'飞升台报名',
+  feisheng_a:'飞升台对打', jiuzhou_battle:'九州进攻/防守', letai_a:'擂台进攻',
+  zhaixing_tower:'摘星楼爬塔'};
+const cntLabel = k => {
+  const t = (TASKS || []).find(x => x && x.name === k);
+  return (t && t.label) || CNT_LABEL[k] || k;
+};
+// 表头列窄：去掉 label 里的括号补充（「西行收尾（22点领证道功德）」→「西行收尾」）
+const cntHead = k => cntLabel(k).replace(/[（(].*$/, '');
 async function loadCounters(force){
   if (!force && Date.now() - _cntAt < 10000) return;
   _cntAt = Date.now();
+  // 表头用任务配置的中文 label；TASKS 还没拉到时先补一次，避免闪一下拼音
+  if (!TASKS.length){ try{ await loadTasks(); }catch(e){ /* 下一轮再试 */ } }
   try{
     paintCounters(await (await fetch('/api/counters')).json());
   }catch(e){ /* 控制台重启时静默，下一轮再来 */ }
@@ -2037,7 +2046,7 @@ function paintCounters(d){
   // 已知任务按固定顺序在前，其余按库里出现顺序补充；列名用中文标签
   const ordered = Object.keys(CNT_LABEL).filter(k => keys.includes(k))
     .concat(keys.filter(k => !(k in CNT_LABEL)));
-  const head = '<tr><th>微信号</th>' + ordered.map(k => '<th class="nw">' + esc(cntLabel(k))
+  const head = '<tr><th>微信号</th>' + ordered.map(k => '<th class="nw">' + esc(cntHead(k))
     + '</th>').join('') + '<th class="nw">更新时间</th></tr>';
   const table = body.closest('table');
   if (table) { const thead = table.querySelector('thead'); if (thead) thead.innerHTML = head; }
@@ -2091,7 +2100,7 @@ function paintTaskNotes(d){
     const bad = ['refused','failed','halted'].includes(r.status) ? ' bad'
       : (r.status === 'sent' ? ' ok' : '');
     return '<tr><td class="nw dim">' + esc(ts) + '</td><td>' + esc(r.instance)
-      + '</td><td class="nw">' + esc(r.task) + '</td><td class="nw"><span class="value'
+      + '</td><td class="nw">' + esc(cntLabel(r.task)) + '</td><td class="nw"><span class="value'
       + bad + '">' + esc(st) + '</span></td><td class="dim">' + esc(r.why || '') + '</td></tr>';
   }).join('');
   if (note) note.textContent = '共 ' + rows.length + ' 条（每台最多显示最近 6 条）';
