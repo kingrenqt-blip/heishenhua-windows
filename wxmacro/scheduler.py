@@ -500,9 +500,14 @@ def normalize_faction_name(name):
 # predict：确定性打分（夺冠热度 + 久未夺冠轮转 + 上期 2/3 名），不看榜首。
 # auto   ：按台账近期胜率从策略池（follow/avoid/off/predict）择优，样本不足回退。
 # 控制台可即时切换（存 state.json 的 liujie_strategy），清空则回退 config.yaml。
-LIUJIE_STRATEGIES = ("follow", "avoid", "off", "predict", "auto", "adaptive")
-# auto 择优的候选池（不含 auto 自身）。
+LIUJIE_STRATEGIES = ("follow", "avoid", "off", "predict", "auto", "adaptive", "race")
+# auto / race 的参赛策略（不含外层调度策略自身）。
 LIUJIE_PICK_STRATEGIES = ("follow", "avoid", "off", "predict")
+LIUJIE_RACE_DEFAULT_POOL = ("predict", "follow", "off")
+LIUJIE_RACE_WINDOW = 20
+LIUJIE_RACE_MIN_SAMPLES = 6
+LIUJIE_RACE_DEFENSES = 3
+LIUJIE_RACE_AMOUNT = 1000000
 # 争霸返还倍率（用户 2026-11-24 统计「赢了多少金币」）：游戏指令说明原文
 # 「仅第 1 名阵营返还个人应援金币 ×5，其余名次无奖励」。config 可覆盖
 # （liujie.reward_multiplier），台账 result 事件同时记 refund 与实际倍率。
@@ -534,6 +539,8 @@ def _liujie_event_strategy(row, day_strategy):
     （兼容老台账没有策略字段）：
     follow_winner→follow，support_board_pick→off，peer_avoid→predict。"""
     bet = row.get("bet") or {}
+    if bet.get("race_peer_avoid"):
+        return None       # 对家改押只单独归档，不进入任何参赛策略胜率
     val = str(bet.get("effective") or bet.get("strategy")
               or row.get("strategy") or "").strip().lower()
     if val in LIUJIE_PICK_STRATEGIES:
@@ -610,6 +617,204 @@ def liujie_strategy_stats(cfg, state=None, window=None):
     for d in stats.values():
         d["rate"] = round(d["wins"] * 1.0 / d["n"], 3) if d["n"] else 0.0
     return stats
+
+
+def _liujie_race_samples(cfg):
+    """带真实金额的每策略结算样本；对家改押不污染参赛策略成绩。"""
+    rows = _read_liujie_events(cfg)
+    day_strategy = {}
+    for row in rows:
+        ev = row.get("event")
+        day = str(row.get("ts") or "")[:10]
+        if ev in ("follow_winner", "support_board_pick", "peer_avoid"):
+            strategy = _liujie_event_strategy(row, {})
+            if strategy and day:
+                day_strategy[day] = strategy
+
+    samples = []
+    seq = 0
+    mult = float((cfg.liujie or {}).get("reward_multiplier") or LIUJIE_REFUND_X)
+    for row in rows:
+        ev = row.get("event")
+        ts = str(row.get("ts") or "")
+        bet = row.get("bet") or {}
+        outcome = None
+        if ev == "result":
+            outcome = row.get("result")
+        elif ev == "round" and row.get("scored") not in ("win", "lose"):
+            bf, ff = bet.get("faction"), (row.get("first") or {}).get("faction")
+            if bf in FACTION_FULL and ff in FACTION_FULL:
+                outcome = "win" if bf == ff else "lose"
+        strategy = _liujie_event_strategy(row, day_strategy)
+        if (strategy not in LIUJIE_PICK_STRATEGIES or outcome not in ("win", "lose")
+                or bet.get("race_peer_avoid")):
+            continue
+        try:
+            amount = int(bet.get("amount") or row.get("amount") or 0)
+        except (TypeError, ValueError):
+            amount = 0
+        try:
+            refund = int(row.get("refund")) if row.get("refund") is not None else None
+        except (TypeError, ValueError):
+            refund = None
+        if refund is None:
+            refund = int(amount * mult) if outcome == "win" else 0
+        samples.append((ts, seq, strategy, {"outcome": outcome, "net": refund - amount}))
+        seq += 1
+    samples.sort(key=lambda x: (x[0], x[1]))
+    return samples
+
+
+def liujie_race_stats(cfg, state=None, window=None):
+    """每策略各自最近 20 场：真实胜率、平滑评分与场均净收益。"""
+    del state  # 成绩只认台账，避免页面预览或内存状态虚增样本
+    window = int(window or LIUJIE_RACE_WINDOW)
+    stats = {s: {"wins": 0, "losses": 0, "n": 0, "rate": 0.0,
+                 "score": 0.0, "net": 0, "avg_net": 0.0}
+             for s in LIUJIE_PICK_STRATEGIES}
+    samples = {s: [] for s in LIUJIE_PICK_STRATEGIES}
+    for _, _, strategy, detail in _liujie_race_samples(cfg):
+        samples[strategy].append(detail)
+    for strategy, rows in samples.items():
+        rows = rows[-window:]
+        item = stats[strategy]
+        for detail in rows:
+            item["wins" if detail["outcome"] == "win" else "losses"] += 1
+            item["net"] += int(detail["net"])
+        item["n"] = len(rows)
+        if item["n"]:
+            item["rate"] = round(item["wins"] / item["n"], 4)
+            item["avg_net"] = item["net"] / item["n"]
+        item["score"] = (item["wins"] + 1) / (item["n"] + 6)
+    return stats
+
+
+def liujie_race_pool(cfg):
+    raw = (cfg.liujie or {}).get("race_pool") or LIUJIE_RACE_DEFAULT_POOL
+    pool = []
+    for value in raw:
+        strategy = str(value).strip().lower()
+        if strategy in LIUJIE_PICK_STRATEGIES and strategy not in pool:
+            pool.append(strategy)
+    return pool or list(LIUJIE_RACE_DEFAULT_POOL)
+
+
+def _liujie_race_next(pool, champion, after=None):
+    if not pool:
+        return None
+    anchor = after if after in pool else champion
+    start = pool.index(anchor) + 1 if anchor in pool else 0
+    for offset in range(len(pool)):
+        candidate = pool[(start + offset) % len(pool)]
+        if candidate != champion:
+            return candidate
+    return None
+
+
+def _liujie_race_initial_champion(cfg, pool):
+    stats = liujie_race_stats(cfg)
+    eligible = [(s, stats[s]) for s in pool if stats[s]["n"] >= LIUJIE_RACE_MIN_SAMPLES]
+    if not eligible:
+        return "predict" if "predict" in pool else pool[0]
+    return max(eligible, key=lambda x: (
+        x[1]["score"], x[1]["avg_net"], x[1]["n"], -pool.index(x[0])))[0]
+
+
+def liujie_race_selection(cfg, state=None):
+    """当前场参赛策略；只读状态，真实结算后 settle_liujie_race 才推进。"""
+    pool = liujie_race_pool(cfg)
+    data = (getattr(state, "data", None) if state is not None else None) or {}
+    saved = data.get("liujie_race") or {}
+    champion = saved.get("champion")
+    if champion not in pool:
+        champion = _liujie_race_initial_champion(cfg, pool)
+        defenses = 0
+    else:
+        try:
+            defenses = max(0, min(LIUJIE_RACE_DEFENSES, int(saved.get("defenses") or 0)))
+        except (TypeError, ValueError):
+            defenses = 0
+    challenger = saved.get("next_challenger")
+    if challenger not in pool or challenger == champion:
+        challenger = _liujie_race_next(pool, champion)
+    challenging = defenses >= LIUJIE_RACE_DEFENSES and challenger is not None
+    return {
+        "pool": pool,
+        "champion": champion,
+        "next_challenger": challenger,
+        "defenses": defenses,
+        "role": "challenger" if challenging else "champion",
+        "strategy": challenger if challenging else champion,
+        "cycle_position": 4 if challenging else defenses + 1,
+    }
+
+
+def liujie_race_can_promote(stats, challenger, champion):
+    """至少 6 场，且平滑胜率、场均净收益都严格超过现任冠军。"""
+    challenger_stat = stats.get(challenger) or {}
+    champion_stat = stats.get(champion) or {}
+    return bool(
+        int(challenger_stat.get("n") or 0) >= LIUJIE_RACE_MIN_SAMPLES
+        and float(challenger_stat.get("score") or 0) > float(champion_stat.get("score") or 0)
+        and float(challenger_stat.get("avg_net") or 0) > float(champion_stat.get("avg_net") or 0)
+    )
+
+
+def settle_liujie_race(cfg, state, bet_info, outcome, now=None):
+    """按一笔带 round_id 的真实结算推进 3+1；重复榜单不会重复推进。"""
+    snapshot = bet_info.get("race") or {}
+    strategy = snapshot.get("strategy")
+    pool = liujie_race_pool(cfg)
+    if strategy not in pool or outcome not in ("win", "lose"):
+        return None
+    now_dt = now or datetime.now()
+    round_id = str(bet_info.get("round_id") or
+                   "%s#%s" % (bet_info.get("date") or now_dt.strftime("%Y-%m-%d"),
+                              bet_info.get("slot") or now_dt.strftime("%H:%M")))
+    data = getattr(state, "data", None)
+    if data is None:
+        return None
+    race = dict(data.get("liujie_race") or {})
+    if race.get("last_settled") == round_id:
+        return {"claimed": False, "promoted": False, "round_id": round_id,
+                "champion": race.get("champion")}
+
+    champion = snapshot.get("champion") if snapshot.get("champion") in pool else strategy
+    role = snapshot.get("role")
+    promoted = False
+    if role == "challenger" and strategy != champion:
+        stats = liujie_race_stats(cfg)
+        promoted = liujie_race_can_promote(stats, strategy, champion)
+        old_champion = champion
+        if promoted:
+            champion = strategy
+        defenses = 0
+        challenger = _liujie_race_next(pool, champion, after=strategy)
+    else:
+        old_champion = champion
+        defenses = min(LIUJIE_RACE_DEFENSES, int(snapshot.get("defenses") or 0) + 1)
+        challenger = snapshot.get("next_challenger")
+        if challenger not in pool or challenger == champion:
+            challenger = _liujie_race_next(pool, champion)
+
+    race.update({
+        "champion": champion,
+        "next_challenger": challenger,
+        "defenses": defenses,
+        "last_settled": round_id,
+        "last_result": {"round_id": round_id, "strategy": strategy,
+                        "outcome": outcome, "promoted": promoted},
+        "updated_at": now_dt.isoformat(timespec="seconds"),
+    })
+    data["liujie_race"] = race
+    state.save()
+    out = {"claimed": True, "promoted": promoted, "round_id": round_id,
+           "old_champion": old_champion, "champion": champion,
+           "next_challenger": challenger, "defenses": defenses}
+    record_liujie(cfg, event="race_settle",
+                  slot=bet_info.get("slot"), role=role, strategy=strategy,
+                  outcome=outcome, **out)
+    return out
 
 
 def liujie_auto_pick(cfg, state=None):
@@ -1139,6 +1344,8 @@ def liujie_effective_amount(cfg, state=None, strategy=None, regime=None):
     停在 100 万，和用户的金额规则冲突。predict_next_support 与 execute_task
     共用这一处口径。
     """
+    if strategy == "race":
+        return LIUJIE_RACE_AMOUNT
     return liujie_bet_amount(cfg, state)
 
 
@@ -1200,10 +1407,13 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
         last_winner = winners[0] if winners else None
     configured_strategy = liujie_strategy(cfg, state, resolve_auto=False)
     strategy = liujie_strategy(cfg, state)
-    # adaptive：按最近冠军序列判连庄/轮转，映射成 follow（连庄）或 avoid（轮转）
     regime = None
+    race = None
     effective = strategy
-    if strategy == "adaptive":
+    if strategy == "race":
+        race = liujie_race_selection(cfg, state)
+        effective = race["strategy"]
+    elif strategy == "adaptive":
         regime = liujie_regime(cfg, state=state, rounds=rows, limit=6)
         effective = regime["effective"]
     # 连输动态切换优先于冠军连庄/轮转判定；auto 用配置值判资格（解析后的具体
@@ -1280,7 +1490,13 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
     wins = sum(1 for r in rows if r.get("scored") == "win")
     losses = sum(1 for r in rows if r.get("scored") == "lose")
     bits = []
-    if loss_switch["active"]:
+    if race:
+        if race["role"] == "challenger":
+            bits.append("赛马第4场挑战：%s挑战%s" % (race["strategy"], race["champion"]))
+        else:
+            bits.append("赛马守擂第%d/3场：%s；下一挑战者%s" % (
+                race["cycle_position"], race["champion"], race["next_challenger"] or "无"))
+    elif loss_switch["active"]:
         bits.append(loss_switch["reason"])
     elif strategy == "adaptive":
         if regime["regime"] == "rotation":
@@ -1314,6 +1530,8 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
     return {
         "regime": regime["regime"] if regime else None,
         "effective_strategy": effective,
+        "race": race,
+        "race_stats": liujie_race_stats(cfg) if race else None,
         "faction": pick,
         "name": FACTION_FULL[pick],
         "amount": amount,
@@ -1370,7 +1588,7 @@ def liujie_support_command(cfg, state):
     amount = liujie_bet_amount(cfg, state)
     peer_set = peer_excluded(cfg)
 
-    if lj.get("use_prediction", True) is not False:
+    if strategy == "race" or lj.get("use_prediction", True) is not False:
         pred = predict_next_support(cfg, state, peer=peer_set)
         return pred["command"], pred["name"], pred["amount"]
     last = (state.data.get("liujie_last") or {}) if state is not None else {}
@@ -9308,6 +9526,11 @@ def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=Non
         "amount": bet.get("amount"),
         "strategy": bet.get("strategy"),
         "effective": bet.get("effective"),
+        "date": bet.get("date"),
+        "slot": bet.get("slot"),
+        "round_id": bet.get("round_id"),
+        "race": bet.get("race"),
+        "race_peer_avoid": bool(bet.get("race_peer_avoid")),
     }
     # 2026-11-25 用户改「每场榜单都判输赢、输了直接降 100 万」：
     # 09:50/11:50…21:50 每张榜与当天押的阵营比一次，赢升档/输清零，下一场立即生效。
@@ -9365,6 +9588,7 @@ def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=Non
                       multiplier=mult,
                       stake_low=bool(state.data.get("liujie_stake_low")),
                       stake_tier=liujie_stake_tier(state))
+        settle_liujie_race(cfg, state, bet_info, scored, now=now_dt)
     if first:
         record(cfg, "liujie_first", task=name, faction=first["faction"],
                name=first["name"], score=first["score"],
@@ -9491,7 +9715,8 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
         # 首场从榜单第 2~5 名随机挑，后续场剔除上一场六界榜单第一名再随机。
         # 读不出榜就回退到旧的确定性预测/兜底阵营，绝不让这一条查询卡住应援。
         support_ranked = []
-        if lj.get("use_support_board", True) is not False:
+        if (liujie_strategy(cfg, state, resolve_auto=False) != "race"
+                and lj.get("use_support_board", True) is not False):
             try:
                 sblob = _query_reply(cfg, win, scale, "六界应援",
                                      accept=lambda b: "应援" in b and ("亿" in b or "万" in b),
@@ -9530,7 +9755,16 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
         strategy = liujie_strategy(cfg, state)
         effective = strategy
         regime = None
-        if strategy == "adaptive":
+        race_info = None
+        race_bet = None
+        race_pred = None
+        race_peer_changed = False
+        slot = now.strftime("%H:%M")
+        round_id = day + "#" + slot
+        if strategy == "race":
+            race_info = liujie_race_selection(cfg, state)
+            effective = race_info["strategy"]
+        elif strategy == "adaptive":
             regime = liujie_regime(cfg, state=state)
             effective = regime["effective"]
         configured_strategy = liujie_strategy(cfg, state, resolve_auto=False)
@@ -9540,6 +9774,32 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
         # 只有 avoid 才需要榜首做「硬门禁」；follow 时 winner 留空（否则会拦下正确押注）
         winner = liujie_last_winner(state) if effective == "avoid" else None
         allow_append = st == "supported" and lj.get("skip_winner_on_append", True) is False
+
+        if race_info and st != "supported":
+            race_bet = dict(race_info)
+            race_bet.update({"round_id": round_id, "slot": slot})
+            race_pred = predict_next_support(cfg, state, peer=[])
+            base_faction = race_pred.get("faction")
+            race_peers = peer_excluded(cfg, now)
+            if base_faction in race_peers:
+                adjusted = predict_next_support(cfg, state, peer=race_peers)
+                if adjusted.get("faction") != base_faction:
+                    race_pred = adjusted
+                    race_peer_changed = True
+            text = race_pred["command"]
+            effective = race_pred.get("effective_strategy") or effective
+            board_picked = True
+            record_liujie(cfg, event="race_pick", task=name, command=text,
+                          faction=race_pred.get("faction"), strategy=effective,
+                          champion=race_info["champion"],
+                          next_challenger=race_info["next_challenger"],
+                          role=race_info["role"], defenses=race_info["defenses"],
+                          round_id=round_id, slot=slot)
+            if race_peer_changed:
+                record_liujie(cfg, event="race_peer_avoid", task=name,
+                              race_strategy=effective, from_faction=base_faction,
+                              faction=race_pred.get("faction"), peer=race_peers,
+                              command=text, round_id=round_id, slot=slot)
 
         if st == "supported":
             faction = parse_support_faction(blob)
@@ -9554,7 +9814,10 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                               blob=blob, command="应援%s#%d" % (
                                   FACTION_FULL.get(faction, faction),
                                   int(lj.get("append_amount") or 1000000)))
-            append_amount = int(lj.get("append_amount") or 1000000)
+            append_amount = (LIUJIE_RACE_AMOUNT if strategy == "race" else
+                             int(lj.get("append_amount") or 1000000))
+            if strategy == "race":
+                effective = "append"       # 追加没有重选选手，不算该策略的纯样本
             if over_budget(append_amount):
                 state.consume_slot(task)
                 record_liujie(cfg, event="append_skip", task=name, why="预算到顶",
@@ -9565,11 +9828,14 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
         elif st is None:
             # 2026-11-25 用户：读不出也照押兜底阵营，绝不漏场。先用预测定阵营；
             # 金额取当前档位（首押金额），后面按「未应援→首押」走正常发送。
-            pred = predict_next_support(cfg, state, peer=peer_excluded(cfg, now))
-            picked = pred.get("faction") or str(lj.get("faction") or "妖族")[:1]
-            effective = pred.get("effective_strategy") or effective
-            amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
-            text = "应援%s#%d" % (FACTION_FULL.get(picked, picked), amount)
+            if race_pred is None:
+                pred = predict_next_support(cfg, state, peer=peer_excluded(cfg, now))
+                picked = pred.get("faction") or str(lj.get("faction") or "妖族")[:1]
+                effective = pred.get("effective_strategy") or effective
+                amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
+                text = "应援%s#%d" % (FACTION_FULL.get(picked, picked), amount)
+            else:
+                picked = support_faction_of(text)
             board_picked = True   # 预测已排除榜首，跳过下面的榜首硬门禁
             record_liujie(cfg, event="support_fallback", task=name, faction=picked,
                           why="我的阵营回复读不出，按兜底阵营首押", blob=blob, command=text)
@@ -9582,7 +9848,9 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             # 改用预测打分里剔除对家后的第一名，不再从实时榜随机——两台分开押。
             peer_factions = peer_excluded(cfg, now)
             follow_name = liujie_last_winner(state, cfg) if effective == "follow" else None
-            if peer_factions:
+            if race_pred is not None:
+                pass                       # 已锁定参赛策略，实时榜/首场随机不得覆盖
+            elif peer_factions:
                 pred = predict_next_support(cfg, state, peer=peer_factions)
                 if pred.get("faction"):
                     text = pred["command"]
@@ -9740,20 +10008,34 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                 faction, amount = m.group(1), int(m.group(2))
                 day = now.strftime("%Y-%m-%d")
                 prev = state.data.get("liujie_bet") or {}
-                if prev.get("date") == day and prev.get("faction") == faction:
+                slot = now.strftime("%H:%M")
+                round_id = day + "#" + slot
+                current_strategy = locals().get("strategy")
+                current_effective = locals().get("effective")
+                race_snapshot = locals().get("race_bet")
+                peer_changed = bool(locals().get("race_peer_changed"))
+                if (current_strategy == "race" and prev.get("round_id") == round_id
+                        and prev.get("race")):
+                    race_snapshot = race_snapshot or prev.get("race")
+                    if current_effective == "append":
+                        current_effective = prev.get("effective")
+                    peer_changed = peer_changed or bool(prev.get("race_peer_avoid"))
+                if (prev.get("date") == day and prev.get("faction") == faction
+                        and (current_strategy != "race" or prev.get("round_id") == round_id)):
                     amount += int(prev.get("amount") or 0)
                 state.data["liujie_bet"] = {
                     "faction": faction,
                     "amount": amount,
                     "date": day,
+                    "slot": slot,
+                    "round_id": round_id,
                     "at": time.time(),
-                    # 2026-11-25：记录本场实际执行的策略，随 result 事件落台账，
-                    # 供 auto 按近期胜率择优统计（非应援任务时为 None）。
-                    "strategy": locals().get("strategy"),
-                    # 2026-11-27：adaptive 会解析成 follow/predict 再执行，只记
-                    # strategy 会让「adaptive」名下混两种实际打法，胜率统计失真。
-                    # 这里补记真正执行的策略，_liujie_event_strategy 优先用它。
-                    "effective": locals().get("effective"),
+                    # 记录外层配置与真正参赛策略，结算按 effective 归因。
+                    "strategy": current_strategy,
+                    "effective": current_effective,
+                    "race": race_snapshot,
+                    # 对家改押另记，不能算成参赛策略自己的真实样本。
+                    "race_peer_avoid": peer_changed,
                 }
                 day_bet = state.data.get("liujie_day_bet") or {}
                 if day_bet.get("date") != day:

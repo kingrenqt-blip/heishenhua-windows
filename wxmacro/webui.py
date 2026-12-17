@@ -195,6 +195,7 @@ def liujie_rounds_payload(cfg, limit=100):
         # 2026-11-25：多策略按近期胜率自动切换；auto 解析成实际策略展示
         "strategy": prediction.get("strategy") or scheduler.liujie_strategy(cfg, state),
         "strategy_choices": [
+            {"value": "race", "label": "实战赛马（3场守擂+1场挑战）"},
             {"value": "adaptive", "label": "轮转自适应（连庄跟随/日内主导）"},
             {"value": "auto", "label": "自动择优（按近期胜率）"},
             {"value": "follow", "label": "跟随上一场榜首"},
@@ -205,6 +206,8 @@ def liujie_rounds_payload(cfg, limit=100):
         "strategy_override": bool(state.data.get("liujie_strategy")),
         "strategy_config": scheduler.liujie_strategy(cfg, state, resolve_auto=False),
         "strategy_stats": scheduler.liujie_strategy_stats(cfg, state),
+        "race": prediction.get("race"),
+        "race_stats": prediction.get("race_stats"),
         "loss_streak": prediction.get("loss_streak") or 0,
         "loss_switch": prediction.get("loss_switch"),
         # 本机台账状态（2026-12-13 起不再有共享库）：榜单张数 + 争霸档位
@@ -1032,6 +1035,7 @@ function liujieHtml(){  return `<div class="cards">
    <h2>押注策略</h2>
    <div class="row" style="margin:6px 0">
     <select id="lj-strategy" onchange="saveLjStrategy(this)" style="min-width:220px">
+     <option value="race">实战赛马（3场守擂+1场挑战）</option>
      <option value="adaptive">轮转自适应（连庄跟随/日内主导/连输切换）</option>
      <option value="auto">自动择优（按近期胜率）</option>
      <option value="follow">跟随上一场榜首</option>
@@ -1042,7 +1046,9 @@ function liujieHtml(){  return `<div class="cards">
     <span class="kv dim" id="lj-strategy-hint" style="margin:0 0 0 8px">—</span>
    </div>
    <div class="kv dim" id="lj-strategy-stats" style="margin:4px 0">—</div>
-   <div class="kv dim">轮转自适应（2026-11-27 按 22 场回测改）：连庄期跟随榜首；轮转期按「今日夺冠次数」选（不再避开榜首——排除榜首 22 场只中 2 场，日内主导中 9 场）。连续输 4 场才切换策略，且只切到近期有正胜率的那格（池内不含「排除榜首」），赢一场自动恢复。自动择优：从 4 种策略里统计近期胜率（每策略满 2 场才参与）。固定策略（跟随/排除/不看/预测）是显式选择，连输不覆盖。改完下一场应援立即生效，存进 state.json 不写 config.yaml。</div>
+   <div class="kv ok" id="lj-race-progress" style="margin:4px 0">赛马未启用</div>
+   <div class="kv dim" id="lj-race-stats" style="margin:4px 0">—</div>
+   <div class="kv dim">轮转自适应（2026-11-27 按 22 场回测改）：连庄期跟随榜首；轮转期按「今日夺冠次数」选（不再避开榜首——排除榜首 22 场只中 2 场，日内主导中 9 场）。连续输 4 场才切换策略，且只切到近期有正胜率的那格（池内不含「排除榜首」），赢一场自动恢复。自动择优：从 4 种策略里统计近期胜率（每策略满 2 场才参与）。固定策略（跟随/排除/不看/预测）是显式选择，连输不覆盖。实战赛马独立手动启用：默认 predict/follow/off 参赛，冠军3场后轮换挑战者，满6场且双指标超过才换擂。改完下一场应援立即生效，存进 state.json 不写 config.yaml。</div>
   </div>
   <div class="panel" style="max-width:none">
    <h2>预测依据</h2>
@@ -1114,7 +1120,8 @@ async function fetchLiujie(){
     const sel = document.getElementById('lj-strategy');
     const cfgStrat = d.strategy_config || d.strategy || 'auto';
     if (sel && cfgStrat && document.activeElement !== sel) sel.value = cfgStrat;
-    const stratName = {auto:'自动择优', adaptive:'轮转自适应', follow:'跟随上一场榜首', avoid:'排除上一场榜首',
+    const stratName = {auto:'自动择优', adaptive:'轮转自适应', race:'实战赛马',
+                       follow:'跟随上一场榜首', avoid:'排除上一场榜首',
                        off:'不看榜首', predict:'确定性预测打分'};
     const lossTxt = (d.loss_streak || 0) >= 2 && d.loss_switch
         ? '（连输' + d.loss_streak + '场→切换' + (stratName[d.loss_switch] || d.loss_switch) + '）' : '';
@@ -1134,16 +1141,42 @@ async function fetchLiujie(){
              + (s.n ? '(' + Math.round(s.wins * 100 / s.n) + '%)' : '(无样本)');
     }).join(' · ');
     set('lj-strategy-stats', '近期胜率：' + rateTxt, 'kv dim');
-    let rule = d.strategy === 'follow' ? '跟随上一场榜首'
+    const race = d.race || {};
+    if (cfgStrat === 'race' && race.champion) {
+      const phase = race.role === 'challenger' ? '第4场挑战'
+                  : '守擂第' + race.cycle_position + '/3场';
+      set('lj-race-progress', '冠军：' + (stratName[race.champion] || race.champion)
+          + ' · 下一挑战者：' + (stratName[race.next_challenger] || race.next_challenger || '无')
+          + ' · 3+1进度：' + phase + ' · 统一100万', 'kv ok');
+      const rs = d.race_stats || {};
+      const raceTxt = (race.pool || []).map(k => {
+        const s = rs[k] || {n:0, wins:0, rate:0, score:0, avg_net:0};
+        const net = Math.round(s.avg_net || 0);
+        return (stratName[k] || k) + ' ' + s.n + '场/' + s.wins + '胜'
+             + ' · 胜率' + Math.round((s.rate || 0) * 100) + '%'
+             + ' · 平滑' + Math.round((s.score || 0) * 100) + '%'
+             + ' · 场均净' + (net > 0 ? '+' : '') + fmtMoney(net);
+      }).join('　');
+      set('lj-race-stats', '真实近20场：' + raceTxt, 'kv dim');
+    } else {
+      set('lj-race-progress', '赛马未启用（手动选择「实战赛马」后下一场生效）', 'kv dim');
+      set('lj-race-stats', '赛制：冠军连续3场，第4场由下一挑战者上场；挑战者满6场且平滑胜率、场均净收益同时超过冠军才换擂。', 'kv dim');
+    }
+    let rule = cfgStrat === 'race' ? '实战赛马：3场守擂+1场挑战'
+             : d.strategy === 'follow' ? '跟随上一场榜首'
              : d.strategy === 'avoid'
                ? (d.skip_winner_on_append ? '首场+追加都排除榜首' : '仅首场排除榜首')
              : d.strategy === 'predict' ? '确定性预测打分（不看榜首）'
              : '不看榜首';
-    rule += ' · ' + (d.use_prediction ? '预测直接决定下注' : '旧随机策略')
-          + ' · 三档 ' + fmtScore(d.bet_after_loss || 1000000) + ' / '
-          + fmtScore(d.bet_win_min || 5000000) + ' / ' + fmtScore(d.bet_default)
-          + '（赢升一档、输降一档，' + fmtScore(d.bet_default) + '封顶、'
-          + fmtScore(d.bet_after_loss || 1000000) + '保底）';
+    if (cfgStrat === 'race') {
+      rule += ' · 首押和追加统一100万 · 真实结算才推进 · 对家改押单独记录';
+    } else {
+      rule += ' · ' + (d.use_prediction ? '预测直接决定下注' : '旧随机策略')
+            + ' · 三档 ' + fmtScore(d.bet_after_loss || 1000000) + ' / '
+            + fmtScore(d.bet_win_min || 5000000) + ' / ' + fmtScore(d.bet_default)
+            + '（赢升一档、输降一档，' + fmtScore(d.bet_default) + '封顶、'
+            + fmtScore(d.bet_after_loss || 1000000) + '保底）';
+    }
     set('lj-rule', rule, 'kv dim');
     // 对家（VM）避开提示：两台 VM 各写一份台账，逐台展示 + 合并避开
     const pr = p.peer || {};
@@ -1676,7 +1709,8 @@ async function saveLjStrategy(el){
   try{
     const r = await post('/api/liujie/strategy', {strategy: want});
     if (r && r.ok === false){ toast(r.why || '保存失败'); return; }
-    const name = {auto:'自动择优（按近期胜率）', follow: '跟随上一场榜首',
+    const name = {auto:'自动择优（按近期胜率）', adaptive:'轮转自适应',
+                  race:'实战赛马（3场守擂+1场挑战）', follow: '跟随上一场榜首',
                   avoid: '排除上一场榜首', off: '不看榜首',
                   predict:'确定性预测打分'}[want] || r.strategy;
     toast('已生效：' + name + '（下一场应援开始按新策略选阵营）');
@@ -2817,7 +2851,7 @@ class Control:
         state = safety.State(self.cfg)
         val = str(strategy or "").strip().lower()
         if val and val not in scheduler.LIUJIE_STRATEGIES:
-            return {"ok": False, "why": "未知策略 %s（可选 auto / follow / avoid / off / predict）" % strategy}
+            return {"ok": False, "why": "未知策略 %s（可选 race / adaptive / auto / follow / avoid / off / predict）" % strategy}
         if val:
             state.data["liujie_strategy"] = val
         else:

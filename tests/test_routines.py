@@ -8123,6 +8123,196 @@ liujie:
         self.assertEqual(scheduler.liujie_strategy_stats(self.cfg)["predict"]["n"], 1)
 
 
+class TestLiujieRace(unittest.TestCase):
+    """实战赛马：3 场守擂 + 1 场挑战，按真实结算推进。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="liujie_race_")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + """
+liujie:
+  faction: 妖族
+  amount: 1000000
+  bet_after_loss: 1000000
+  bet_win_min: 5000000
+  bet_default: 10000000
+  append_amount: 1000000
+  use_prediction: false
+  use_support_board: true
+  strategy: race
+  race_pool: [predict, follow, "off"]
+  avoid_peer: false
+  daily_budget: 80000000
+tasks:
+  - {name: liujie_support, command: 兜底, liujie_action: support, at: ["08:00"], log_to: liujie}
+""")
+        self.cfg = Config.load(path)
+        self.state = safety.State(self.cfg)
+
+    @staticmethod
+    def _result(strategy, outcome, seq, amount=1000000):
+        return {"ts": "2026-11-25T08:%02d:00" % seq, "event": "result",
+                "result": outcome, "refund": amount * 5 if outcome == "win" else 0,
+                "bet": {"faction": "佛", "effective": strategy, "amount": amount}}
+
+    def _write_events(self, events):
+        with open(os.path.join(self.cfg.state_dir, "liujie.jsonl"), "w", encoding="utf-8") as fh:
+            for event in events:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def _settle_current(self, seq, outcome="lose"):
+        selected = scheduler.liujie_race_selection(self.cfg, self.state)
+        slot = "%02d:00" % (8 + seq * 2)
+        bet = {"faction": "佛", "amount": 1000000, "date": "2026-11-25",
+               "slot": slot, "round_id": "2026-11-25#" + slot,
+               "strategy": "race", "effective": selected["strategy"], "race": selected}
+        return scheduler.settle_liujie_race(
+            self.cfg, self.state, bet, outcome, now=datetime(2026, 11, 25, 9 + seq * 2, 50))
+
+    def test_samples_insufficient_predict_starts_and_amount_is_fixed(self):
+        selected = scheduler.liujie_race_selection(self.cfg, self.state)
+        self.assertEqual(selected["champion"], "predict")
+        self.assertEqual(selected["strategy"], "predict")
+        self.assertEqual(selected["next_challenger"], "follow")
+        predicted = scheduler.predict_next_support(self.cfg, self.state, peer=[])
+        self.assertEqual(predicted["strategy"], "race")
+        self.assertEqual(predicted["effective_strategy"], "predict")
+        self.assertEqual(predicted["amount"], 1000000)
+
+    def test_initial_champion_uses_smoothed_rate_and_real_net(self):
+        events = [self._result("predict", "lose", i) for i in range(6)]
+        events += [self._result("follow", "lose" if i == 0 else "win", i + 6)
+                   for i in range(6)]
+        self._write_events(events)
+        stats = scheduler.liujie_race_stats(self.cfg, self.state)
+        self.assertEqual(stats["follow"]["n"], 6)
+        self.assertAlmostEqual(stats["follow"]["score"], 6 / 12)
+        self.assertAlmostEqual(stats["follow"]["avg_net"], 19000000 / 6)
+        selected = scheduler.liujie_race_selection(self.cfg, self.state)
+        self.assertEqual(selected["champion"], "follow")
+        self.assertEqual(selected["next_challenger"], "off")
+
+    def test_each_strategy_uses_its_own_latest_twenty_samples(self):
+        self._write_events([self._result("follow", "win", 0)] + [
+            self._result("follow", "lose", i) for i in range(1, 21)])
+        stats = scheduler.liujie_race_stats(self.cfg, self.state)["follow"]
+        self.assertEqual((stats["n"], stats["wins"], stats["losses"]), (20, 0, 20))
+        self.assertAlmostEqual(stats["score"], 1 / 26)
+        self.assertEqual(stats["avg_net"], -1000000)
+
+    def test_three_defenses_then_challenge_and_restart_recovery(self):
+        for seq in range(3):
+            selected = scheduler.liujie_race_selection(self.cfg, self.state)
+            self.assertEqual(selected["strategy"], "predict")
+            self.assertEqual(selected["defenses"], seq)
+            self._settle_current(seq)
+            if seq == 1:
+                self.state = safety.State(self.cfg)
+        challenge = scheduler.liujie_race_selection(self.cfg, self.state)
+        self.assertEqual(challenge["role"], "challenger")
+        self.assertEqual(challenge["strategy"], "follow")
+        self.assertEqual(challenge["cycle_position"], 4)
+        stats = {
+            "predict": {"n": 6, "score": 0.40, "avg_net": 100},
+            "follow": {"n": 6, "score": 0.50, "avg_net": 200},
+        }
+        with mock.patch.object(scheduler, "liujie_race_stats", return_value=stats):
+            settled = self._settle_current(3, "win")
+        self.assertTrue(settled["promoted"])
+        after = scheduler.liujie_race_selection(self.cfg, safety.State(self.cfg))
+        self.assertEqual(after["champion"], "follow")
+        self.assertEqual(after["next_challenger"], "off")
+        self.assertEqual(after["defenses"], 0)
+
+    def test_challenger_must_pass_sample_rate_and_net_gates(self):
+        stats = {"follow": {"n": 6, "score": 0.5, "avg_net": 200},
+                 "predict": {"n": 6, "score": 0.4, "avg_net": 100}}
+        self.assertTrue(scheduler.liujie_race_can_promote(stats, "follow", "predict"))
+        self.assertFalse(scheduler.liujie_race_can_promote(stats, "predict", "follow"))
+        for key, value in (("n", 5), ("score", 0.4), ("avg_net", 100)):
+            changed = {k: dict(v) for k, v in stats.items()}
+            changed["follow"][key] = value
+            self.assertFalse(scheduler.liujie_race_can_promote(changed, "follow", "predict"), key)
+
+    def test_sixth_real_challenge_result_can_promote_immediately(self):
+        self.state.data["liujie_race"] = {"champion": "predict", "next_challenger": "follow",
+                                          "defenses": 3}
+        events = [self._result("predict", "lose", i) for i in range(6)]
+        events += [self._result("follow", "lose", i + 6) for i in range(5)]
+        self._write_events(events)
+        selected = scheduler.liujie_race_selection(self.cfg, self.state)
+        self.assertEqual(selected["role"], "challenger")
+        self.state.data["liujie_bet"] = {
+            "faction": "佛", "amount": 1000000, "date": "2026-11-25",
+            "slot": "14:00", "round_id": "2026-11-25#14:00",
+            "strategy": "race", "effective": "follow", "race": selected,
+        }
+        scheduler.archive_liujie_board(
+            self.cfg, self.state, {"name": "liujie_record", "command": "六界榜单"},
+            "本轮积分 佛教：12345678 神族：9999999", None,
+            now=datetime(2026, 11, 25, 15, 50), command="六界榜单")
+        stats = scheduler.liujie_race_stats(self.cfg, self.state)
+        self.assertEqual((stats["follow"]["n"], stats["follow"]["wins"]), (6, 1))
+        self.assertGreater(stats["follow"]["score"], stats["predict"]["score"])
+        self.assertGreater(stats["follow"]["avg_net"], stats["predict"]["avg_net"])
+        self.assertEqual(self.state.data["liujie_race"]["champion"], "follow")
+        self.assertTrue(self.state.data["liujie_race"]["last_result"]["promoted"])
+
+    def _execute(self, now, peer=None):
+        task = next(t for t in self.cfg.tasks if t["name"] == "liujie_support")
+        replies = {"我的阵营": "当前所属阵营:未应援本次累计应援金币:0"}
+        with mock.patch.object(scheduler, "prepare", return_value=(None, object(), 1.0)), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(safety, "verify_target", return_value={"title_text": "测试"}), \
+             mock.patch.object(scheduler.act, "type_into_composer", return_value={"verified": "ocr"}), \
+             mock.patch.object(scheduler.act, "confirm_sent", return_value={"ok": True}), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"), \
+             mock.patch.object(scheduler, "_query_reply",
+                               side_effect=lambda c, w, s, t, **kw: replies.get(t, "")), \
+             mock.patch.object(scheduler, "peer_excluded", return_value=list(peer or [])), \
+             mock.patch.object(scheduler.random, "choice",
+                               side_effect=AssertionError("赛马不得随机覆盖参赛策略")), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            out = scheduler.execute_task(self.cfg, self.state, task, execute=True, now=now)
+        with open(os.path.join(self.cfg.state_dir, "liujie.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh]
+        return out, rows
+
+    def test_execute_bypasses_support_board_and_first_round_random(self):
+        out, rows = self._execute(datetime(2026, 11, 25, 8, 0))
+        self.assertEqual(out["status"], "sent")
+        bet = self.state.data["liujie_bet"]
+        self.assertEqual(bet["amount"], 1000000)
+        self.assertEqual((bet["strategy"], bet["effective"]), ("race", "predict"))
+        self.assertEqual((bet["slot"], bet["round_id"]), ("08:00", "2026-11-25#08:00"))
+        events = {row["event"] for row in rows}
+        self.assertIn("race_pick", events)
+        self.assertNotIn("support_board_pick", events)
+        self.assertNotIn("support_first_random", events)
+
+    def test_peer_override_is_separate_and_not_counted_as_pure_sample(self):
+        self.state.data["liujie_race"] = {"champion": "follow", "next_challenger": "off",
+                                          "defenses": 0}
+        self.state.data["liujie_last_winner"] = {"faction": "佛", "name": "佛教"}
+        out, rows = self._execute(datetime(2026, 11, 25, 8, 0), peer=["佛"])
+        self.assertEqual(out["status"], "sent")
+        bet = self.state.data["liujie_bet"]
+        self.assertEqual(bet["effective"], "follow")
+        self.assertNotEqual(bet["faction"], "佛")
+        self.assertTrue(bet["race_peer_avoid"])
+        events = {row["event"] for row in rows}
+        self.assertIn("race_peer_avoid", events)
+        self.assertNotIn("peer_avoid", events)
+        scheduler.archive_liujie_board(
+            self.cfg, self.state, {"name": "liujie_record", "command": "六界榜单"},
+            "本轮积分 %s：12345678 神族：9999999" % scheduler.FACTION_FULL[bet["faction"]],
+            None, now=datetime(2026, 11, 25, 9, 50), command="六界榜单")
+        self.assertEqual(scheduler.liujie_race_stats(self.cfg, self.state)["follow"]["n"], 0)
+        self.assertEqual(scheduler.liujie_strategy_stats(self.cfg, self.state)["follow"]["n"], 0)
+
+
 class TestWindowsConfigZhengbaWatchOnly(unittest.TestCase):
     """windows/config.yaml 争霸策略。2026-11-29 用户放开：VM 也真发技能
     （不配 fire_on = 不设白名单），保留间隔与技能断言防误改。"""

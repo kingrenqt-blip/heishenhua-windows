@@ -252,8 +252,12 @@ liujie:
   # （按近期胜率择优，可能选中 follow），若 VM 也跟随/也 auto 到同一组，VM 押走的
   # 正好是 Mac 要押的那组，Mac 会被对家避开逻辑逼去次优。
   # 所以 VM 保持 avoid（排除榜首）主动让开，两台各押一组。需要时可在控制台切 auto。
-  # 可选策略：auto（按近期胜率择优）/ follow / avoid / off / predict。
+  # 可选策略：race / adaptive / auto / follow / avoid / off / predict。
+  # race 为独立实战赛马：冠军3场+挑战1场，近20场平滑评分=(胜+1)/(场次+6)，
+  # 挑战者满6场且评分、场均净收益同时超过冠军才换擂；统一100万，控制台手动启用。
   strategy: avoid
+  # 赛马参赛池与循环顺序；要让 avoid 参赛可加入 avoid。
+  race_pool: [predict, follow, "off"]
   # auto 择优参数（VM 默认不用；切到 auto 后生效）：
   # 从 liujie.jsonl 结算记录分别统计每种策略近 auto_window 场胜率，
   # 每策略至少 auto_min_samples 场才参与，不够回退 auto_fallback。
