@@ -1,4 +1,5 @@
 """定时把运行日志同步到独立私有 Git 仓库，不影响微信任务。"""
+import json
 import os
 import re
 import shutil
@@ -7,8 +8,10 @@ import threading
 import time
 from datetime import datetime
 
+from . import ledgerdb
+
 DEFAULT_INTERVAL_SEC = 1800
-CLONE_DIR = "log-upload"
+CLONE_DIR = ledgerdb.UPLOAD_DIR
 
 
 def _settings(cfg):
@@ -29,12 +32,51 @@ def safe_instance(value):
     return name or "unknown"
 
 
+def counter_snapshot(cfg, day=None):
+    """写一份「当日各任务最新次数」快照，随日志上传给别的机器/控制台看。
+
+    完整 task_counter.jsonl 有几千行、每行 updated_at 都不同，整份上传会把日志
+    仓库撑爆；这里只留当天每个 (instance, task) 的最后一行（十几行）。快照写不出
+    返回 None，上传照常进行（只少这一个文件）。
+    """
+    src = os.path.join(cfg.state_dir, ledgerdb.COUNTER_FILE)
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    rows = {}
+    if os.path.isfile(src):
+        try:
+            with open(src, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(item, dict) or item.get("day") != day:
+                        continue
+                    rows[(item.get("instance") or "", item.get("task") or "")] = item
+        except OSError:
+            return None
+    if not rows:
+        # 没有当天次数就不传空快照：控制台按 day 过滤，远端留着旧日快照也不会误显示
+        return None
+    dst = os.path.join(cfg.state_dir, ledgerdb.COUNTER_SNAPSHOT_FILE)
+    try:
+        with open(dst, "w", encoding="utf-8") as fh:
+            for item in rows.values():
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+    except OSError:
+        return None
+    return dst
+
+
 def source_files(cfg):
-    """只返回每日 JSONL 与 mission.log，其他状态、截图和配置一律不带入。
+    """只返回每日 JSONL、mission.log 与当日次数快照，其他状态、截图和配置一律不带入。
 
     每日 JSONL 进同名日期文件夹（20261216/20261216.jsonl），即「当天日志一个文件夹」；
-    mission.log 是累计追加的大文件，只在实例根目录保留最新一份（靠 git diff 增量），
-    不每天整份复制，避免仓库膨胀。
+    mission.log 与 task_counter_today.jsonl 只在实例根目录保留最新一份（靠 git diff
+    增量），不每天整份复制，避免仓库膨胀。
     """
     out = []
     log_dir = os.path.join(cfg.state_dir, "logs")
@@ -51,6 +93,9 @@ def source_files(cfg):
     mission = os.path.join(cfg.state_dir, "mission.log")
     if os.path.isfile(mission):
         out.append((mission, "mission.log"))
+    snap = counter_snapshot(cfg)
+    if snap:
+        out.append((snap, ledgerdb.COUNTER_SNAPSHOT_FILE))
     return out
 
 
@@ -90,6 +135,14 @@ def _git_env():
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+    # 机器没配置 git user.name/email 时，commit 之后的合并/变基会直接失败：
+    # 2026-12-17 好运气 VM 每轮都报「Committer identity unknown」，上传整天没成功。
+    # 这里统一用环境变量兜底（已配置的不覆盖）。
+    for key, val in (("GIT_AUTHOR_NAME", "wxmacro-log-uploader"),
+                     ("GIT_AUTHOR_EMAIL", "wxmacro-log-uploader@localhost"),
+                     ("GIT_COMMITTER_NAME", "wxmacro-log-uploader"),
+                     ("GIT_COMMITTER_EMAIL", "wxmacro-log-uploader@localhost")):
+        env.setdefault(key, val)
     return env
 
 

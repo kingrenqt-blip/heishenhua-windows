@@ -25,6 +25,8 @@ from datetime import datetime
 _LOCK = threading.RLock()
 
 COUNTER_FILE = "task_counter.jsonl"
+COUNTER_SNAPSHOT_FILE = "task_counter_today.jsonl"   # 随日志上传的当日次数快照（别的机器读）
+UPLOAD_DIR = "log-upload"                            # 日志上传仓库的本地克隆目录
 TASK_NOTE_FILE = "task_notes.jsonl"
 LIUJIE_STATE_FILE = "liujie_state.json"
 LIUJIE_BOARD_FILE = "liujie_board.json"
@@ -362,11 +364,46 @@ def set_counter(cfg, task, value, cap=None, day=None, instance=None, authoritati
     return ok
 
 
-def counters(cfg, day=None, task=None):
+def _uploaded_counter_rows(cfg, day=None, task=None):
+    """各机器随日志上传的当日次数快照（``log-upload/<微信号>/task_counter_today.jsonl``）。"""
+    root = os.path.join(_state_dir(cfg), UPLOAD_DIR)
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    rows = []
+    for name in names:
+        for item in _read_jsonl(os.path.join(root, name, COUNTER_SNAPSHOT_FILE)):
+            if day and item.get("day") != day:
+                continue
+            if task and item.get("task") != task:
+                continue
+            rows.append(item)
+    return rows
+
+
+def _merge_uploaded(local, uploaded):
+    """按 (instance, task) 合并本机与上传快照，updated_at 较新的胜出。"""
+    merged = {(r.get("instance") or "", r.get("task") or ""): dict(r) for r in local}
+    for item in uploaded:
+        key = (item.get("instance") or "", item.get("task") or "")
+        cur = merged.get(key)
+        if cur is None or str(item.get("updated_at") or "") > str(cur.get("updated_at") or ""):
+            merged[key] = dict(item)
+    return list(merged.values())
+
+
+def counters(cfg, day=None, task=None, with_upload=False):
     """读某天（默认今天）各实例的任务次数：
-    ``[{instance, task, value, cap, updated_at}]``。"""
+    ``[{instance, task, value, cap, updated_at}]``。
+
+    ``with_upload=True`` 时再把各机器随日志上传的当日快照并进来（控制台用）：
+    同一 (instance, task) 取 updated_at 更新的一行。
+    """
     day = day or datetime.now().strftime("%Y-%m-%d")
     rows = _counter_rows(cfg, day, task)
+    if with_upload:
+        rows = _merge_uploaded(rows, _uploaded_counter_rows(cfg, day, task))
     out = []
     for row in rows:
         cap = row.get("cap")

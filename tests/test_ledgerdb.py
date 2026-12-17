@@ -193,5 +193,42 @@ class TestStats(unittest.TestCase):
         self.assertEqual(info["counters"], 1)
 
 
+class TestCountersWithUpload(unittest.TestCase):
+    """控制台要能看到别台随日志上传的当日次数快照。"""
+
+    def setUp(self):
+        self.cfg = make_cfg()
+        self.day = "2000-01-01"
+
+    def _write_upload(self, instance, rows):
+        folder = os.path.join(self.cfg.state_dir, "log-upload", instance)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "task_counter_today.jsonl"), "w",
+                  encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def test_upload_rows_merged_only_when_requested(self):
+        ledgerdb.set_counter(self.cfg, "daguai", 8, cap=8, day=self.day, instance="龙霸天")
+        self._write_upload("sky", [
+            {"day": self.day, "instance": "sky", "task": "daguai", "value": 8,
+             "cap": 8, "updated_at": self.day + "T10:00:00"},
+            {"day": self.day, "instance": "sky", "task": "hehuan", "value": 5,
+             "cap": 5, "updated_at": self.day + "T10:00:01"},
+        ])
+        local = ledgerdb.counters(self.cfg, self.day)
+        self.assertEqual([r["instance"] for r in local], ["龙霸天"])
+        merged = ledgerdb.counters(self.cfg, self.day, with_upload=True)
+        got = {(r["instance"], r["task"]): (r["value"], r["cap"]) for r in merged}
+        self.assertEqual(got[("sky", "daguai")], (8, 8))
+        self.assertEqual(got[("sky", "hehuan")], (5, 5))
+        self.assertEqual(got[("龙霸天", "daguai")], (8, 8))
+
+    def test_upload_snapshot_other_day_ignored(self):
+        self._write_upload("sky", [{"day": "1999-12-31", "instance": "sky",
+                                    "task": "daguai", "value": 8, "cap": 8}])
+        self.assertEqual(ledgerdb.counters(self.cfg, self.day, with_upload=True), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

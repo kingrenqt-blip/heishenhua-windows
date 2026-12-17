@@ -113,18 +113,19 @@ def shared_db_status(cfg):
 
 
 def counters_payload(cfg, day=None):
-    """各微信号今日次数（本地 ``.wxmacro/task_counter.jsonl``）。
+    """各微信号今日次数（本机 ``.wxmacro/task_counter.jsonl`` + 各机上传的当日快照）。
 
-    2026-12-13 用户：不再共享数据，只读本机台账。每台按配置的微信号昵称
-    写行，这里按当天汇总成「微信号 × 任务」表。
+    2026-12-13 用户：不再共享数据，只读本机台账。每台按配置的微信号昵称写行；
+    别的机器把自己当天的次数快照随日志上传到 ``.wxmacro/log-upload/<微信号>/``，
+    这里一并合并显示（同一 微信号+任务 取更新时间新的一行）。
     """
     db = getattr(scheduler, "ledgerdb", None)
     day = day or datetime.now().strftime("%Y-%m-%d")
     if db is None:
         return {"day": day, "on": False, "why": "台账模块未加载", "rows": []}
-    rows = db.counters(cfg, day) or []
+    rows = db.counters(cfg, day, with_upload=True) or []
     return {"day": day, "on": True, "local": True,
-            "why": "" if rows else "本机还没有次数台账（任务跑一轮后会出现）",
+            "why": "" if rows else "还没有次数台账（本机任务跑一轮或别机上传后会出现）",
             "rows": rows}
 
 
@@ -2024,7 +2025,7 @@ function paintCounters(d){
   if (!rows.length){
     body.innerHTML = '<tr><td colspan="4" class="dim">今天还没有次数台账'
       + (d.on ? '' : '（' + esc(d.why || '台账未加载') + '）') + '</td></tr>';
-    if (note) note.textContent = '本机台账 .wxmacro/task_counter.jsonl';
+    if (note) note.textContent = '本机台账 + 各机上传快照（.wxmacro/log-upload）';
     return;
   }
   const by = {};
@@ -2050,7 +2051,7 @@ function paintCounters(d){
     const last = ats.length ? String(ats[ats.length - 1]).replace('T', ' ').slice(0, 19) : '—';
     return '<tr><td>' + esc(inst) + '</td>' + cells + '<td class="nw dim">' + esc(last) + '</td></tr>';
   }).join('');
-  if (note) note.textContent = '本机台账 .wxmacro/task_counter.jsonl';
+  if (note) note.textContent = '本机台账 + 各机上传快照（.wxmacro/log-upload）';
 }
 // 本机最近任务结论（.wxmacro/task_notes.jsonl）：跟次数表同频刷新
 let _tnAt = 0;

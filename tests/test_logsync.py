@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import yaml
@@ -72,6 +73,28 @@ class TestLogSources(unittest.TestCase):
         self.assertEqual(rel, ["20261205/20261205.jsonl", "mission.log"])
         for src, _ in out:
             self.assertTrue(os.path.isfile(src))
+
+    def test_counter_snapshot_only_today_latest(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        os.makedirs(self.cfg.state_dir, exist_ok=True)
+        path = os.path.join(self.cfg.state_dir, "task_counter.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"day": "2000-01-01", "instance": "ut",
+                                 "task": "hehuan", "value": 1, "cap": 5}) + "\n")
+            fh.write(json.dumps({"day": today, "instance": "ut",
+                                 "task": "daguai", "value": 3, "cap": 8}) + "\n")
+            fh.write(json.dumps({"day": today, "instance": "ut",
+                                 "task": "daguai", "value": 8, "cap": 8}) + "\n")
+        out = dict((rel, src) for src, rel in logsync.source_files(self.cfg))
+        self.assertIn("task_counter_today.jsonl", out)
+        with open(out["task_counter_today.jsonl"], encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual([(r["task"], r["value"]) for r in rows], [("daguai", 8)])
+
+    def test_git_env_has_identity_defaults(self):
+        env = logsync._git_env()
+        self.assertEqual(env["GIT_COMMITTER_EMAIL"], "wxmacro-log-uploader@localhost")
+        self.assertEqual(env["GIT_AUTHOR_NAME"], "wxmacro-log-uploader")
 
 
 @unittest.skipUnless(shutil.which("git"), "需要本机 git")
@@ -166,6 +189,31 @@ class TestGitSync(unittest.TestCase):
         self.assertIn("秘境日志", text)
         self.assertIn("新增一行", text)
         self.assertNotIn("截断", text)
+
+    def test_counter_snapshot_pushed_without_git_identity(self):
+        """机器没配 git 身份时也要能提交/合并（VM 现状），并带上当日次数快照。"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        with open(os.path.join(self.cfg.state_dir, "task_counter.jsonl"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(json.dumps({"day": today, "instance": "龙霸天", "task": "daguai",
+                                 "value": 8, "cap": 8,
+                                 "updated_at": today + "T10:00:00"}) + "\n")
+        env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+               "HOME": self.dir, "USERPROFILE": self.dir}
+        with mock.patch.dict(os.environ, env):
+            for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                        "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+                os.environ.pop(key, None)
+            out = logsync.sync_once(self.cfg, "龙霸天")
+        self.assertEqual(out["status"], "sent", out)
+        checkout = os.path.join(self.dir, "snap")
+        subprocess.run(["git", "clone", self.remote, checkout],
+                       check=True, capture_output=True)
+        with open(os.path.join(checkout, "龙霸天", "task_counter_today.jsonl"),
+                  encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual([(r["task"], r["value"], r["cap"]) for r in rows],
+                         [("daguai", 8, 8)])
 
     def test_bad_remote_and_disabled_config_do_not_raise(self):
         bad = make_cfg(os.path.join(self.dir, "bad"), os.path.join(self.dir, "missing.git"))
