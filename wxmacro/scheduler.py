@@ -590,16 +590,20 @@ def liujie_outcomes(cfg):
 
 
 def liujie_strategy_stats(cfg, state=None, window=None):
-    """统计各策略近 window 场胜负，供 auto 择优。
+    """每种策略分别统计近 window 场胜负，供 auto 择优。
 
     返回 {strategy: {wins, losses, n, rate}}，rate 为胜率 0~1。
     """
     lj = cfg.liujie or {}
     window = int(window or lj.get("auto_window") or 20)
     stats = {s: {"wins": 0, "losses": 0, "n": 0, "rate": 0.0} for s in LIUJIE_PICK_STRATEGIES}
-    for _, _, s, outcome in liujie_outcomes(cfg)[-window:]:
-        stats[s]["wins" if outcome == "win" else "losses"] += 1
-        stats[s]["n"] += 1
+    samples = {s: [] for s in LIUJIE_PICK_STRATEGIES}
+    for sample in liujie_outcomes(cfg):
+        samples[sample[2]].append(sample)
+    for s, rows in samples.items():
+        for _, _, _, outcome in rows[-window:]:
+            stats[s]["wins" if outcome == "win" else "losses"] += 1
+            stats[s]["n"] += 1
     for d in stats.values():
         d["rate"] = round(d["wins"] * 1.0 / d["n"], 3) if d["n"] else 0.0
     return stats
@@ -1246,12 +1250,12 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
     fallback = str(lj.get("faction") or "妖族")[:1]
     if fallback in scores:
         scores[fallback] += 0.1                         # 无历史时按配置兜底
-    if exclude in scores:
+    if last_winner in scores:
         if effective == "avoid":
-            scores[exclude] = -1e6                      # 显式选 avoid：仍硬排除榜首
-        else:
-            # 其余策略只轻微减分：冠军有惯性，硬排除等于系统性押非冠军（回测 9%）
-            scores[exclude] -= float(lj.get("avoid_penalty", 0.5) or 0)
+            scores[last_winner] = -1e6                  # 显式选 avoid：仍硬排除榜首
+        elif effective == "predict":
+            # predict 只轻微减分；follow/off 不额外调整榜首分数。
+            scores[last_winner] -= float(lj.get("avoid_penalty", 0.5) or 0)
     if effective == "follow" and last_winner in scores:
         scores[last_winner] += 5.0                      # 跟随榜首：稳定压过其它打分项
 
@@ -9225,6 +9229,7 @@ def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=Non
         "name": FACTION_FULL.get(bet.get("faction"), ""),
         "amount": bet.get("amount"),
         "strategy": bet.get("strategy"),
+        "effective": bet.get("effective"),
     }
     # 2026-11-25 用户改「每场榜单都判输赢、输了直接降 100 万」：
     # 09:50/11:50…21:50 每张榜与当天押的阵营比一次，赢升档/输清零，下一场立即生效。
@@ -9440,6 +9445,10 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
         if strategy == "adaptive":
             regime = liujie_regime(cfg, state=state)
             effective = regime["effective"]
+        configured_strategy = liujie_strategy(cfg, state, resolve_auto=False)
+        loss_switch = liujie_loss_switch(cfg, strategy=configured_strategy)
+        if loss_switch["active"]:
+            effective = loss_switch["effective"]
         # 只有 avoid 才需要榜首做「硬门禁」；follow 时 winner 留空（否则会拦下正确押注）
         winner = liujie_last_winner(state) if effective == "avoid" else None
         allow_append = st == "supported" and lj.get("skip_winner_on_append", True) is False
@@ -9451,6 +9460,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                 # 不可换阵」在 OCR 读不出时会把整场丢掉；这里退到确定性预测阵营。
                 pred = predict_next_support(cfg, state, peer=peer_excluded(cfg, now))
                 faction = pred.get("faction") or str(lj.get("faction") or "妖族")[:1]
+                effective = pred.get("effective_strategy") or effective
                 record_liujie(cfg, event="append_fallback", task=name,
                               faction=faction, why="已应援但阵营读不出，按兜底阵营追加",
                               blob=blob, command="应援%s#%d" % (
@@ -9469,6 +9479,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             # 金额取当前档位（首押金额），后面按「未应援→首押」走正常发送。
             pred = predict_next_support(cfg, state, peer=peer_excluded(cfg, now))
             picked = pred.get("faction") or str(lj.get("faction") or "妖族")[:1]
+            effective = pred.get("effective_strategy") or effective
             amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
             text = "应援%s#%d" % (FACTION_FULL.get(picked, picked), amount)
             board_picked = True   # 预测已排除榜首，跳过下面的榜首硬门禁
@@ -9487,6 +9498,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                 pred = predict_next_support(cfg, state, peer=peer_factions)
                 if pred.get("faction"):
                     text = pred["command"]
+                    effective = pred.get("effective_strategy") or effective
                     board_picked = True     # 预测已剔除对家+上场榜首，跳过下面的榜首硬门禁
                 record_liujie(cfg, event="peer_avoid", task=name, peer=peer_factions,
                               faction=pred.get("faction"), command=text,
@@ -9498,6 +9510,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                 pred = predict_next_support(cfg, state, peer=[])
                 if pred.get("faction"):
                     text = pred["command"]
+                    effective = pred.get("effective_strategy") or effective
                     board_picked = True
                 record_liujie(cfg, event="follow_winner", task=name,
                               winner=follow_name, faction=pred.get("faction"),
@@ -9509,6 +9522,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                 if picked:
                     amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
                     text = "应援%s#%d" % (FACTION_FULL[picked], amount)
+                    effective = "off"       # 实时榜随机选择按既有统计口径归入 off
                     board_picked = True
                     record_liujie(cfg, event="support_board_pick", task=name,
                                   faction=picked, command=text, first=is_first_today,
@@ -9522,6 +9536,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                 picked = random.choice(pool)
                 amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
                 text = "应援%s#%d" % (FACTION_FULL[picked], amount)
+                effective = "off"           # 首场纯随机同样按不做榜首调整统计
                 board_picked = True
                 record_liujie(cfg, event="support_first_random", task=name, faction=picked,
                               command=text, peer=peer_factions,

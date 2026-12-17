@@ -255,7 +255,7 @@ liujie:
   # 可选策略：auto（按近期胜率择优）/ follow / avoid / off / predict。
   strategy: avoid
   # auto 择优参数（VM 默认不用；切到 auto 后生效）：
-  # 从 liujie.jsonl 的 result 事件统计各策略近 auto_window 场胜率，
+  # 从 liujie.jsonl 结算记录分别统计每种策略近 auto_window 场胜率，
   # 每策略至少 auto_min_samples 场才参与，不够回退 auto_fallback。
   auto_pool: [follow, avoid, "off", predict]   # off 必须带引号，否则 YAML 解析成 False
   auto_window: 20
@@ -265,7 +265,7 @@ liujie:
   adaptive_window: 6
   adaptive_streak: 2
   # 2026-11-27 按 11-20~11-26 共 22 场回测定的两个新参数（与 Mac 一致）：
-  # day_weight = 当天每夺冠 1 次加的分；avoid_penalty = 非 avoid 策略里榜首减分。
+  # day_weight = 当天每夺冠 1 次加的分；avoid_penalty = predict 策略里榜首减分。
   # VM 固定 avoid 时这两项都不生效，仅切到 adaptive/predict 才用。
   day_weight: 2.0
   avoid_penalty: 0.5

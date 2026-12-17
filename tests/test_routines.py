@@ -7953,6 +7953,79 @@ class TestLevel10AndLuandouConfig(unittest.TestCase):
             self.assertEqual((m1 - m0) * 60 // int(t["interval_sec"]), 10)
 
 
+class TestLiujieStrategyOptimization(unittest.TestCase):
+    """争霸胜率优化：独立样本窗口、predict 软减分、真实策略结算。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="liujie_strategy_opt_")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        path = os.path.join(self.dir, "config.yaml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + """
+liujie:
+  faction: 妖族
+  amount: 1000000
+  bet_default: 1000000
+  strategy: auto
+  auto_pool: [follow, avoid, "off", predict]
+  auto_window: 2
+  auto_min_samples: 2
+  auto_fallback: follow
+  avoid_penalty: 0.5
+""")
+        self.cfg = Config.load(path)
+        self.state = safety.State(self.cfg)
+
+    @staticmethod
+    def _result(result, strategy):
+        return {"ts": "2026-11-25T21:00:00", "event": "result",
+                "result": result, "bet": {"faction": "佛", "strategy": strategy}}
+
+    def _write_events(self, events):
+        with open(os.path.join(self.cfg.state_dir, "liujie.jsonl"), "w", encoding="utf-8") as fh:
+            for event in events:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def test_auto_window_is_per_strategy(self):
+        self._write_events([
+            self._result("win", "follow"), self._result("win", "follow"),
+            self._result("win", "predict"), self._result("lose", "predict"),
+        ])
+        stats = scheduler.liujie_strategy_stats(self.cfg, self.state)
+        self.assertEqual((stats["follow"]["wins"], stats["follow"]["n"]), (2, 2))
+        self.assertEqual((stats["predict"]["wins"], stats["predict"]["n"]), (1, 2))
+        self.assertEqual(scheduler.liujie_strategy(self.cfg, self.state), "follow")
+
+    def test_predict_soft_penalty_leaves_off_unchanged(self):
+        rounds = [{"first": {"faction": "佛"}, "ranked": []}]
+        self.state.data["liujie_last_winner"] = {"faction": "佛", "name": "佛教"}
+        self.cfg.liujie["strategy"] = "predict"
+        predicted = scheduler.predict_next_support(self.cfg, self.state, rounds=rounds, peer=[])
+        scores = {row["name"]: row["score"] for row in predicted["scores"]}
+        self.assertEqual(scores["佛教"], 0.5)
+        self.assertIsNone(predicted["exclude"])
+
+        self.cfg.liujie["strategy"] = "off"
+        off = scheduler.predict_next_support(self.cfg, self.state, rounds=rounds, peer=[])
+        scores = {row["name"]: row["score"] for row in off["scores"]}
+        self.assertEqual(scores["佛教"], 1.0)
+
+    def test_result_preserves_effective_strategy(self):
+        self.state.data["liujie_bet"] = {
+            "faction": "佛", "amount": 1000000, "date": "2026-11-25",
+            "strategy": "adaptive", "effective": "predict",
+        }
+        task = {"name": "liujie_record", "command": "六界榜单"}
+        scheduler.archive_liujie_board(
+            self.cfg, self.state, task, "本轮积分 佛教：12345678 神族：9999999", None,
+            now=datetime(2026, 11, 25, 21, 50), command="六界榜单")
+        with open(os.path.join(self.cfg.state_dir, "liujie.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh]
+        result = next(row for row in rows if row.get("event") == "result")
+        self.assertEqual(result["bet"]["effective"], "predict")
+        self.assertEqual(scheduler.liujie_strategy_stats(self.cfg)["predict"]["n"], 1)
+
+
 class TestWindowsConfigZhengbaWatchOnly(unittest.TestCase):
     """windows/config.yaml 争霸策略。2026-11-29 用户放开：VM 也真发技能
     （不配 fire_on = 不设白名单），保留间隔与技能断言防误改。"""
