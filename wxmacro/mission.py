@@ -2731,21 +2731,26 @@ class Mission:
         b = self.send_wait("状态", accept=_accept_hp)
         return scheduler.parse_hp(b or "")
 
-    def _maybe_heal(self):
+    def _maybe_heal(self, hp_hint=None):
         """血量低于阈值先回血（用户 2026-11-20：「状态」查血量，「回血」回血）。
 
         回血有冷却：发过一次记 heal_cast（存 mission.json 跨战斗保留），冷却内
         不查也不重发；「状态」读不出血量就不回血，不影响战斗。
         2026-11-27：回血回执带「技能冷却：07:29:00」（墙钟到点），按它记冷却，
         别按本地固定 600 秒——游戏冷却更长时会被反复拒绝，短时又会白等。
+        2026-12-18：技能回复已带双方血量；低血时直接用回复里的我方气血回血，
+        不再插入「状态」查询，避免串回复或额外等待导致未及时回血。
         """
         raw = self.cfg.raw.get("mission") or {}
         heal_below = float(raw.get("heal_below_ratio", 0.5) or 0.5)
         heal_cd = int(raw.get("heal_cd_sec", 600) or 600)
         if time.time() < float(self.data.get("heal_cast") or 0):
             return
-        b = self.send_wait("状态", accept=_accept_hp)
-        hp = scheduler.parse_hp(b or "")
+        if hp_hint:
+            hp = hp_hint
+        else:
+            b = self.send_wait("状态", accept=_accept_hp)
+            hp = scheduler.parse_hp(b or "")
         if hp:
             self._hp_max = hp[1]       # 战斗回执只有当前气血时，用它判断是否低于 50%
         if not hp or hp[0] >= hp[1] * heal_below:
@@ -2870,7 +2875,7 @@ class Mission:
                 current, maximum = realm_hp
                 maximum = maximum or getattr(self, "_hp_max", 0)
                 if maximum and current < maximum * 0.5:
-                    self._maybe_heal()   # 低于一半先回血，再继续下一次出手
+                    self._maybe_heal((current, maximum))   # 直接按战斗回复回血，再发下一技能
             if has_win(b):
                 self.log("战斗胜利")
                 try:

@@ -1623,7 +1623,7 @@ class TestFightDeath(unittest.TestCase):
         m.send_wait = fake
         self.assertEqual(m.fight(), "won")
         first_hit = sent.index("秘境#a")
-        self.assertEqual(sent[first_hit + 1:first_hit + 3], ["状态", "回血"])
+        self.assertEqual(sent[first_hit + 1:first_hit + 3], ["回血", "秘境#q"])
         self.assertEqual(hits[0], 2)
 
     def test_dead_flag_blocks_skills_until_healed(self):
