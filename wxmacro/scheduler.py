@@ -4187,14 +4187,40 @@ def _hehuan_summon_succeeded(blob):
     return any(ocr.normalize(k) in text for k in _HEHUAN_SUMMON_OK_KEYS)
 
 
+def _hehuan_unschedulable_today(cfg, state, now_ts=None):
+    """合欢任务今天还会不会被派发：停用或触发次数已达 daily_max 就不会。
+
+    只有「不会再派发」时，残留的待打标记才允许当作失效（2026-12-17）。
+    """
+    task = next((t for t in cfg.tasks if t.get("name") == "hehuan_mozhu"), None)
+    if task is None:
+        return True
+    ov = (state.data.get("task_cfg") or {}).get("hehuan_mozhu") or {}
+    if ov.get("enabled", task.get("enabled", True)) is False:
+        return True
+    cap = int(task.get("daily_max") or 0)
+    return bool(cap) and state.task_sent_today("hehuan_mozhu", now_ts) >= cap
+
+
 def _dd_hehuan_done(cfg, state, now_ts=None):
-    """当天合欢魔主是否已做完：还有 boss 没打完就不算完（先打完再收尾双修）。"""
+    """当天合欢魔主是否已做完：还有 boss 没打完就不算完（先打完再收尾双修）。
+
+    2026-12-17：满额后残留的待打标记（最后一只 boss 的击杀回执被 OCR 读丢，
+    settle(False) 挂了 hehuan_boss_alive）在合欢任务今日已不再派发时永远清不掉，
+    副本会一直不收尾、切不回双修。此时按残留处理：清标记并认定已完成。
+    """
     today = time.strftime("%Y-%m-%d", time.localtime(now_ts or time.time()))
+    full = _hehuan_summons(state, today) >= _hehuan_cap(cfg)
     if (state.data.get("hehuan_boss_alive") or "") == today:
-        return False
+        if not (full and _hehuan_unschedulable_today(cfg, state, now_ts)):
+            return False
+        state.data.pop("hehuan_boss_alive", None)
+        state.save()
+        record(cfg, "hehuan_alive_stale", date=today,
+               why="召唤已满额且合欢任务今日不再派发，残留待打标记按失效处理")
     if (state.data.get("hehuan_halt") or "") == today:
         return True
-    return _hehuan_summons(state, today) >= _hehuan_cap(cfg)
+    return full
 
 
 def _dd_state(state, now_ts=None):
@@ -4264,6 +4290,39 @@ def _dd_busy_to_dungeon(cfg, win, scale, state, steps, now_ts, why):
             "steps": steps, "why": why}
 
 
+# 2026-12-17 用户（Windows 端）：打怪 8/8、合欢 5/5 都做完却整晚挂在副本里不切双修。
+# 根因：「状态」回执读不出（虚拟机 OCR 长期读不到）时旧逻辑一律跳过，收尾分支永远
+# 走不到；打怪/合欢又都因满额停发，三个任务一起空转。兜底：本号两项都完成 + 本地
+# 记录在副本 + 不在「双修被拒后 1h 挂机」闸门内时，直接发「结束副本」+「双修」。
+# 只发这两条、不碰「结束双修」，不会提前掐断双修；同一现场 10 分钟内不重复补发。
+DD_FALLBACK_RETRY_SEC = 600
+
+
+def _dd_unreadable_status_fallback(cfg, win, scale, state, now_ts, why):
+    dd = state.data.get("dual_dungeon") or {}
+    if dd.get("phase") != "dungeon":
+        return {"status": "skipped", "why": why}
+    if (dd.get("busy_dual_tried")
+            and now_ts - float(dd.get("started_at") or 0) < BUSY_DUNGEON_WAIT_SEC):
+        return {"status": "skipped",
+                "why": why + "；双修被拒后的副本挂机未满 1h，暂不收尾"}
+    if not (_dd_daguai_done(cfg, state, now_ts) and _dd_hehuan_done(cfg, state, now_ts)):
+        return {"status": "skipped", "why": why}
+    if now_ts - float(state.data.get("dd_fallback_at") or 0) < DD_FALLBACK_RETRY_SEC:
+        return {"status": "skipped",
+                "why": why + "；收尾指令 %d 秒内已补发过" % DD_FALLBACK_RETRY_SEC}
+    steps = [
+        _send_plain(cfg, win, scale, "结束副本"),
+        _send_plain(cfg, win, scale, "双修"),
+    ]
+    state.data["dd_fallback_at"] = now_ts
+    _dd_mark_waiting(state, now_ts)
+    record(cfg, "dd_status_fallback", why="状态读不出，按已完成的打怪/合欢收尾切双修")
+    return {"status": "sent", "phase": "waiting_dual", "steps": steps,
+            "why": "「状态」读不出，但打怪+合欢已做完且本地记录在副本；"
+                   "结束副本并发送双修，待游戏状态确认"}
+
+
 def _run_dual_dungeon(cfg, win, scale, state):
     """推进双修↔副本状态机：dungeon_loop 与 dungeon_close 两个 routine 共用。
 
@@ -4282,7 +4341,7 @@ def _run_dual_dungeon(cfg, win, scale, state):
                 "why": "刚切换过双修/副本，%d 秒内不重复执行" % DUNGEON_SWITCH_COOLDOWN_SEC}
     obs, err = _dd_observe(cfg, win, scale)
     if obs is None:
-        return {"status": "skipped", "why": err}
+        return _dd_unreadable_status_fallback(cfg, win, scale, state, now_ts, err)
 
     mode = obs["mode"]
     d_done = _dd_daguai_done(cfg, state, now_ts)

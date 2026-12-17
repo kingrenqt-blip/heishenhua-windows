@@ -1491,13 +1491,18 @@ class TestRoutines(unittest.TestCase):
         self.assertFalse(self.state.data["dual_dungeon"]["waiting_dual"])
         self.assertEqual(self.state.data["dual_dungeon"]["phase"], "dual")
 
-    def test_waiting_unreadable_status_sends_nothing(self):
+    def test_waiting_unreadable_status_resends_finish(self):
+        # 2026-12-17：状态读不出时不再空等——本号打怪+合欢已满且本地记录在副本，
+        # 按「等待双修只补发必要的结束副本/双修」补发一次（10 分钟内不重复）。
         self._seed_dd("dungeon", 3600, daguai_today=8, hehuan_today=5)
         scheduler._dd_mark_waiting(self.state)
         out, sent = self._run("dungeon_close", query_replies=("",))
-        self.assertEqual(out["status"], "skipped")
-        self.assertEqual(sent, [])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束副本", "双修"])
         self.assertTrue(self.state.data["dual_dungeon"]["waiting_dual"])
+        out2, sent2 = self._run("dungeon_close", query_replies=("",))
+        self.assertEqual(out2["status"], "skipped")
+        self.assertEqual(sent2, [])
 
     def test_initial_full_dungeon_waits_for_dual_confirmation(self):
         self._seed_dd("dungeon", 3600, daguai_today=8, hehuan_today=5)
@@ -7960,6 +7965,109 @@ class TestMissionBusyGate(unittest.TestCase):
     def test_idle_without_log(self):
         with tempfile.TemporaryDirectory() as td:
             self.assertFalse(scheduler._mission_recent_busy(self._cfg(td)))
+
+
+class TestDualFinishFallback(unittest.TestCase):
+    """2026-12-17 用户（Windows 端）：打怪 8/8、合欢 5/5 做完却不切双修。
+
+    两个卡死点：①「状态」回执读不出就整轮跳过，收尾分支永远走不到；
+    ②满额后残留的 hehuan_boss_alive 让 _dd_hehuan_done 永远 False。这里锁住兜底。
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="dual_fallback_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _seed(self, phase="dungeon", elapsed=600, daguai=8, hehuan=5,
+              hehuan_fired=0, boss_alive=False):
+        now = time.time()
+        self.state.data["dual_dungeon"] = {"phase": phase,
+                                           "started_at": now - elapsed,
+                                           "changed_at": 0}
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        daily = self.state.data.setdefault("daily_tasks", {})
+        daily.setdefault("daguai", {})[day] = daguai
+        daily.setdefault("hehuan_mozhu", {})[day] = hehuan_fired
+        self.state.data["hehuan_day"] = {"date": day, "summons": hehuan}
+        if boss_alive:
+            self.state.data["hehuan_boss_alive"] = day
+        self.state.save()
+
+    def _run(self, query_replies=()):
+        task = next(t for t in self.cfg.tasks if t["name"] == "dungeon_close")
+        sent = []
+
+        def fake_send(cfg, win, scale, text, wait=1.5):
+            sent.append(text)
+            return {"command": text, "ok": True, "verified": "ocr"}
+
+        replies = iter(query_replies)
+
+        def fake_query(cfg, win, scale, text, accept, timeout=30,
+                       changed=True, attempts=2, **kw):
+            try:
+                return next(replies)
+            except StopIteration:
+                return ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch("wxmacro.scheduler.safety.verify_target",
+                        return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+             mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+             mock.patch.object(scheduler, "_send_plain", side_effect=fake_send), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_peek_reply", return_value=""), \
+             mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_burst_send", return_value=[]), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True)
+        return out, sent
+
+    def test_status_unreadable_finishes_when_tasks_done(self):
+        # 「状态」读不出 + 打怪/合欢都做完 + 本地记录在副本 → 仍要结束副本切双修
+        self._seed()
+        out, sent = self._run(query_replies=("",))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["结束副本", "双修"])
+        self.assertTrue(self.state.data["dual_dungeon"]["waiting_dual"])
+        self.assertIn("状态", out["why"])
+
+    def test_status_unreadable_skips_when_tasks_left(self):
+        self._seed(daguai=6)
+        out, sent = self._run(query_replies=("",))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+
+    def test_status_unreadable_fallback_throttled(self):
+        self._seed()
+        self._run(query_replies=("",))
+        out, sent = self._run(query_replies=("",))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
+        self.assertIn("已补发过", out["why"])
+
+    def test_stale_alive_flag_cleared_when_hehuan_exhausted(self):
+        # 满额后残留的待打标记 + 合欢任务今日已到达触发上限 → 标记失效，副本正常收尾
+        self._seed(hehuan_fired=5, boss_alive=True)
+        self.assertTrue(scheduler._dd_hehuan_done(self.cfg, self.state))
+        self.assertNotIn("hehuan_boss_alive", self.state.data)
+        out, sent = self._run(query_replies=(STATUS_DUNGEON_SHORT,))
+        self.assertEqual(sent, ["结束副本", "双修"])
+
+    def test_stale_alive_flag_still_blocks_when_hehuan_can_run(self):
+        # 合欢任务今天还会被派发（触发次数没用完）→ 仍要先把 boss 打掉
+        self._seed(hehuan_fired=2, boss_alive=True)
+        self.assertFalse(scheduler._dd_hehuan_done(self.cfg, self.state))
+        out, sent = self._run(query_replies=(STATUS_DUNGEON_SHORT,))
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(sent, [])
 
 
 if __name__ == "__main__":
