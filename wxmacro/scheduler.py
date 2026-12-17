@@ -1943,6 +1943,10 @@ def classify_paiwei_reply(blob):
     """
     if not blob:
         return "unknown"
+    if "不能挑战自己" in blob:
+        # 用户 2026-12-17：这条说明上一轮其实打成功了（该名次已是我们自己），
+        # 由 _run_paiwei 记成功、重取榜单后按新名次-20 继续。
+        return "self"
     if any(k in blob for k in ("未分胜负", "胜负未分", "难分", "僵持", "可更换", "继续挑战")):
         return "undecided"
     if any(k in blob for k in ("阵亡", "你被", "落败", "败北", "挑战失败")):
@@ -4943,24 +4947,81 @@ def _garden_seed_short(blob, cfg=None):
     return any(kw and kw in blob for kw in extra)
 
 
-def _garden_buy_seed(cfg, win, scale, plant, tier, qty, executed, steps):
-    """回执提示缺种子 → 发「购买灵植#阶#序号#数量」补货（用户 2026-11-29）。
+def _garden_bag_seed_count(blob, plant):
+    """「背包#植物」回执 → 该种子持有数；读不出返回 None（不猜）。
 
-    序号从 GARDEN_PLANT_SEQ 映射（默认聚灵草=1），数量取 garden.seed_qty
-    （默认 6）。买入后不重发种植——下一轮查园见空地/成熟会再走补种链路，
-    避免同轮连发多条。买种子是「自动花金币」动作，仅在明确缺种子回执时触发。
+    2026-12-17 用户：购买种子前先发「背包#种子名称」查看有没有，再决定买多少。
+    兼容回执格式（参考背包阵灵/驯灵符/摘星令）：
+      [N]聚灵草种子(25) / 聚灵草种子×8 / 聚灵草种子 x8 / 聚灵草种子(8)
+      没有/暂无/未找到/背包为空 + 植物名 = 0
+      没有「种子」后缀时直接匹配植物名（防游戏只写「聚灵草(8)」）。
+    """
+    if not blob:
+        return None
+    s = ocr.normalize(blob)
+    if not s:
+        return None
+    seed_name = "%s种子" % plant
+    if any(k in s for k in ("没有", "暂无", "未找到", "背包为空", "无物品")) \
+            and (plant in s or seed_name in s):
+        return 0
+    for name in (seed_name, plant):
+        m = re.search(re.escape(name) + r"[】\]\s]*[(（x×*]\s*(\d{1,4})", s)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _garden_buy_seed(cfg, win, scale, plant, tier, qty, executed, steps):
+    """回执提示缺种子 → 先查背包再补货（用户 2026-11-29 / 2026-12-17）。
+
+    流程（2026-12-17 用户：购买种子前先发「背包#种子名称」查看有没有再购买）：
+    1. 发「背包#植物」读持有数，记录到 steps.bag_seed；
+    2. 持有数 ≥ qty（够这一次补种）→ 跳过购买，直接补一键种植；
+       持有数不足 / 读不出 → 按原逻辑发「购买灵植#阶#序号#数量」买 qty 颗；
+    3. 购买成功（或跳过购买）后立刻补发「一键种植#灵植#阶」，本轮就种上。
+    序号从 GARDEN_PLANT_SEQ 映射（默认聚灵草=1）。买种子是「自动花金币」动作，
+    仅在明确缺种子回执 + 背包确实不够时触发。
     """
     seq = GARDEN_PLANT_SEQ.get(str(plant), 1)
-    cmd = "购买灵植#%d#%d#%d" % (tier, seq, qty)
-    if cmd in executed:
-        return
-    executed.add(cmd)
-    r = _send_plain(cfg, win, scale, cmd, wait=2.0)
-    steps.append({"step": "seed_buy", "cmd": cmd, "ok": bool(r.get("ok"))})
-    if r.get("ok"):
+
+    # 1) 先查背包种子持有数（2026-12-17 用户）
+    bag_cmd = "背包#%s" % plant
+    bag_blob = _query_reply(
+        cfg, win, scale, bag_cmd,
+        accept=lambda b: (plant in b or "背包" in b or "没有" in b
+                          or "暂无" in b or "未找到" in b),
+        timeout=12, changed=False)
+    have = _garden_bag_seed_count(bag_blob, plant)
+    steps.append({"step": "bag_seed", "cmd": bag_cmd, "have": have,
+                  "reply": (bag_blob or "读不出")[:120]})
+
+    # 2) 背包够就跳过购买，不够/读不出才买
+    if have is not None and have >= qty:
+        steps.append({"step": "seed_buy",
+                      "skipped": "背包已有%d颗>=%d，不再购买" % (have, qty)})
+    else:
+        cmd = "购买灵植#%d#%d#%d" % (tier, seq, qty)
+        if cmd in executed:
+            return
+        executed.add(cmd)
+        r = _send_plain(cfg, win, scale, cmd, wait=2.0)
+        steps.append({"step": "seed_buy", "cmd": cmd, "ok": bool(r.get("ok"))})
+        if not r.get("ok"):
+            return
         # 灵植种子价格不固定，gold 记 None（统计不并入合计）。
         record_ledger(cfg, "goldshop", event="buy", item=plant, qty=qty,
                       gold=None, cmd=cmd)
+
+    # 3) 买完/已有 → 立刻补发「一键种植#灵植#阶」（与 replant_cmd 同格式）。
+    #    原 replant_cmd 已在 executed 里（缺种子那次），这里绕过 executed 直接
+    #    重发，步骤名 replant_after_buy 便于日志区分。
+    replant = "一键种植#%s#%d" % (plant, tier)
+    rr = _query_reply(cfg, win, scale, replant,
+                      accept=_garden_plant_accept,
+                      timeout=15, changed=False)
+    steps.append({"step": "replant_after_buy", "cmd": replant,
+                  "reply": (rr or "读不出")[:120]})
 
 
 def _run_garden(cfg, win, scale, state=None, task=None):
@@ -7546,10 +7607,15 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     if daily.get("today_floor"):
         data["today_floor"] = daily["today_floor"]
         state.save()
+    if daily.get("blocked_next"):
+        # 2026-12-17 用户确认：「今日挑战已结束（曾阵亡/退出），不可进下一层或
+        # 从第 1 层重开」= 今日摘星已做完，直接收工，不再回血补打。
+        # 必须排在 died 分支之前：该面板同时含「曾阵亡」（died=True），
+        # 旧顺序会被 died 劫走去回血补打，永远走不到收工。
+        return finish("「%s」显示今日挑战已结束（曾阵亡/退出），不可进下一层" % progress_cmd)
     if daily.get("died"):
-        # 2026-12-06 实测：阵亡后 Boss 仍有残血，游戏明确允许「回血」后用
-        # 「摘星#技能」继续本层挑战并领奖；禁止的是进入下一层/从第 1 层重开。
-        # 直接进入本层补打，不查令、不重进，也不能在这里 finish 锁死当天。
+        # 纯阵亡、但面板没说「已结束」时才补打本层（2026-12-06 实测：
+        # 阵亡后 Boss 仍有残血，允许「回血」后「摘星#技能」继续本层并领奖）。
         cur = daily.get("current_floor") or daily.get("today_floor") or data.get("floor")
         if cur:
             data["floor"] = cur
@@ -7566,8 +7632,6 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
                     "why": "第 %s 层阵亡补打前回血未确认，本轮停手（不锁当天，下轮继续）"
                            % (data.get("floor") or "?")}
         time.sleep(step_wait)
-    elif daily.get("blocked_next"):
-        return finish("「%s」显示今日挑战已结束（曾退出），不可进下一层" % progress_cmd)
 
     # 2) 第二条查「背包 摘星」：包里有摘星令才能做（用户 2026-11-26/27）。
     #    用户强调过三次，令是门槛；没令直接兑换或跳过。阵亡补打已在层内，不查令。
@@ -8926,6 +8990,32 @@ def _run_paiwei(cfg, win, scale, state):
             timeout=blow_timeout)
         blows += 1
         verdict = classify_paiwei_reply(reply)
+        if "不能挑战自己" in (reply or ""):
+            # 用户 2026-12-17：回「❌ 不能挑战自己」说明上一轮其实打成功了——这个名次
+            # 已经是我们自己。记名次、清零退档，重新发「排位」取榜，再按新名次-20 打。
+            our_rank = int(target["rank"])
+            if state is not None:
+                state.data["paiwei_rank"] = {"date": today_key, "rank": our_rank}
+                state.data["paiwei_offset"] = 0
+                state.save()
+                record_ledger(cfg, "paiwei", event="already_own_rank", rank=our_rank)
+            fresh = _visible_paiwei_panel(cfg, win)
+            if not fresh:
+                fresh = _query_reply(cfg, win, scale, "排位", accept=lambda b: True,
+                                     timeout=8, changed=False, attempts=1)
+            fresh_rank = int(parse_paiwei(fresh).get("rank") or 0) if fresh else 0
+            fresh_rank = fresh_rank or our_rank
+            if state is not None:
+                state.data["paiwei_rank"] = {"date": today_key, "rank": fresh_rank}
+            verdict = "win"
+            better = fresh_rank - 20 + max(0, offset)
+            better = max(1, min(better, fresh_rank - 1)) if fresh_rank > 1 else 0
+            if better and better != target["rank"]:
+                target = {"rank": better}
+                if state is not None:
+                    record_ledger(cfg, "paiwei", event="retarget", rank=better)
+                continue
+            break
         if state is not None:
             record_ledger(cfg, "paiwei", event="blow", target_rank=target["rank"],
                           target_name=target.get("name"), blow=i + 1, verdict=verdict,

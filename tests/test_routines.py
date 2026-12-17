@@ -138,6 +138,9 @@ PAIWEI_CHALLENGE_BLOB = (
 )
 
 # 2026-12-16 用户贴的真实排位战斗回执（输：第3刀被反击致死）
+# 2026-12-17 用户贴的真实回执：说明上一轮其实打成功了（该名次已是我们自己）
+PAIWEI_SELF_BLOB = "@龙霸天 ❌ 不能挑战自己"
+
 PAIWEI_BATTLE_LOSE_BLOB = (
     "@龙霸天 ======战斗详情====== 『龙霸』🆚『屿🏝』 "
     "⚔『龙霸』对『屿🏝』发起了一招【伏魔掌】未命中目标（目标闪避）造成伤害[0] "
@@ -3084,11 +3087,19 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
 
 
 class TestZhaixingDeathGuard(unittest.TestCase):
-    """阵亡只禁止续层：先回血补完当前层并领奖，才当日收工；主动退出仍直接收工。"""
+    """2026-12-17 用户确认：「今日挑战已结束（曾阵亡/退出）」面板 = 今日已做完，
+    直接收工；只有「纯阵亡、面板没说已结束」才先回血补完当前层并领奖后收工。
+    主动退出（已结束）同样直接收工。
+    """
 
+    # 纯阵亡、未结束：可回血补打本层（2026-12-06 实测场景）
     DEATH_BLOB = ("@龙霸天今日挑战层数:8/50历史最高通关:第8层今日可扫最高:第7层"
-                  "当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开"
+                  "当前进度:第8层(曾阵亡),回血后可继续本层挑战"
                   "轮回石额度:0/2(每层消耗10)")
+    # 已结束+曾阵亡（2026-12-17 用户贴的真实面板）：直接收工，不补打
+    ENDED_DEATH_BLOB = ("@龙霸天今日挑战层数:8/50历史最高通关:第8层今日可扫最高:第7层"
+                        "当前进度:今日挑战已结束(曾阵亡/退出),不可进下一层或从第1层重开"
+                        "轮回石额度:0/2(每层消耗10)")
     ALIVE_BATTLE_BLOB = ("@龙霸天今日挑战层数:9/50历史最高通关:第9层"
                          "当前进度:第9层(战斗中)轮回石额度:0/0(每层消耗10)")
     DEATH_REPORT = (
@@ -3152,6 +3163,19 @@ class TestZhaixingDeathGuard(unittest.TestCase):
             out = scheduler._run_zhaixing_tower(
                 self.cfg, object(), 1.0, self.state, self.task)
         return out, burst, queries
+
+    def test_daily_ended_panel_finishes_without_resume(self):
+        # 2026-12-17 用户：「今日挑战已结束（曾阵亡/退出）」= 摘星做完了。
+        # 该面板同时含「曾阵亡」（died=True），必须优先收工，不回血不补打。
+        out, burst, queries = self._run(self.ENDED_DEATH_BLOB)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("已结束", out["why"])
+        self.assertEqual(queries, ["今日摘星"])  # 只查面板，不发回血/药水
+        burst.assert_not_called()                # 更不发摘星技能
+        zt = self.state.data["zhaixing_tower"]
+        self.assertEqual(zt["done_day"], time.strftime("%Y-%m-%d"))
+        self.assertEqual(self.state.data["task_halt"].get("zhaixing_tower"),
+                         time.strftime("%Y-%m-%d"))
 
     def test_daily_death_resumes_current_floor_without_reenter(self):
         out, burst, queries = self._run(self.DEATH_BLOB, [self.CLEAR_BLOB])
@@ -3383,12 +3407,13 @@ class TestZhaixingTokenGate(unittest.TestCase):
         q.assert_not_called()
 
     def test_daily_death_resumes_before_bag_query(self):
-        # 真实回执（带空格/全角冒号）显示曾阵亡：先回血再补打第 7 层，不查背包；
+        # 纯阵亡（面板没说已结束）：先回血再补打第 7 层，不查背包；
         # 本层通关领奖后才写 done_day，全程不发进入下一层指令。
+        # （2026-12-17 起「今日挑战已结束」面板改为直接收工，见 DeathGuard。）
         daily_blob = ("🌟 今日摘星\n开始时间：2026-11-30 00:13:58\n"
                       "今日挑战层数：7/50\n历史最高通关：第 9 层\n"
-                      "今日可扫最高：第 8 层\n当前进度：今日挑战已结束（曾阵亡/退出），"
-                      "不可进下一层或从第 1 层重开\n轮回石额度：0 / 0（每层消耗 10）")
+                      "今日可扫最高：第 8 层\n当前进度：第7层（曾阵亡），"
+                      "回血后可继续本层挑战\n轮回石额度：0 / 0（每层消耗 10）")
         order = []
 
         def fake_query(cfg, win, scale, cmd, **kw):
@@ -5422,6 +5447,14 @@ class TestPaiweiRoutine(unittest.TestCase):
         self.assertEqual(out["results"][0]["verdict"], "win")
         self.assertEqual(self.state.data["paiwei_today"]["people"], 1)
 
+    def test_self_rank_means_win_and_retargets(self):
+        # 回「❌ 不能挑战自己」= 上一轮打成功：记名次、清零退档，按新名次-20 继续
+        out, queries = self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB, PAIWEI_SELF_BLOB, ""])
+        self.assertEqual(queries[:3], ["角色", "排位", "排位#167#a"])
+        self.assertIn("排位#147#q", queries)          # 167 - 20 = 147，第二刀打新目标
+        self.assertEqual(self.state.data["paiwei_rank"]["rank"], 167)
+        self.assertEqual(self.state.data["paiwei_offset"], 0)
+
     def test_lose_steps_back_one_rank(self):
         # 打不过就退一档：167 输 → 下一轮打 168；赢了 offset 清零回到最前一档
         self._run([ROLE_BLOB, PAIWEI_CHALLENGE_BLOB, PAIWEI_BATTLE_LOSE_BLOB])
@@ -6522,6 +6555,72 @@ class TestLuandouRoutine(unittest.TestCase):
         out, sent = self._run()
         self.assertEqual(sent, ["乱斗#a", "乱斗#e"])
         self.assertEqual([f["skill"] for f in out["fired"]], ["a", "e"])
+
+
+class TestXiezuRoutine(unittest.TestCase):
+    """域外邪族（2026-12-16 用户：四个技能都能发）：一轮连发 邪族#a/q/w/e。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="xiezu_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + "\n")
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+        self.task = {"name": "xiezu_a",
+                     "halt_on": ["邪族已结束", "已消灭", "已阵亡", "被击败"]}
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, blobs=None):
+        """blobs: 依次返回的回复文本（探路 + 补发），不足时复用最后一个。"""
+        blobs = list(blobs or ["你对域外邪族造成 7386134 点伤害"])
+        sent = []
+
+        def fake_burst(cfg, win, scale, commands, gap=0.8):
+            sent.extend(commands)
+            return [{"command": c, "ok": True, "verified": True} for c in commands]
+
+        def fake_collect(cfg, win, pre, want=4, **kw):
+            return blobs.pop(0) if len(blobs) > 1 else blobs[0]
+
+        with mock.patch.object(scheduler, "_pre_sky_block", return_value=""), \
+             mock.patch.object(scheduler, "_burst_send", side_effect=fake_burst), \
+             mock.patch.object(scheduler, "_collect_burst_replies",
+                               side_effect=fake_collect):
+            out = scheduler._run_xiezu(self.cfg, None, None, self.state, self.task)
+        return out, sent
+
+    def test_first_round_probe_then_all_four_skills(self):
+        out, sent = self._run()
+        self.assertEqual(sent, ["邪族#a", "邪族#q", "邪族#w", "邪族#e"])
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual([f["skill"] for f in out["fired"]], ["a", "q", "w", "e"])
+        self.assertTrue(self.state.data["xiezu"]["probe_passed"])
+
+    def test_later_rounds_burst_four_at_once(self):
+        self._run()
+        out, sent = self._run()
+        self.assertEqual(sent, ["邪族#a", "邪族#q", "邪族#w", "邪族#e"])
+        self.assertEqual(self.state.data["xiezu"]["rounds"], 2)
+
+    def test_probe_halt_sends_only_one_command(self):
+        # 当天首轮探路就读到「已结束」：只发过 a，不再补 q/w/e
+        out, sent = self._run(["邪族已结束，感谢参与"])
+        self.assertEqual(sent, ["邪族#a"])
+        self.assertEqual(out["status"], "halted")
+        self.assertIn("邪族已结束", out["why"])
+
+    def test_halt_writes_task_halt_and_skips_rest_of_day(self):
+        self._run(["你对域外邪族造成 7386134 点伤害",
+                   "『域外邪族』已消灭，本场结束"])
+        self.assertEqual(
+            self.state.data.get("task_halt", {}).get("xiezu_a"),
+            time.strftime("%Y-%m-%d"))
+        out2, sent2 = self._run()
+        self.assertEqual(sent2, [], "当天已停机，再跑不该发指令")
+        self.assertEqual(out2["status"], "skipped")
 
 
 class TestWanlingRoutine(unittest.TestCase):
