@@ -1150,7 +1150,11 @@ def apply_reply_halt(cfg, state, task, blob, now=None):
     # 2026-12-01：只匹配最后一条 @ 回复。messages 区域是整屏历史，里面别的活动/
     # 上一个任务的「已结束/不存在」很常见；按整屏匹配会把邪族这种当天任务误杀
     # （20:00 一条技能都没发，就是被 19:xx 的旧回复判了停机）。
-    last = text.rsplit("@", 1)[-1] if "@" in text else text
+    # 2026-12-17 飞升台：群里插话常把游戏回执挤到倒数第 2、3 段，只看最后一段就
+    # 认不到、继续每 9 分钟白发到窗口末尾。halt_tail 控制往回看几段，默认 1 保持旧行为。
+    tail = max(1, int(task.get("halt_tail") or 1))
+    parts = text.split("@")
+    last = "@".join(parts[-tail:]) if len(parts) > tail else text
     hit = next((k for k in keys if k in last), None)
     if not hit:
         return None

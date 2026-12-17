@@ -8169,5 +8169,40 @@ class TestDualFinishFallback(unittest.TestCase):
         self.assertEqual(sent, [])
 
 
+class TestReplyHaltTail(unittest.TestCase):
+    """回复停机可回看多段 @（2026-12-17 飞升台：群里插话把游戏回执挤上去）。"""
+
+    BLOB = ("飞升台#a 黑神话星辰 @龙霸天 x本场飞升台已结束,周五可【领取飞升台奖励】"
+            " 路人甲 @龙霸天 有人吗")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="halt_tail_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML + "\n")
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _task(self, **extra):
+        task = {"name": "feisheng_a", "halt_on": ["本场飞升台已结束"]}
+        task.update(extra)
+        return task
+
+    def test_default_only_last_segment(self):
+        # 默认只看最后一条 @ 回复：被插话盖住就认不到（旧行为回归保护）
+        self.assertIsNone(scheduler.apply_reply_halt(
+            self.cfg, self.state, self._task(), self.BLOB))
+
+    def test_halt_tail_scans_back(self):
+        hit = scheduler.apply_reply_halt(
+            self.cfg, self.state, self._task(halt_tail=3), self.BLOB)
+        self.assertEqual(hit, "本场飞升台已结束")
+        self.assertEqual(self.state.data["task_halt"]["feisheng_a"],
+                         time.strftime("%Y-%m-%d"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
