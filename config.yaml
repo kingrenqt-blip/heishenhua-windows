@@ -716,6 +716,7 @@ tasks:
     command: 万灵驯骑
     interval_sec: 1800
     routine: wanling
+    ignore_quiet: true  # 2026-12-18 用户：万灵不设置静默
     enabled: true
   # ---- 擂台赛（用户 2026-11-29）：报名 + 进攻 + 战况查询，周日、百级群 ----
   # 报名截止 19:50，19:40 发一次（state.letai.signed 当天去重，不可退出）；

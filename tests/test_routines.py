@@ -7239,6 +7239,10 @@ class TestRealActivityCadence(unittest.TestCase):
         # 凌晨静默时段照打，否则 01:00-08:00 会拦掉两次导致额度打不满。
         self.assertIs(t.get("ignore_quiet"), True)
 
+    def test_wanling_ignores_quiet_hours(self):
+        # 2026-12-18 用户：万灵不设置静默，凌晨也照常搜寻。
+        self.assertIs(self._task("wanling").get("ignore_quiet"), True)
+
     def test_letai_one_minute_cadence_full_window(self):
         # 2026-11-29 用户据官方玩法加密：60 秒一轮，daily_max 42 留边界余量，
         # 避免配额提前烧完空窗。2026-12-06 游戏改为 20 点整开战、每轮 8 分钟，
