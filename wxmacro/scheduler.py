@@ -4604,7 +4604,8 @@ def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
     流程：发「背包 阵灵」读各阵灵持有量 → 发「装备」读 10 槽觉醒进度 →
     只对「配置了装备序号 + 进度 < 阈值（默认65，等于也不发） + 对应阵灵
     持有量 > 阈值（默认20）」的槽位发「一键觉醒阵灵#序号#数量」。
-    任一查询读不出就整轮停手，绝不靠猜去消耗阵灵。
+    装备进度能读到就先记台账；背包读不出只停止自动觉醒，绝不靠猜消耗阵灵。
+    实际发觉醒指令后再查一次装备，页面展示觉醒后的最新进度。
     """
     sec = cfg.zhenling or {}
     task = task or {}
@@ -4643,17 +4644,19 @@ def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
                             accept=lambda b: "阵灵" in b and ("背包" in b or "[" in b or "已使用" in b),
                             timeout=20, changed=False)
     stock = parse_bag_spirits(bag_blob)
-    if not stock:
-        return {"status": "failed", "why": "背包阵灵数量读不出，整轮停手"}
 
+    # 等完整装备面板再解析，避免半截回复把上一笔有效快照覆盖成“未读到”。
+    equip_accept = lambda b: "指令提示" in b or "取下#序号" in b
     equip_blob = _query_reply(cfg, win, scale, equip_cmd,
-                              accept=lambda b: "阵灵" in b or "取下#序号" in b,
-                              timeout=20, changed=False)
+                              accept=equip_accept, timeout=20, changed=False)
     pieces = parse_equip(equip_blob)
-    if not pieces:
+    if not pieces or not any(p.get("progress") is not None for p in pieces):
         return {"status": "failed", "why": "装备回复读不出阵灵进度"}
     if state is not None:
         record_ledger(cfg, "zhenling", event="progress", pieces=pieces)
+    # 背包识别失败只停止自动觉醒，不影响上面的进度快照更新。
+    if not stock:
+        return {"status": "failed", "why": "背包阵灵数量读不出，停止自动觉醒", "pieces": pieces}
 
     by_slot = {p["slot"]: p for p in pieces}
 
@@ -4696,6 +4699,14 @@ def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
     if state is not None:
         record_ledger(cfg, "zhenling", event="awaken", items=sent, skipped=skipped,
                       count=count, min_stock=min_stock, max_progress=max_progress)
+    if sent:
+        # 觉醒前的 pieces 只用于门槛判断；再查一次，台账和页面才显示觉醒后的进度。
+        refreshed = parse_equip(_query_reply(cfg, win, scale, equip_cmd,
+                                             accept=equip_accept, timeout=20, changed=False))
+        if any(p.get("progress") is not None for p in refreshed):
+            pieces = refreshed
+            if state is not None:
+                record_ledger(cfg, "zhenling", event="progress", pieces=pieces)
     if not sent:
         return {"status": "skipped", "why": "没有满足条件的槽位", "skipped": skipped,
                 "stock": stock, "pieces": pieces}
@@ -6058,10 +6069,10 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
     if kind == "zhenling":
         # 阵灵觉醒：用户 2026-11-19 决定——单件/一键觉醒全部本人手动（阵灵>10 才会
         # 一键，否则越觉醒越低）。脚本绝不发觉醒指令，只发「装备」把 10 槽进度记台账。
-        equip_accept = lambda b: "阵灵" in b or "取下#序号" in b
+        equip_accept = lambda b: "指令提示" in b or "取下#序号" in b
         blob = _query_reply(cfg, win, scale, "装备", accept=equip_accept, timeout=20, changed=False)
         pieces = parse_equip(blob)
-        if not pieces:
+        if not pieces or not any(p.get("progress") is not None for p in pieces):
             return {"status": "failed", "why": "装备回复读不出阵灵进度"}
         if state is not None:
             record_ledger(cfg, "zhenling", event="progress", pieces=pieces)

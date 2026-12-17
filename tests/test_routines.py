@@ -4104,11 +4104,12 @@ class TestZhenlingAutoRoutine(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, bag, equip, overrides=None):
+    def _run(self, bag, equip, overrides=None, after_equip=None):
         if overrides:
             self.state.set_task_cfg("zhenling_auto", overrides)
         task = scheduler.find_effective(self.cfg, self.state, "zhenling_auto")
         sent, queries = [], []
+        equip_calls = 0
 
         def fake_send_plain(cfg, win, scale, text, wait=1.5):
             sent.append(text)
@@ -4116,8 +4117,14 @@ class TestZhenlingAutoRoutine(unittest.TestCase):
 
         def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
                              changed=True, attempts=2, **kw):
+            nonlocal equip_calls
             queries.append(text)
-            return bag if "背包" in text else equip
+            if "背包" in text:
+                reply = bag
+            else:
+                equip_calls += 1
+                reply = after_equip if equip_calls > 1 and after_equip is not None else equip
+            return reply if accept(reply) else ""
 
         with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
              mock.patch("wxmacro.scheduler.safety.verify_target",
@@ -4142,10 +4149,13 @@ class TestZhenlingAutoRoutine(unittest.TestCase):
         equip = self._equip([(1, "天罡阵灵", 53), (2, "泽海阵灵", 58),
                              (3, "天罡阵灵", 65), (5, "万象阵灵", 30),
                              (9, "万象阵灵", 67), (10, "破界阵灵", 78)])
+        after = self._equip([(1, "天罡阵灵", 63), (2, "泽海阵灵", 68),
+                             (3, "天罡阵灵", 65), (5, "万象阵灵", 30),
+                             (9, "万象阵灵", 67), (10, "破界阵灵", 78)])
         out, sent, queries = self._run(
-            self.BAG, equip, {"awaken_slots": [1, 2, 3, 5, 9, 10]})
+            self.BAG, equip, {"awaken_slots": [1, 2, 3, 5, 9, 10]}, after_equip=after)
         self.assertEqual(out["status"], "sent")
-        self.assertEqual(queries[:2], ["背包 阵灵", "装备"])
+        self.assertEqual(queries, ["背包 阵灵", "装备", "装备"])
         self.assertEqual(sent, ["一键觉醒阵灵#1#10", "一键觉醒阵灵#2#10"])
         why = {x["slot"]: x["why"] for x in out["skipped"]}
         self.assertIn("65", why[3])          # 65% 整不自动觉醒
@@ -4156,8 +4166,11 @@ class TestZhenlingAutoRoutine(unittest.TestCase):
         path = os.path.join(self.cfg.state_dir, "zhenling.jsonl")
         with open(path, encoding="utf-8") as fh:
             rows = [json.loads(line) for line in fh if line.strip()]
-        self.assertEqual([r["event"] for r in rows], ["progress", "awaken"])
+        self.assertEqual([r["event"] for r in rows], ["progress", "awaken", "progress"])
         self.assertEqual(len(rows[1]["items"]), 2)
+        self.assertEqual(rows[0]["pieces"][0]["progress"], 53)
+        self.assertEqual(rows[-1]["pieces"][0]["progress"], 63)
+        self.assertEqual(out["pieces"][0]["progress"], 63)
 
     def test_page_overrides_count_and_stock(self):
         equip = self._equip([(1, "天罡阵灵", 53), (2, "泽海阵灵", 58)])
@@ -4169,10 +4182,23 @@ class TestZhenlingAutoRoutine(unittest.TestCase):
 
     def test_unreadable_bag_never_guesses(self):
         equip = self._equip([(1, "天罡阵灵", 53)])
-        out, sent, _ = self._run("背包整理完成", equip, {"awaken_slots": [1]})
+        out, sent, queries = self._run("背包整理完成", equip, {"awaken_slots": [1]})
         self.assertEqual(out["status"], "failed")
         self.assertIn("读不出", out["why"])
         self.assertEqual(sent, [])
+        self.assertEqual(queries, ["背包 阵灵", "装备"])
+        with open(os.path.join(self.cfg.state_dir, "zhenling.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual([r["event"] for r in rows], ["progress"])
+        self.assertEqual(rows[0]["pieces"][0]["progress"], 53)
+
+    def test_incomplete_equip_is_rejected(self):
+        partial = "【4】【共工触山裤】等级lv.111(命暴)强化lv.28天雷阵灵68%"
+        out, sent, _ = self._run(self.BAG, partial, {"awaken_slots": [4]})
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("装备回复", out["why"])
+        self.assertEqual(sent, [])
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.state_dir, "zhenling.jsonl")))
 
 
 class TestZhenfaUpgradeRoutine(unittest.TestCase):
