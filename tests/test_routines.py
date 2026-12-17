@@ -32,8 +32,7 @@ equip:
 zhenling: {}
 zhenfa:
   upgrade_slots: [9, 10, 1]
-# 既有用例覆盖全天流程，24 表示测试内不启用 03:00 截止；截止规则由专门用例覆盖。
-zhaixing_tower: {daily_cutoff_hour: 24}
+zhaixing_tower: {}
 paiwei:
   skill: a
   skills: [a, q, w, e]
@@ -306,6 +305,19 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(by_slot[10]["progress"], 78)
         self.assertEqual(by_slot[2]["spirit"], "泽海阵灵")
         self.assertEqual(by_slot[2]["progress"], 58)
+
+    def test_parse_bag_strengthen_stones_and_allocate(self):
+        self.assertEqual(scheduler.parse_bag_strengthen_stones("[23]专属强化石(17)"), 17)
+        self.assertEqual(scheduler.parse_bag_strengthen_stones("专属强化石×25"), 25)
+        self.assertEqual(scheduler.parse_bag_strengthen_stones("背包 强化石(8)"), 0)
+        self.assertEqual(scheduler.parse_bag_strengthen_stones("背包里没有强化石"), 0)
+        self.assertIsNone(scheduler.parse_bag_strengthen_stones("专属强化石数量未知"))
+        self.assertIsNone(scheduler.parse_bag_strengthen_stones(""))
+        self.assertEqual(scheduler.allocate_strengthen_counts(25, [1, 10, 3]),
+                         [(1, 9), (10, 8), (3, 8)])
+        self.assertEqual(scheduler.allocate_strengthen_counts(2, [1, 10, 3]),
+                         [(1, 1), (10, 1)])
+        self.assertEqual(scheduler.allocate_strengthen_counts(0, [1, 10, 3]), [])
 
     def test_parse_bag_spirits(self):
         blob = ("@sky========[113]天罡阵灵(25)[114]泽海阵灵×21"
@@ -3086,6 +3098,98 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         self.assertIsNotNone(self.state.last_fire("daguai"))
 
 
+class TestEquipStrengthen(unittest.TestCase):
+    def _run(self, reply, slots):
+        cfg = mock.Mock()
+        cfg.raw = {"equip_strengthen": {"slots": slots}}
+        with mock.patch.object(scheduler, "_query_reply", return_value=reply) as query, \
+             mock.patch.object(scheduler, "_send_plain", return_value={"ok": True}) as send, \
+             mock.patch.object(scheduler, "record_ledger"):
+            out = scheduler._run_equip_strengthen(cfg, object(), 1.0)
+        return out, query, send
+
+    def test_queries_bag_then_allocates_by_priority(self):
+        out, query, send = self._run("[23]专属强化石(25)", [1, 10, 3])
+        self.assertEqual(query.call_args[0][3], "背包#强化石")
+        self.assertEqual([c.args[3] for c in send.call_args_list], [
+            "专属一键强化#1#9", "专属一键强化#10#8", "专属一键强化#3#8"])
+        self.assertEqual(out["stones"], 25)
+
+    def test_zero_or_unknown_stock_never_strengthens(self):
+        for reply, status in (("背包 强化石(8)", "skipped"),
+                              ("无法识别的回复", "failed")):
+            with self.subTest(reply=reply):
+                out, query, send = self._run(reply, [1, 10, 3])
+                self.assertEqual(out["status"], status)
+                send.assert_not_called()
+
+    def test_fewer_stones_than_slots_only_uses_priority_prefix(self):
+        out, query, send = self._run("专属强化石×2", [1, 10, 3])
+        self.assertEqual([c.args[3] for c in send.call_args_list], [
+            "专属一键强化#1#1", "专属一键强化#10#1"])
+
+
+class TestZhaixingWorldbossMutex(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="zhaixing_boss_mutex_")
+        self.cfg_path = os.path.join(self.dir, "config.yaml")
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(YAML)
+        self.cfg = Config.load(self.cfg_path)
+        self.state = safety.State(self.cfg)
+        scheduler._zhaixing_task_running.clear()
+
+    def tearDown(self):
+        scheduler._zhaixing_task_running.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_worldboss_is_blocked_before_prepare_or_group_switch(self):
+        task = next(t for t in self.cfg.tasks if t["name"] == "worldboss_loop")
+        scheduler._zhaixing_task_running.set()
+        with mock.patch.object(scheduler, "prepare") as prepare:
+            out = scheduler._execute_task(self.cfg, self.state, task, True)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("摘星", out["why"])
+        prepare.assert_not_called()
+
+    def test_zhaixing_starting_during_status_query_blocks_burst(self):
+        day = time.strftime("%Y-%m-%d")
+        self.state.data["worldboss"] = {
+            "day": day, "alive": True, "ticks": 0,
+            "attacks": {"day": day, "count": 0},
+        }
+        queries = []
+
+        def fake_query(cfg, win, scale, cmd, **kw):
+            queries.append(cmd)
+            scheduler._zhaixing_task_running.set()
+            return "当前血量:100/100世界boss:今日已进攻1/24场"
+
+        with mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
+             mock.patch.object(scheduler, "_stopped", return_value=False), \
+             mock.patch.object(scheduler, "_burst_send") as burst:
+            out = scheduler._run_worldboss_inner(self.cfg, object(), 1.0, self.state)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(queries, ["状态"])
+        burst.assert_not_called()
+
+    def test_zhaixing_event_covers_whole_execute_task(self):
+        task = {"name": "zhaixing_tower", "command": "进入#摘星楼#摘星令",
+                "routine": "zhaixing_tower"}
+        seen = []
+
+        def fake_execute(*args, **kwargs):
+            seen.append(scheduler._zhaixing_task_running.is_set())
+            return {"status": "sent"}
+
+        with mock.patch.object(scheduler, "_execute_task", side_effect=fake_execute), \
+             mock.patch.object(scheduler, "_sync_counter"), \
+             mock.patch.object(scheduler, "_note_task_result"):
+            scheduler.execute_task(self.cfg, self.state, task, True)
+        self.assertEqual(seen, [True])
+        self.assertFalse(scheduler._zhaixing_task_running.is_set())
+
+
 class TestZhaixingDeathGuard(unittest.TestCase):
     """2026-12-17 用户确认：「今日挑战已结束（曾阵亡/退出）」面板 = 今日已做完，
     直接收工；只有「纯阵亡、面板没说已结束」才先回血补完当前层并领奖后收工。
@@ -3252,30 +3356,28 @@ class TestZhaixingDeathGuard(unittest.TestCase):
         self.assertNotEqual(self.state.data["zhaixing_tower"].get("done_day"),
                             time.strftime("%Y-%m-%d"))
 
-    def test_after_3am_finishes_without_query_or_skill(self):
-        # 03:00 后直接收工：连今日摘星/回血查询都不发，更不能继续技能。
-        self.cfg.raw["zhaixing_tower"]["daily_cutoff_hour"] = 3
+    def test_after_3am_still_heals_and_finishes_current_floor(self):
+        # 摘星不限时段：03:00 后仍先回血、补打当前层并领奖收工。
         after = time.struct_time((2026, 12, 8, 3, 0, 0, 1, 342, -1))
         with mock.patch.object(scheduler.time, "localtime", return_value=after):
             out, burst, queries = self._run(self.DEATH_BLOB, [self.CLEAR_BLOB])
         self.assertEqual(out["status"], "skipped")
-        self.assertIn("03:00", out["why"])
-        self.assertEqual(queries, [])
-        burst.assert_not_called()
+        self.assertIn("补打", out["why"])
+        self.assertEqual(queries, ["今日摘星", "回血"])
+        burst.assert_called_once()
         day = time.strftime("%Y-%m-%d")
         self.assertEqual(self.state.data["zhaixing_tower"].get("done_day"), day)
         self.assertEqual(self.state.data["task_halt"].get("zhaixing_tower"), day)
 
-    def test_inflight_round_stops_at_3am_before_next_skill(self):
-        # 02:59 开始回血补打，进入战斗循环时已 03:00：不得再发下一轮技能。
-        self.cfg.raw["zhaixing_tower"]["daily_cutoff_hour"] = 3
+    def test_inflight_round_continues_after_3am(self):
+        # 02:59 开始的补打跨过 03:00 后仍继续技能，不再有时刻截止。
         before = time.struct_time((2026, 12, 8, 2, 59, 59, 1, 342, -1))
         after = time.struct_time((2026, 12, 8, 3, 0, 0, 1, 342, -1))
         with mock.patch.object(scheduler.time, "localtime", side_effect=[before, after]):
             out, burst, queries = self._run(self.DEATH_BLOB, [self.CLEAR_BLOB])
-        self.assertIn("03:00", out["why"])
+        self.assertIn("补打", out["why"])
         self.assertEqual(queries, ["今日摘星", "回血"])
-        burst.assert_not_called()
+        burst.assert_called_once()
         self.assertEqual(self.state.data["zhaixing_tower"].get("done_day"),
                          time.strftime("%Y-%m-%d"))
 
@@ -7300,23 +7402,18 @@ class TestRealActivityCadence(unittest.TestCase):
         self.assertEqual(int(t.get("max_summons") or 5), 5)
         self.assertIs(t.get("enabled"), True)
 
-    def test_zhaixing_tower_only_runs_before_dawn(self):
-        # 2026-11-27 用户：摘星任务白天不做，只在凌晨 00:10-06:00 开爬。
-        # 2026-11-30 用户：摘星 5 点收工 → 窗口改 00:10-05:00。
-        # 00:10 起跳是给 00:02 的轮回boss+兑换令让路，换到令再爬。
+    def test_zhaixing_tower_runs_all_day(self):
         t = self._task("zhaixing_tower")
-        self.assertEqual(t.get("window"), ["00:10-05:00"])
-        for hour in (5, 9, 12, 18, 22, 23):
-            self.assertIsNone(
-                scheduler.in_time_spans(t["window"], datetime(2026, 11, 27, hour, 10)),
-                "%02d:10 不该开爬" % hour)
-        for hour in (0, 3, 4):
-            self.assertTrue(
-                scheduler.in_time_spans(t["window"], datetime(2026, 11, 27, hour, 10)),
-                "凌晨 %02d:10 应在窗口内" % hour)
-        # 0 点前几分钟也不能开爬：一轮最长 40 分钟，跨 0 点会被重置截断
-        self.assertIsNone(
-            scheduler.in_time_spans(t["window"], datetime(2026, 11, 27, 0, 5)))
+        self.assertFalse(t.get("window"))
+        self.assertIs(t.get("ignore_quiet"), True)
+
+    def test_equip_strengthen_default_priority_and_interval(self):
+        t = self._task("equip_strengthen")
+        self.assertEqual(t["routine"], "equip_strengthen")
+        self.assertEqual(t["interval_sec"], 1800)
+        sec = self.cfg.raw.get("equip_strengthen") or {}
+        self.assertEqual(sec.get("bag_cmd"), "背包#强化石")
+        self.assertEqual(sec.get("slots"), [10, 3, 1, 2, 4, 5, 6, 7, 8, 9])
 
     def test_worldboss_summon_half_hour_24(self):
         sec = self.cfg.raw.get("worldboss") or {}

@@ -31,6 +31,9 @@ _worldboss_travel_ctx = contextvars.ContextVar("worldboss_travel", default=False
 # 同一时间只允许一个实例在跑，防止上一个还没结束下一轮又叠上去
 _bg_lock = threading.Lock()
 _bg_inflight = set()
+# 从摘星任务派发（首次「今日摘星」查询之前）到整轮收尾都置位；世界boss 在
+# prepare/切群之前和技能连发之前都检查，避免与摘星抢共用技能冷却。
+_zhaixing_task_running = threading.Event()
 
 # 秘境赶路等待时「插一轮世界boss」的请求标志（用户 2026-11-23）：
 # 秘境发完「前往#N」后要睡 3~6 分钟，这段时间原本空等。秘境线程只置这个标志，
@@ -1620,6 +1623,7 @@ def effective_tasks(cfg, state):
         # 一键觉醒阵灵的页面覆盖（序号/数量/库存/进度阈值）；None=回退 config
         for key in ("awaken_slots", "awaken_count", "awaken_min_stock", "awaken_max_progress"):
             t[key] = ov.get(key)
+        t["strengthen_slots"] = ov.get("strengthen_slots")  # None=回退 equip_strengthen.slots
         # 灵植园页面覆盖（2026-12-15 用户：种什么/购买种子/种几块地要能配）；
         # None=回退 config.yaml 的 garden 段
         for key in ("plant", "tier", "seed_buy", "seed_qty", "plant_lands"):
@@ -1875,6 +1879,38 @@ def parse_equip(blob):
 
 
 RE_BAG_SPIRIT = re.compile(r"([\u4e00-\u9fff]{2,6}阵灵)[^0-9]{0,8}(\d{1,4})")
+
+
+def parse_bag_strengthen_stones(blob):
+    """「背包#强化石」→ 专属强化石数量；读不出返回 None，不给强化流程猜数量。"""
+    s = ocr.normalize(blob or "")
+    if not s:
+        return None
+    found = False
+    count = 0
+    for m in re.finditer(r"专属强化石[^0-9]{0,4}(\d{1,6})", s):
+        found = True
+        if s[m.end():m.end() + 1] in ("万", "金", "元", "银", "铜", "两", "%"):
+            continue
+        count = max(count, int(m.group(1)))
+    if found:
+        return count
+    if "专属强化石" in s:
+        return None
+    # 明确回复了背包/普通强化石，但没有专属强化石，就是持有 0 个。
+    if any(k in s for k in ("背包", "强化石", "未找到", "没有")):
+        return 0
+    return None
+
+
+def allocate_strengthen_counts(stones, slots):
+    """按优先级平均分配强化石；余数从第一优先级开始每件多分 1 个。"""
+    slots = [int(s) for s in dict.fromkeys(slots) if 1 <= int(s) <= 10]
+    if stones is None or stones <= 0 or not slots:
+        return []
+    base, extra = divmod(int(stones), len(slots))
+    return [(slot, base + (1 if i < extra else 0))
+            for i, slot in enumerate(slots) if base + (1 if i < extra else 0) > 0]
 
 
 def parse_bag_spirits(blob):
@@ -2882,6 +2918,18 @@ def set_zhaixing_active(cfg, on, ttl=None, **extra):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)
     return payload
+
+
+def _worldboss_zhaixing_skip(cfg):
+    """摘星任务从首次查询到整轮结束都暂停世界boss；结束后下一轮自动恢复。"""
+    running = _zhaixing_task_running.is_set()
+    zx = zhaixing_active(cfg)
+    if not running and not zx:
+        return None
+    floor = (zx or {}).get("floor")
+    why = "摘星任务进行中（第 %s 层），世界boss 暂停，摘星完成后恢复" % (floor or "?")
+    record(cfg, "worldboss_paused_zhaixing", floor=floor, why=why)
+    return {"status": "skipped", "why": why}
 
 
 def parse_zhaixing_tower(blob):
@@ -4602,6 +4650,45 @@ def _dual_in_task_window(cfg, now_ts=None):
     return cur >= start or cur < end
 
 
+def _run_equip_strengthen(cfg, win, scale, state=None, task=None):
+    """先查专属强化石，再按控制台装备优先级平均分配并逐件一键强化。"""
+    sec = cfg.raw.get("equip_strengthen") or {}
+    task = task or {}
+    raw_slots = task.get("strengthen_slots")
+    if raw_slots is None:
+        raw_slots = sec.get("slots") or []
+    try:
+        slots = [int(x) for x in raw_slots]
+    except (TypeError, ValueError):
+        return {"status": "failed", "why": "强化装备序号配置非法"}
+    slots = list(dict.fromkeys(s for s in slots if 1 <= s <= 10))
+    if not slots:
+        return {"status": "skipped", "why": "没配强化装备序号（页面勾选后保存）"}
+
+    bag_cmd = str(sec.get("bag_cmd") or "背包#强化石").strip()
+    tpl = str(sec.get("strengthen_cmd") or "专属一键强化#{slot}#{count}").strip()
+    bag_blob = _query_reply(
+        cfg, win, scale, bag_cmd,
+        accept=lambda b: any(k in b for k in ("强化石", "背包", "未找到", "没有")),
+        timeout=20, changed=False)
+    stones = parse_bag_strengthen_stones(bag_blob)
+    if stones is None:
+        return {"status": "failed", "why": "专属强化石数量读不出，停止装备强化"}
+    if stones <= 0:
+        return {"status": "skipped", "stones": 0, "why": "背包没有专属强化石，本轮不强化"}
+    allocations = allocate_strengthen_counts(stones, slots)
+    sent = []
+    for slot, count in allocations:
+        cmd = tpl.format(slot=slot, count=count)
+        step = _send_plain(cfg, win, scale, cmd)
+        sent.append({"slot": slot, "count": count, "command": cmd, "ok": step["ok"]})
+    record_ledger(cfg, "equip_strengthen", event="strengthen", stones=stones,
+                  slots=slots, items=sent)
+    return {"status": "sent", "stones": stones, "sent": sent,
+            "why": "专属强化石 %d 个，按优先级分配 %s" % (
+                stones, "、".join("%d号:%d次" % (x["slot"], x["count"]) for x in sent))}
+
+
 def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
     """一键觉醒阵灵（用户 2026-11-28）：背包数量 + 装备进度双闸门。
 
@@ -6083,6 +6170,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             state.data["equip_level"] = {"level": char_level, "at": time.time()}
             state.save()
         return {"status": "sent", "char_level": char_level, "command": cmd, "ok": step["ok"]}
+    if kind == "equip_strengthen":
+        return _run_equip_strengthen(cfg, win, scale, state, task)
     if kind == "zhenling":
         # 阵灵觉醒：用户 2026-11-19 决定——单件/一键觉醒全部本人手动（阵灵>10 才会
         # 一键，否则越觉醒越低）。脚本绝不发觉醒指令，只发「装备」把 10 槽进度记台账。
@@ -7540,7 +7629,6 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     ttl = int(sec.get("active_ttl_sec", 1800) or 1800)
     step_wait = int(sec.get("step_wait_sec", 20) or 20)
     max_steps = int(sec.get("max_steps", 40) or 40)
-    daily_cutoff_hour = int(sec.get("daily_cutoff_hour", 3))
     deadline = time.time() + int(sec.get("max_round_sec", 2400) or 2400)
     ledger = sec.get("log_to") or "zhaixing"
     day = time.strftime("%Y-%m-%d")
@@ -7659,10 +7747,6 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
     if data.get("done_day") == day:
         return {"status": "skipped",
                 "why": "今日摘星楼已收工：%s" % (data.get("done_reason") or "")}
-
-    # 每日 03:00 起通常已打完：不再查询、回血或补打，直接收工，次日自动重置。
-    if time.localtime().tm_hour >= daily_cutoff_hour:
-        return finish("已过 %02d:00，今日摘星任务停止" % daily_cutoff_hour)
 
     # 0.5) 当日暂停（用户 2026-11-30）：00:02 轮回流水线判定「无摘星令且轮回石
     #      0 无法兑换」时写 paused_day，之后每 15 分钟不再空查背包，次日自动解除。
@@ -7882,9 +7966,6 @@ def _run_zhaixing_tower(cfg, win, scale, state, task=None):
         ))
 
     for _ in range(max_steps):
-        # 跨 03:00 的在途轮次也在下一次出手前收工，不继续发技能。
-        if time.localtime().tm_hour >= daily_cutoff_hour:
-            return finish("已过 %02d:00，今日摘星任务停止" % daily_cutoff_hour)
         if _stopped():
             set_zhaixing_active(cfg, False)
             return {"status": "stopped", "why": "已点停止"}
@@ -8559,17 +8640,10 @@ def _run_worldboss_inner(cfg, win, scale, state):
     """
     if state is None:
         return {"status": "failed", "why": "缺状态"}
-    # 2026-12-11 用户：摘星楼没打完时世界boss 暂停（覆盖 2026-12-02「照常打」），
-    # 摘星打完（set_zhaixing_active(False) 清标记 / active_ttl_sec 到期）后下一轮
-    # 自动恢复，无需人工干预。乱斗让路由 _luandou_priority_block 处理，这里只管摘星。
-    zx = zhaixing_active(cfg)
-    if zx:
-        record(cfg, "worldboss_paused_zhaixing", floor=zx.get("floor"),
-               why="摘星楼进行中（第 %s 层），世界boss 暂停，摘星完成后恢复"
-                   % (zx.get("floor") or "?"))
-        return {"status": "skipped",
-                "why": "摘星楼进行中（第 %s 层），世界boss 暂停，摘星完成后恢复"
-                       % (zx.get("floor") or "?")}
+    # 摘星首轮查询、在途战斗和收尾期间都让路；结束后下一轮自动恢复。
+    paused = _worldboss_zhaixing_skip(cfg)
+    if paused:
+        return paused
     sec = cfg.worldboss or {}
     summon_min = int(sec.get("summon_min_sec", 1800) or 1800)
     attempt_min = int(sec.get("attempt_min_sec", 600) or 600)
@@ -8654,6 +8728,10 @@ def _run_worldboss_inner(cfg, win, scale, state):
         data["ticks"] = ticks
         if _stopped():
             return {"status": "stopped", "why": "已点停止"}
+        # 状态查询期间摘星可能刚好启动；连发前再查一次，不能抢共用技能冷却。
+        paused = _worldboss_zhaixing_skip(cfg)
+        if paused:
+            return paused
         ready_keys, cooling = _worldboss_skills_ready(state, cfg, ("e", "w", "q"), now=now)
         order = [k for k in ("e", "w", "q") if k in ready_keys] + ["a"]
         cmds = ["boss#" + k for k in order]
@@ -9298,12 +9376,17 @@ def execute_task(cfg, state, task, execute, reason="", now=None):
     # 发送锁不下在这里：世界boss 等长 routine 一整轮要几分钟，整轮持锁会把
     # 其他任务全堵住。锁下放到每个「发指令+读回复」事务（_query_reply/_send_plain/
     # 普通任务的发送段），各任务线程在事务之间可以交错，谁都不独占
+    is_zhaixing = task.get("routine") == "zhaixing_tower"
+    if is_zhaixing:
+        _zhaixing_task_running.set()
     token = _task_group_ctx.set(task)
     result = None
     try:
         result = _execute_task(cfg, state, task, execute, reason, now)
         return result
     finally:
+        if is_zhaixing:
+            _zhaixing_task_running.clear()
         _task_group_ctx.reset(token)
         # 每轮结束（含 skipped/failed）都把当日次数刷进本机台账：既保证计数最新，
         # 也当心跳用——控制台看到 updated_at 还在动就说明这台实例活着。
@@ -9322,6 +9405,11 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
     if _stopped():
         record(cfg, "stopped", task=name)
         return {"task": name, "status": "stopped", "why": "已点停止"}
+    if task.get("routine") == "worldboss":
+        paused = _worldboss_zhaixing_skip(cfg)
+        if paused:
+            paused["task"] = name
+            return paused
     # 乱斗时段让路（用户 2026-11-28）：19:00 起先打乱斗，别的任务不跟它抢窗口
     # 和技能冷却；乱斗散场（routine 写 halt）后自动恢复，不影响 19:30 之后的安排。
     block = _luandou_priority_block(cfg, state, name)
@@ -9339,7 +9427,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
     # 扫荡摘星/确认扫荡仍在禁发名单里，不会被这条带出去（扫荡走 spend 门禁）。
     # 凌晨轮回流水线（用户 2026-11-26）：「轮回boss#N」「兑换#1」也在禁发名单，
     # 但用户明确授权自动发，同理按 routine 放行（只放行这三个固定 routine）。
-    allow_forbidden = task.get("routine") in ("zhaixing_tower", "lunhui_boss")
+    allow_forbidden = task.get("routine") in ("zhaixing_tower", "lunhui_boss", "equip_strengthen")
     forbidden_hit = None if allow_forbidden else next(
         (p for p in cfg.forbidden if ocr.normalize(text).startswith(ocr.normalize(p))), None)
     if forbidden_hit:

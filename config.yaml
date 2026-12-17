@@ -309,6 +309,13 @@ heishi: {}
 equip:
   batch_command: 批量免费一键升级#1#2#3#4#5#6#7#8#9#10
 
+# 装备专属强化：先发「背包#强化石」读取专属强化石，按下面优先级平均分配；
+# 余数从第一优先级开始每件多 1 个，再逐件发「专属一键强化#装备序号#次数」。
+equip_strengthen:
+  bag_cmd: 背包#强化石
+  strengthen_cmd: "专属一键强化#{slot}#{count}"
+  slots: [10, 3, 1, 2, 4, 5, 6, 7, 8, 9]
+
 # 一键觉醒阵灵（用户 2026-11-28 新规则，取代 11-19「只记不觉醒」）：
 # 发「背包 阵灵」查各阵灵持有量，发「装备」查 10 槽觉醒进度；
 # 只对 进度 <65%（等于也不发）且 对应阵灵 >20 的序号发觉醒指令。
@@ -845,19 +852,14 @@ tasks:
     at: ["00:02"]
     ignore_quiet: true
     enabled: true
-  # 摘星楼逐层爬塔（用户 2026-11-26）：凌晨每 15 分钟推一轮，阵亡补打本层领奖/通关即当日收工。
+  # 摘星楼逐层爬塔：每 15 分钟推一轮，不限时段；阵亡补打本层领奖/通关即当日收工。
   # 启用后 00:00 的自动扫荡让路（见 zhaixing_tower.priority_over_sweep）。
   - name: zhaixing_tower
     label: 摘星楼爬塔
     command: 进入#摘星楼#摘星令
     routine: zhaixing_tower
     interval_sec: 900
-    # 白天不做（用户 2026-11-27）：只在凌晨 00:10-05:00 开爬（用户 2026-11-30：
-    # 摘星任务可以从凌晨做到 5 点）。摘星楼每日 0 点重置，重置后开爬额度最新鲜；
-    # 00:10 起跳是为了让 00:02 的轮回boss+兑换令先跑完。
-    window: ["00:10-05:00"]
-    ignore_quiet: true          # 用户 2026-11-30：窗口本来就设在凌晨，静默 01:00-08:00
-                                # 会把它掐成只剩 00:10-01:00（01:00 后整夜跳过，一次没爬）
+    ignore_quiet: true
     enabled: true
   # ---- 材料升级闭环（默认停用）：阵法缺口与乾天材料持有，台账 .wxmacro/zhenfa.jsonl ----
   - name: zhenfa_check
@@ -949,6 +951,13 @@ tasks:
     enabled: true
     at: ["08:06", "20:06"]
     routine: equip
+  # 专属强化：先查专属强化石数量，再按页面装备优先级平均分配次数
+  - name: equip_strengthen
+    label: 装备专属强化
+    command: 背包#强化石→专属一键强化#装备序号#次数
+    enabled: true
+    interval_sec: 1800
+    routine: equip_strengthen
   # 一键觉醒阵灵：背包阵灵>20 且装备进度<65% 的序号才发觉醒；进度台账照旧记录
   - name: zhenling_awaken
     label: 一键觉醒阵灵

@@ -283,6 +283,13 @@ def task_rows(cfg, state):
                 row[key + "_default"] = val
                 row[key] = task.get(key) if task.get(key) is not None else val
             row["command"] = str(sec.get("awaken_cmd") or "一键觉醒阵灵#{slot}#{count}")
+        if task.get("routine") == "equip_strengthen":
+            sec = cfg.raw.get("equip_strengthen") or {}
+            defaults = [int(x) for x in (sec.get("slots") or [])]
+            row["strengthen_slots_default"] = defaults
+            row["strengthen_slots"] = (task.get("strengthen_slots")
+                                       if task.get("strengthen_slots") is not None else defaults)
+            row["command"] = "背包#强化石→按优先级平均分配→专属一键强化#序号#次数"
         if task.get("routine") == "garden":
             # 2026-12-15 用户：种什么/买种子/种几块地在卡片上直接可配。
             # 空 = 回退 config.yaml 的 garden 段。
@@ -568,8 +575,8 @@ const CARD_GROUPS = [
    tasks:['spend_treasure','lunhui_boss','wealth_snapshot','heishi_scan','wanling']},
   {id:'zhenfa',   icon:'🔮', title:'阵法系统',   desc:'阵法检查 · 乾天阵材料 · 阵灵 · 一键觉醒 · 刻画 · 升级',
    tasks:['zhenfa_check','zhenfa_mats','zhenling_awaken','zhenfa_carve','zhenfa_upgrade']},
-  {id:'growth',   icon:'⬆️', title:'养成升级',   desc:'一键升级 · 装备升级 · 经验卡',
-   tasks:['level_up','equip_upgrade','xp_card']},
+  {id:'growth',   icon:'⬆️', title:'养成升级',   desc:'一键升级 · 装备升级/强化 · 经验卡',
+   tasks:['level_up','equip_upgrade','equip_strengthen','xp_card']},
   // 2026-12-09 用户：排位、飞升、擂台是三个不同玩法，不挤在一张卡里
   {id:'paiwei',   icon:'🥊', title:'排位挑战',   desc:'排位挑战 · 排位奖励',
    tasks:['paiwei_challenge','paiwei_reward']},
@@ -1446,6 +1453,7 @@ const AT_HOURS = Array.from({length:24}, (_, i) => String(i).padStart(2,'0'));
 const AT_MINS = ['00','05','10','15','20','25','30','35','40','45','50','55'];
 let slotSeq = [];
 let awakenSeq = [];
+let strengthenSeq = [];
 
 function atRowHtml(t){
   const parts = String(t || '08:00').split(':');
@@ -1488,6 +1496,28 @@ function toggleAwakenSlot(n, on){
     const el = document.getElementById('awaken-slot-' + i);
     if (!el) continue;
     const ord = awakenSeq.indexOf(i) + 1;
+    el.classList.toggle('on', ord > 0);
+    let badge = el.querySelector('.ord');
+    if (ord > 0){
+      if (!badge){ badge = document.createElement('span'); badge.className = 'ord'; el.appendChild(badge); }
+      badge.textContent = ord;
+    } else if (badge){ badge.remove(); }
+  }
+}
+
+function strengthenSlotHtml(n, order){
+  return `<label class="slot${order>0?' on':''}" id="strengthen-slot-${n}">` +
+    `<input type="checkbox" ${order>0?'checked':''} onchange="toggleStrengthenSlot(${n}, this.checked)">` +
+    `${n}${order>0?`<span class="ord">${order}</span>`:''}</label>`;
+}
+
+function toggleStrengthenSlot(n, on){
+  if (on){ if (strengthenSeq.indexOf(n) < 0) strengthenSeq.push(n); }
+  else { strengthenSeq = strengthenSeq.filter(x => x !== n); }
+  for (let i = 1; i <= 10; i++){
+    const el = document.getElementById('strengthen-slot-' + i);
+    if (!el) continue;
+    const ord = strengthenSeq.indexOf(i) + 1;
     el.classList.toggle('on', ord > 0);
     let badge = el.querySelector('.ord');
     if (ord > 0){
@@ -1552,6 +1582,7 @@ function taskHtml(r){
   if (!r) return '<div class="panel">任务不存在</div>';
   slotSeq = (r.slots || []).slice();
   awakenSeq = (r.awaken_slots || []).slice();
+  strengthenSeq = (r.strengthen_slots || []).slice();
   return `<div class="panel">
    <div class="crumb"><button class="ghost" onclick="switchTab('home')">🏠 首页</button>
     <button class="ghost" onclick="switchTab('${groupOf(r.name)||'home'}')">← 返回分组</button></div>
@@ -1587,6 +1618,13 @@ function taskHtml(r){
      </div>
      <div class="kv dim">配置默认：数量 ${r.awaken_count_default} · 保留 ${r.awaken_min_stock_default} · 进度 ${r.awaken_max_progress_default}%；清空输入框 = 回退默认</div>
      <div class="row"><button onclick="saveCfg('${r.name}')">保存觉醒配置</button></div>
+   </div>` : ''}
+   ${r.routine==='equip_strengthen' ? `<div class="row">
+     <h3>装备专属强化配置</h3>
+     <div class="kv dim">每轮先发「背包#强化石」读取专属强化石，再按勾选顺序平均分配次数；余数从第 1 优先级开始各加 1 次。数量读不出或为 0 时不发强化。</div>
+     <div class="kv dim">装备序号：点击顺序就是分配优先级；一个不勾 = 用配置默认 ${esc((r.strengthen_slots_default||[]).join(','))}</div>
+     <div class="slot-box" id="t-strengthen-slots">${Array.from({length:10}, (_, i) => strengthenSlotHtml(i+1, (r.strengthen_slots||[]).indexOf(i+1)+1)).join('')}</div>
+     <div class="row"><button onclick="saveCfg('${r.name}')">保存强化优先级</button></div>
    </div>` : ''}
    ${r.routine==='garden' ? `<div class="row">
      <h3>灵植园设置</h3>
@@ -1743,6 +1781,9 @@ async function saveCfg(name){
     num('t-awaken-count', 'awaken_count');
     num('t-awaken-min-stock', 'awaken_min_stock');
     num('t-awaken-max-progress', 'awaken_max_progress');
+  }
+  if (document.getElementById('t-strengthen-slots')){
+    body.strengthen_slots = strengthenSeq.length ? strengthenSeq.slice() : null;
   }
   if (document.getElementById('t-seed-buy')){
     body.seed_buy = document.getElementById('t-seed-buy').checked;
@@ -3040,6 +3081,17 @@ def make_handler(control):
                     if "awaken_slots" in body:
                         raw = body["awaken_slots"]
                         patch["awaken_slots"] = clean_slots(raw) if raw else None
+                    if "strengthen_slots" in body:
+                        raw = body["strengthen_slots"]
+                        if raw:
+                            cleaned = clean_slots(raw)
+                            if not cleaned:
+                                self.send_response(400)
+                                self.end_headers()
+                                return
+                            patch["strengthen_slots"] = cleaned
+                        else:
+                            patch["strengthen_slots"] = None
                     for key, lo, hi in (("awaken_count", 1, 999),
                                         ("awaken_min_stock", 0, 9999),
                                         ("awaken_max_progress", 0, 100)):
