@@ -2470,14 +2470,28 @@ class Control:
         raw = self.cfg.raw.get("mission") or {}
         return raw.get("follow_scheduler", False) is True
 
-    def _auto_start_mission(self):
-        """幂等带起秘境：已在跑、或今天已经跑完停机，都不重复发指令。"""
-        if getattr(self.mission, "_finished", False):
-            # 当日界域全进完 / 金币不足 / 连续失败停机后，别因为再点一次
-            # 「启动定时循环」就把「秘境」「进入秘境#X」重新刷一遍
-            scheduler.record(self.cfg, "ui", action="mission",
-                             detail="秘境已停机，随定时循环自动启动跳过")
+    def _auto_start_mission(self, new_day_only=False):
+        """幂等带起秘境；new_day_only 时只恢复昨日已完成的秘境。"""
+        finished = getattr(self.mission, "_finished", False)
+        rec = self.mission.data.get("realm_today") or {}
+        day = rec.get("day")
+        is_new_day = bool(day) and day != time.strftime("%Y-%m-%d")
+        if new_day_only and not (finished and is_new_day):
             return False
+        if finished:
+            if not is_new_day:
+                # 当日界域全进完 / 金币不足 / 连续失败停机后，别因为再点一次
+                # 「启动定时循环」就把「秘境」「进入秘境#X」重新刷一遍
+                scheduler.record(self.cfg, "ui", action="mission",
+                                 detail="秘境已停机，随定时循环自动启动跳过")
+                return False
+            # 昨日收工线程可能刚退出，等它彻底退场后再起，失败则下个 tick 重试。
+            th = getattr(self.mission, "thread", None)
+            if th and th.is_alive():
+                return False
+            self.mission.reset_today()
+            scheduler.record(self.cfg, "ui", action="mission",
+                             detail="秘境跨天自动重置今日界域台账")
         return self.start_mission(auto=True)
 
     def start_mission(self, auto=False):
@@ -2568,7 +2582,9 @@ class Control:
                 target=scheduler.run_loop,
                 args=(self.cfg, state, True),
                 kwargs={"tick_sec": 20, "stop_event": self.sched_stop,
-                        "stop_epoch": stop_epoch},
+                        "stop_epoch": stop_epoch,
+                        "on_tick": (lambda: self._auto_start_mission(new_day_only=True))
+                        if self.mission_follows_scheduler() else None},
                 daemon=True,
             )
             self.sched_thread.start()
