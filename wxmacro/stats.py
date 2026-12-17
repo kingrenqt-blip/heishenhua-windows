@@ -21,6 +21,13 @@ import os
 import time
 
 DEFAULT_REFUND_X = 5.0        # 「应援X#金额」指令说明：仅第 1 名返还个人应援金币 ×5
+# 灵植商店每颗种子的实价（2026-12-15 游戏回执）；也用于补算旧台账里的空金额。
+GOLDSHOP_UNIT_GOLD = {
+    "聚灵草": 500000,
+    "血灵花": 1000000,
+    "玄阳果": 1500000,
+    "九转莲": 2000000,
+}
 
 
 def _iter_rows(path):
@@ -54,6 +61,14 @@ def _int(v):
         return int(float(v))
     except (TypeError, ValueError):
         return 0
+
+
+def goldshop_amount(item, qty=1, gold=None):
+    """购买总金币；已有金额优先，旧种子台账的空金额按固定单价补算。"""
+    if gold is not None:
+        return _int(gold)
+    unit = GOLDSHOP_UNIT_GOLD.get(item)
+    return unit * (_int(qty) or 1) if unit is not None else None
 
 
 # ---------------------------------------------------------------- 争霸收支
@@ -430,19 +445,20 @@ def goldshop_stats(state_dir, day=None, limit=30):
 
     goldshop.jsonl 一行一次购买：
       {"ts","event":"buy","item":"秘境通行令","qty":1,"gold":10000000,"cmd":"金币购买#33"}
-    gold 为 None 表示该笔金币金额未知（如灵植种子价格不固定），合计时不计入。
+    种子的空金额按固定单价补算；其他物品确实读不到金额时才不计入合计。
     """
     today = day or time.strftime("%Y-%m-%d")
     rows = []
     for row in _iter_rows(os.path.join(state_dir, "goldshop.jsonl")):
         if row.get("event") != "buy":
             continue
-        g = row.get("gold")
+        item = row.get("item") or "物品"
+        qty = _int(row.get("qty")) or 1
         rows.append({
             "day": _day_of(row), "ts": row.get("ts"),
-            "item": row.get("item") or "物品",
-            "qty": _int(row.get("qty")) or 1,
-            "gold": _int(g) if g is not None else None,
+            "item": item,
+            "qty": qty,
+            "gold": goldshop_amount(item, qty, row.get("gold")),
             "cmd": row.get("cmd"),
         })
 

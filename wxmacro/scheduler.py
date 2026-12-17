@@ -9,7 +9,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 
-from . import act, capture, ledgerdb, logsync, ocr, safety, zhaixing
+from . import act, capture, ledgerdb, logsync, ocr, safety, stats, zhaixing
 
 # 停止信号：run_loop 线程内部设上自己的 stop_event，查询等待/任务入口随时检查，
 # 页面点「停止定时循环」后 1 秒内生效（不再等当前任务跑完 + 一轮 sleep）。
@@ -5072,9 +5072,9 @@ def _garden_buy_seed(cfg, win, scale, plant, tier, qty, executed, steps):
         steps.append({"step": "seed_buy", "cmd": cmd, "ok": bool(r.get("ok"))})
         if not r.get("ok"):
             return
-        # 灵植种子价格不固定，gold 记 None（统计不并入合计）。
+        # 按灵植商店单价 × 数量记实际支出，纳入金币收支合计。
         record_ledger(cfg, "goldshop", event="buy", item=plant, qty=qty,
-                      gold=None, cmd=cmd)
+                      gold=stats.goldshop_amount(plant, qty), cmd=cmd)
 
     # 3) 买完/已有 → 立刻补发「一键种植#灵植#阶」（与 replant_cmd 同格式）。
     #    原 replant_cmd 已在 executed 里（缺种子那次），这里绕过 executed 直接
@@ -5485,6 +5485,19 @@ def _wanling_track_cmd(norm, sec, data=None):
     return None
 
 
+def _purchase_reply_gold(blob):
+    """购买回执 → 实际消耗金币；支持万/亿，读不出返回 None。"""
+    s = ocr.normalize(blob or "")
+    m = re.search(
+        r"(?:消耗|扣除|花费)(?:金币)?\s*[:：]?\s*\D{0,2}([\d,，]+)\s*(万|亿)?", s)
+    if not m:
+        return None
+    digits = m.group(1).replace(",", "").replace("，", "")
+    if not digits.isdigit():
+        return None
+    return int(digits) * {"万": 10000, "亿": 100000000}.get(m.group(2), 1)
+
+
 def _wanling_tame(cfg, win, scale, sec):
     """满足驯服条件后：查背包驯灵符 → 没有就按 buy_cmd 买 → 发「使用 驯灵符」。
     返回 (outcome, note)：next=本次搜寻收尾 / pause=缺料或没配指令停手 / retry=读不出。"""
@@ -5509,9 +5522,9 @@ def _wanling_tame(cfg, win, scale, sec):
         if any(k in bn for k in ("金币不足", "购买失败", "无法购买", "不够")):
             return ("pause", "购买驯灵符失败（%s）" % bn[:30])
         if bb:
-            # 驯灵符价格不固定，gold 记 None（统计不并入合计）。
+            # 价格不固定时以购买回执的实际消耗为准。
             record_ledger(cfg, "goldshop", event="buy", item="驯灵符", qty=1,
-                          gold=None, cmd=buy_cmd)
+                          gold=_purchase_reply_gold(bb), cmd=buy_cmd)
     blob2 = _query_reply(cfg, win, scale, use_cmd,
                          accept=lambda b: ("驯灵符" in b or "骑契" in b or "驯服" in b or "坐骑" in b or "收服" in b),
                          timeout=15, changed=False)

@@ -4848,9 +4848,12 @@ class TestGardenRoutine(unittest.TestCase):
         self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
                         "一键种植": "种植失败，聚灵草种子不足"}
         self._run()
-        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 1)
+        self.assertEqual(self.queries.count("一键种植#聚灵草#1"), 2)  # 缺种子 1 次 + 买后补种 1 次
         self.assertEqual(self.plains.count("购买灵植#1#1#6"), 1)
         self.assertNotIn("收获", self.plains)  # 空地无成熟，不收获
+        with open(os.path.join(self.cfg.state_dir, "goldshop.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(rows[-1]["gold"], 3000000)  # 6 颗聚灵草 × 50万
 
     def test_idle_page_seed_ok_never_buys(self):
         # 空地补种成功 → 绝不买种子（自动花金币只在明确缺种子回执时）
@@ -5031,7 +5034,7 @@ class TestGardenRoutine(unittest.TestCase):
         self.replies = {"查探灵植园": self.SPY_EMPTY, "我的灵植园": self.PAGE_IDLE,
                         "一键种植": "种植失败，血灵花种子不足"}
         self._run(plant="血灵花")
-        self.assertEqual(self.queries.count("一键种植#血灵花#1"), 1)
+        self.assertEqual(self.queries.count("一键种植#血灵花#1"), 2)  # 缺种子 1 次 + 买后补种 1 次
         self.assertEqual(self.plains.count("购买灵植#1#2#6"), 1)
         self.assertNotIn("一键种植#聚灵草#1", self.queries)
 
@@ -6825,6 +6828,13 @@ class TestWanlingRoutine(unittest.TestCase):
         self.assertEqual(scheduler._wanling_bag_count("背包中没有名称含「驯灵符」的物品"), 0)
         self.assertIsNone(scheduler._wanling_bag_count("背包已使用 92/210"))
 
+    def test_purchase_reply_gold_parser(self):
+        f = scheduler._purchase_reply_gold
+        self.assertEqual(f("购买成功获得:驯灵符x1 消耗:每10,000,000"), 10000000)
+        self.assertEqual(f("购买成功 初阶驯灵符x1 消耗金币：50万"), 500000)
+        self.assertEqual(f("购买成功，扣除金币 1亿"), 100000000)
+        self.assertIsNone(f("购买成功 初阶驯灵符x1"))
+
     def test_trace_picks_random_direction(self):
         trace = "循迹而行 你发现三条可能的追踪路线 请发送：东 / 南 / 西"
         out, sent = self._run2({
@@ -6933,13 +6943,16 @@ class TestWanlingRoutine(unittest.TestCase):
             "墟域搜寻": ["【山海龙鲤】对【灵草】很感兴趣！当前认可度：50/100"],
             "投喂 凡草": ["认可度+15 当前认可度：65/100", "已满足投喂驯服条件，可使用驯灵符签订骑契"],
             "背包 驯灵符": ["背包中没有名称含「驯灵符」的物品"],
-            "金币购买#初阶驯灵符": ["购买成功 初阶驯灵符x1"],
+            "金币购买#初阶驯灵符": ["购买成功 初阶驯灵符x1 消耗金币：50万"],
             "使用 驯灵符": ["签订骑契成功，获得坐骑"],
         })
         self.assertEqual(out["status"], "done")
         self.assertEqual(sent.count("投喂 凡草"), 2)
         self.assertIn("金币购买#初阶驯灵符", sent)
         self.assertIn("使用 驯灵符", sent)
+        with open(os.path.join(self.cfg.state_dir, "goldshop.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(rows[-1]["gold"], 500000)
 
     def test_feed_pauses_when_no_grass(self):
         # 背包没草：只发一次投喂就暂停，不空发、不自动买草
