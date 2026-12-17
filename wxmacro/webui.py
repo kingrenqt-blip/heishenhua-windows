@@ -1168,48 +1168,13 @@ async function fetchLiujie(){
   }catch(e){}
 }
 
-// 秘境页统计：今日收益（金币+材料）、阵灵掉落、阵法缺料表
+// 秘境页只留「今日收益」卡片；收益明细 / 阵灵掉落 / 阵法缺料统一放「阵灵与材料」页（2026-12-17 去重）
 function paintMissionStats(st, m){
   const g = (st && st.gain) || {};
-  const z = (st && st.zhenling) || {};
-  if (g.has_today){
-    const t = g.today || {};
-    set('gain', '金币 ' + fmtMoney(g.gold_today)
-        + ((g.items_today || []).length ? ' · ' + g.items_today.length + ' 种材料' : ''), 'value ok');
-    set('gain-line', '金币 ' + fmtMoney(g.gold_today)
-        + (t.exp ? '　经验 ' + fmtMoney(t.exp) : '')
-        + (t.tag ? '（' + t.tag + ' 查询）' : ''), 'value ok');
-    const mats = (g.items_today || []).map(x => x[0] + '×' + x[1]).join('　');
-    set('gain-mats', mats || '这次回复里没读到材料清单（原文见日志）', 'kv dim');
-    const ds = (g.days || []).map(d => d.day.slice(5) + ' ' + (d.gold == null ? '—' : fmtMoney(d.gold))).join('　');
-    set('gain-days', '近 ' + (g.days || []).length + ' 天：' + (ds || '—')
-        + '　合计 ' + fmtMoney(g.gold_recent || 0), 'kv dim');
-  } else {
-    set('gain', '—', 'value');
-    set('gain-line', '今天还没查到', 'value');
-    set('gain-mats', '每离开一个界会自动发「今日秘境收益」，也可点上方「查今日收益」立即查', 'kv dim');
-    set('gain-days', '', 'kv dim');
-  }
-  set('ling-line', '今日 ' + (z.count_today || 0) + ' 个　累计 ' + (z.count_total || 0) + ' 个'
-      + '　（战报附带金币 ' + fmtMoney(z.gold_today || 0) + '）', 'value');
-  const kt = (z.kinds_today || []).map(x => x.kind + '×' + x.n).join('　');
-  const ka = (z.kinds_total || []).map(x => x.kind + '×' + x.n).join('　');
-  set('ling-kinds', '今日：' + (kt || '还没打到') + '　累计：' + (ka || '—'), 'kv dim');
-
-  const mats = (m.zhenfa_materials || []).slice()
-      .sort((a, b) => (b.short || 0) - (a.short || 0));
-  const body = document.getElementById('zhenfa-mats-body');
-  if (body){
-    body.innerHTML = mats.length ? mats.map(it => {
-      const where = (it.realms || []).length ? it.realms.join('、')
-                  : (it.source ? it.source + '（秘境打不到）' : '界域未读到');
-      return '<tr><td>' + esc(it.material) + '</td><td>' + it.have + ' / ' + it.need
-           + '</td><td class="bad">' + it.short + '</td><td>' + esc(where) + '</td></tr>';
-    }).join('') : '<tr><td colspan="4" class="dim">今天还没查到（探索完一个界会自动逐件发「升级阵法#N」）</td></tr>';
-  }
-  const pr = (m.zhenfa_priority || []).join(' → ');
-  set('zhenfa-hint', '优先界域：' + (pr || '—')
-      + '　缺料多的界排前面，进秘境时按这个顺序挑，缺料补完再按配置轮换。', 'kv dim');
+  set('gain', g.has_today
+      ? '金币 ' + fmtMoney(g.gold_today)
+        + ((g.items_today || []).length ? ' · ' + g.items_today.length + ' 种材料' : '')
+      : '—', g.has_today ? 'value ok' : 'value');
   paintWealthHourly(st);
   paintGoldshop(st);
 }
@@ -1435,7 +1400,6 @@ function missionHtml(){
    <button class="stop" onclick="onApi('/api/mission/stop', this, '秘境已停止')">停止秘境（应急）</button>
    <button onclick="onApi('/api/mission/start', this, '秘境已启动')">重启秘境（清停机标记）</button>
    <button onclick="onApi('/api/mission/reset_today', this, '今日界域台账已复位，可再点「重启秘境」')">重置今日台账</button>
-   <button onclick="askGain(this)">查今日收益</button>
    <button onclick="askToday(this)">查今日探索</button>
   </div>
   <div class="panel" style="margin-top:14px">
@@ -1461,21 +1425,6 @@ function missionHtml(){
    </table>
   </div>
   <div class="panel" style="margin-top:14px">
-   <h2>今日秘境收益</h2>
-   <div class="kv" id="gain-line">—</div>
-   <div class="kv dim" id="gain-mats">—</div>
-   <div class="kv dim" id="gain-days">—</div>
-   <h2 style="margin-top:14px">阵灵掉落</h2>
-   <div class="kv" id="ling-line">—</div>
-   <div class="kv dim" id="ling-kinds">—</div>
-   <h2 style="margin-top:14px">阵法缺料（缺口大的界优先去）</h2>
-   <div class="kv dim" id="zhenfa-hint">—</div>
-   <table id="zhenfa-mats">
-    <thead><tr><th>材料</th><th>现有 / 需求</th><th>缺</th><th>去哪打</th></tr></thead>
-    <tbody id="zhenfa-mats-body"><tr><td colspan="4" class="dim">—</td></tr></tbody>
-   </table>
-  </div>
-  <div class="panel" style="margin-top:14px">
    <h2>挑战镇魂</h2>
    <div class="kv dim">进传送阵时按这份配置打：点击下方编号 1~10 勾选要挑战的镇魂。保存后立即生效（不用重启秘境），存进 mission.json，重启控制台也不丢；一个都不勾再保存 = 撤回自己的配置，回退 config.yaml 的默认。</div>
    <div class="slot-box" id="zh-targets">${Array.from({length:10}, (_, i) => zhSlotHtml(i+1)).join('')}</div>
@@ -1490,7 +1439,7 @@ function missionHtml(){
    <div class="kv dim" id="zh-hint">—</div>
    <pre id="zh-res" class="res"></pre>
   </div>
-  <pre id="log">等待定时循环启动…</pre>`;
+  <div class="kv dim" style="margin-top:10px">秘境详细日志见顶部「日志」页（可按「只看发送 / 只看异常」筛选）。</div>`;
 }
 
 const AT_HOURS = Array.from({length:24}, (_, i) => String(i).padStart(2,'0'));
@@ -2163,8 +2112,6 @@ async function refreshDynamic(){
         zh.textContent = s;
       }
     }
-    const log = document.getElementById('log');
-    if (log && CUR === 'mission') paintLog(log, m.logs.join('\\n') || '（暂无日志）', false);
     if (CUR === 'logs') fetchLogs();
     if (CUR === 'liujie'){ paintLjStats(s.stats); fetchLiujie(); }
     if (CUR === 'mission'){ paintMissionStats(s.stats, m); }
