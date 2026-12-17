@@ -2681,8 +2681,9 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
             for _ in range(2):
                 try:
                     _guard_chat(cfg, win)
-                    act.type_into_composer(cfg, win, scale, text)
-                    act.confirm_sent(cfg, win, scale, text)
+                    typed = act.type_into_composer(cfg, win, scale, text)
+                    act.confirm_sent(cfg, win, scale, text,
+                                     pasted=bool((typed or {}).get("verified")))
                     break
                 except act.ActError as exc:
                     # 校验失败=没发出去，重试一次（微信输入框偶发失焦）
@@ -3092,6 +3093,15 @@ def _task_group(cfg, task):
     return ([match] if match else []), name
 
 
+# 自动切群失败退避（2026-12-17 日志复盘）：默认群名改过/退群/被筛掉时，左侧会话
+# 列表里永远找不到，旧逻辑就让每个任务每次发送前都重切一遍（飞龙在天2 一天刷了
+# 700+ 条 auto_switch 失败、反复滚动列表，任务一条也没发出去）。这里两点：
+#   ①默认群切不过去时退而试白名单里的其他群，能切过去就先在那个群里跑；
+#   ②所有候选都切不过去就冷却一段时间，冷却期内直接按原判定拒绝，不再反复 OCR。
+_SWITCH_BACKOFF = {"target": "", "until": 0.0}
+SWITCH_BACKOFF_SEC = 600
+
+
 def _ensure_chat(cfg, win, task=None, img=None):
     """群校验 + 自动切群：不在目标群时切到默认群，切完必须重新校验通过。
 
@@ -3122,22 +3132,51 @@ def _ensure_chat(cfg, win, task=None, img=None):
         target = switch_name or (needles[0] if needles else "") or safety.default_target(cfg)
         if not target:
             raise first
-        try:
-            act.switch_chat(cfg, win, target)
-        except Exception as exc:  # ActError / 窗口丢失都算切换失败，不影响原判定
-            _record_switch(cfg, task, target, False, why=str(exc))
+        now = time.time()
+        if _SWITCH_BACKOFF.get("target") == target and now < float(_SWITCH_BACKOFF.get("until") or 0):
+            # 上次把候选都试遍了也切不过去：冷却期内不再逐条重试，直接拒发
             raise first
-        img2 = capture.capture(win)
-        try:
-            info = safety.verify_target(cfg, capture.title_crops(img2, cfg), **extra)
-        except safety.GuardError as second:
-            path = snapshot(cfg, win, "wrong-chat-switch")
-            _record_switch(cfg, task, target, False, why=str(second), shot=path)
-            raise second
-        _record_switch(cfg, task, target, True, title=info.get("title_text"))
-        _GROUP_STATE["name"] = info.get("matched") or target
-        _GROUP_STATE["silent_since"] = time.time()
-        return info, img2
+        # 任务级群（乱斗百级群等）不许拿别的群兜底；默认群才可以退到白名单其他群
+        candidates = [target]
+        if not switch_name:
+            try:
+                for cand in safety.target_candidates(cfg):
+                    cand = str(cand or "").strip()
+                    if cand and cand not in candidates:
+                        candidates.append(cand)
+            except Exception:
+                # 白名单读不出就只试默认群，别让兜底逻辑把正常切群也带崩
+                pass
+            candidates = candidates[:4]
+        last_exc = None
+        for cand in candidates:
+            try:
+                act.switch_chat(cfg, win, cand)
+            except Exception as exc:  # ActError / 窗口丢失都算切换失败，不影响原判定
+                last_exc = exc
+                # 默认群失败必记（这是用户要改配置的信号）；兜底候选失败先忍着，
+                # 全部失败时下面汇总成一条，避免一次发送刷 4 条一样的日志
+                if cand == target:
+                    _record_switch(cfg, task, cand, False, why=str(exc))
+                continue
+            img2 = capture.capture(win)
+            try:
+                info = safety.verify_target(cfg, capture.title_crops(img2, cfg), **extra)
+            except safety.GuardError as second:
+                last_exc = second
+                path = snapshot(cfg, win, "wrong-chat-switch")
+                _record_switch(cfg, task, cand, False, why=str(second), shot=path)
+                continue
+            _record_switch(cfg, task, cand, True, title=info.get("title_text"))
+            _SWITCH_BACKOFF.update(target="", until=0.0)
+            _GROUP_STATE["name"] = info.get("matched") or cand
+            _GROUP_STATE["silent_since"] = time.time()
+            return info, img2
+        _SWITCH_BACKOFF.update(target=target, until=time.time() + SWITCH_BACKOFF_SEC)
+        _record_switch(cfg, task, target, False,
+                       why="%s；候选 %s 都切不过去，%d 秒内不再尝试切群"
+                           % (last_exc or "切群失败", "/".join(candidates), SWITCH_BACKOFF_SEC))
+        raise first
     except safety.GuardError:
         raise
     except Exception:
@@ -3250,7 +3289,8 @@ def _send_plain(cfg, win, scale, text, wait=1.5):
     with act.SEND_LOCK:
         _guard_chat(cfg, win)
         typed = act.type_into_composer(cfg, win, scale, text)
-        confirm = act.confirm_sent(cfg, win, scale, text)
+        confirm = act.confirm_sent(cfg, win, scale, text,
+                                   pasted=bool((typed or {}).get("verified")))
         time.sleep(wait)
     return {"command": text, "ok": bool(confirm.get("ok")), "verified": typed["verified"]}
 
@@ -3546,7 +3586,8 @@ def _burst_send(cfg, win, scale, commands, gap=0.8):
                 try:
                     _guard_chat(cfg, win)
                     typed = act.type_into_composer(cfg, win, scale, text)
-                    confirm = act.confirm_sent(cfg, win, scale, text)
+                    confirm = act.confirm_sent(cfg, win, scale, text,
+                                               pasted=bool((typed or {}).get("verified")))
                     item.update(ok=bool(confirm.get("ok")),
                                 verified=typed["verified"])
                     item.pop("why", None)
@@ -9048,6 +9089,21 @@ def _run_paiwei(cfg, win, scale, state):
             "target": target["rank"], "results": [result]}
 
 
+# 静默时段跳过日志限频（2026-12-17 日志复盘）：好运气一晚上刷了 471 条一模一样的
+# 「skipped_quiet 01:00-08:00」，日志全部上传，纯噪声。同任务同时段 10 分钟一条。
+_QUIET_LOG_LAST = {}
+QUIET_LOG_EVERY_SEC = 600
+
+
+def _record_quiet_skip(cfg, task, span):
+    key = (task, span)
+    now = time.time()
+    if now - float(_QUIET_LOG_LAST.get(key) or 0) < QUIET_LOG_EVERY_SEC:
+        return
+    _QUIET_LOG_LAST[key] = now
+    record(cfg, "skipped_quiet", task=task, span=span)
+
+
 def execute_spend(cfg, state, task, execute, reason=""):
     """花钻任务：属性查询 → 钻石门槛 → 寻宝召唤+自动打 / 摘星斩杀线扫荡。"""
     name = task["name"]
@@ -9057,7 +9113,7 @@ def execute_spend(cfg, state, task, execute, reason=""):
 
     quiet = safety.in_quiet_hours(cfg)
     if quiet:
-        record(cfg, "skipped_quiet", task=name, span=quiet)
+        _record_quiet_skip(cfg, name, quiet)
         return {"task": name, "status": "skipped", "why": "静默时段 %s" % quiet}
     try:
         safety.check_daily_limit(cfg, state)
@@ -9258,7 +9314,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
     # 世界boss 等 24 小时任务带 ignore_quiet，静默时段也不停
     quiet = None if task.get("ignore_quiet") else safety.in_quiet_hours(cfg, now)
     if quiet:
-        record(cfg, "skipped_quiet", task=name, span=quiet)
+        _record_quiet_skip(cfg, name, quiet)
         return {"task": name, "status": "skipped", "why": "静默时段 %s" % quiet}
     try:
         safety.check_daily_limit(cfg, state)
@@ -9527,7 +9583,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             record(cfg, "act_failed", task=name, reason=str(exc), shot=path)
             return {"task": name, "status": "failed", "why": str(exc)}
 
-        result = act.confirm_sent(cfg, win, scale, text)
+        result = act.confirm_sent(cfg, win, scale, text, pasted=bool((typed or {}).get("verified")))
         state.mark_fired(name)
         state.consume_slot(task)  # at 任务发送成功后占掉这个时点，同一分钟不再重发
         path = snapshot(cfg, win, "after-" + name)
@@ -9591,7 +9647,8 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                     time.sleep(gap)
                     try:
                         typed = act.type_into_composer(cfg, win, scale, text)
-                        result = act.confirm_sent(cfg, win, scale, text)
+                        result = act.confirm_sent(cfg, win, scale, text,
+                                                  pasted=bool((typed or {}).get("verified")))
                         record(cfg, "sent", task=name, command=text,
                                verified=typed["verified"], confirm=result, retry=attempt)
                     except act.ActError as exc:

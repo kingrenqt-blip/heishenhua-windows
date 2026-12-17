@@ -868,13 +868,21 @@ def _placeholder(cfg):
     return send_cfg.get("composer_placeholder", "") if hasattr(send_cfg, "get") else ""
 
 
+# 占位文案的 OCR 变体（2026-12-17 日志复盘）：空输入框会显示「长按鼠标语音输入」，
+# OCR 常读成「怅按鼠标语音输入」这类近形字，只比对配置里那一条会把「空框」当成
+# 有内容，于是每条指令都判「超时未确认」。命中这些关键词就按空框处理。
+COMPOSER_PLACEHOLDER_HINTS = ("语音输入", "按住说话", "长按说话")
+
+
 def composer_empty(cfg, win):
     # 空输入框会显示占位文案，不能当成"有内容"；Windows 版占位文案由配置给出
     from . import ocr
 
     ph = _placeholder(cfg)
     blob = composer_blob(cfg, win)
-    return blob == "" or (bool(ph) and blob == ocr.normalize(ph))
+    if blob == "" or (bool(ph) and blob == ocr.normalize(ph)):
+        return True
+    return any(h in blob for h in COMPOSER_PLACEHOLDER_HINTS)
 
 
 OCR_CONFUSIONS = {
@@ -1218,8 +1226,14 @@ def _find_button(win, scale, label, region=SEND_BUTTON_REGION):
     return None
 
 
-def confirm_sent(cfg, win, scale, text, timeout=None):
-    """回执确认：输入框必须回到空态（只有发送出去才会这样），且 outgoing 区内容变化。"""
+def confirm_sent(cfg, win, scale, text, timeout=None, pasted=False):
+    """回执确认：输入框必须回到空态（只有发送出去才会这样），且 outgoing 区内容变化。
+
+    pasted=True：调用方已经验证过「粘贴进输入框的就是这条指令」（type_into_composer
+    的 verified）。2026-12-17 日志复盘发现同一指令反复发（财富/状态/技能）时，
+    outgoing 区内容不变 → 永远判不了发送成功，两台 VM 一天约一半的指令都记成
+    「超时未确认」，六界应援也因此不入库。粘贴已验证 + 输入框已空 = 已发出。
+    """
     from . import ocr
 
     timeout = float(timeout if timeout is not None else cfg.send.get("confirm_timeout_sec", 6))
@@ -1241,7 +1255,7 @@ def confirm_sent(cfg, win, scale, text, timeout=None):
         attempts += 1
         after = _outgoing_blob(cfg, win)
         changed = after != before
-        if composer_empty(cfg, win) and changed:
+        if composer_empty(cfg, win) and (changed or pasted):
             return _done({"ok": True, "matched_text": bool(want) and want in after, "attempts": attempts})
         time.sleep(0.4)
     # 2026-11-28（两台 VM 实测）：outgoing 区在某些窗口尺寸/缩放下整段 OCR
@@ -1250,7 +1264,7 @@ def confirm_sent(cfg, win, scale, text, timeout=None):
     # 输赢、zhengba_halt 也解不掉，最终「争霸任务一条都不做」。
     # 兜底：outgoing 区完全读不出内容时，只认「输入框已被清空」——只有真的
     # 发出去了输入框才会空，点空/失焦时文字还在框里，不会误判。
-    if composer_empty(cfg, win) and not before and not after:
+    if composer_empty(cfg, win) and (pasted or (not before and not after)):
         return _done({"ok": True, "matched_text": False, "attempts": attempts,
                       "note": "outgoing 区读不出内容，按输入框已清空确认发送"})
     return _done({
