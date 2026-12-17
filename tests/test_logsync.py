@@ -132,6 +132,41 @@ class TestGitSync(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(checkout, "龙霸天")))
         self.assertTrue(os.path.isdir(os.path.join(checkout, "好运气")))
 
+    def test_remote_truncated_same_folder_keeps_local_snapshot(self):
+        """远端把同一个号的文件截短后，再同步必须成功且以本机整份快照为准。
+
+        2026-12-17 事故：另一处写入把 龙霸天 当天 jsonl 压成 2 行，之后每轮
+        pull --rebase 都撞同一个冲突，日志上传卡死一上午。
+        """
+        self.assertEqual(logsync.sync_once(self.cfg, "龙霸天")["status"], "sent")
+        other = os.path.join(self.dir, "other")
+        subprocess.run(["git", "clone", self.remote, other],
+                       check=True, capture_output=True)
+        folder = os.path.join(other, "龙霸天")
+        with open(os.path.join(folder, "20261205", "20261205.jsonl"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{}\n")
+        with open(os.path.join(folder, "mission.log"), "w", encoding="utf-8") as fh:
+            fh.write("截断\n")
+        subprocess.run(["git", "-c", "user.name=other", "-c", "user.email=other@localhost",
+                        "commit", "-am", "truncated"], cwd=other, check=True,
+                       capture_output=True)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=other, check=True,
+                       capture_output=True)
+
+        with open(os.path.join(self.cfg.state_dir, "mission.log"), "a", encoding="utf-8") as fh:
+            fh.write("新增一行\n")
+        out = logsync.sync_once(self.cfg, "龙霸天")
+        self.assertEqual(out["status"], "sent", out)
+        checkout = os.path.join(self.dir, "after")
+        subprocess.run(["git", "clone", self.remote, checkout],
+                       check=True, capture_output=True)
+        with open(os.path.join(checkout, "龙霸天", "mission.log"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("秘境日志", text)
+        self.assertIn("新增一行", text)
+        self.assertNotIn("截断", text)
+
     def test_bad_remote_and_disabled_config_do_not_raise(self):
         bad = make_cfg(os.path.join(self.dir, "bad"), os.path.join(self.dir, "missing.git"))
         add_sources(bad)

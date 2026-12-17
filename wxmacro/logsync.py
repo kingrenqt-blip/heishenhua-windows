@@ -94,10 +94,12 @@ def _git_env():
 
 
 def _self_heal(root, git, env):
-    """修复常见卡死：半途 rebase、陈旧 index.lock。任何失败都忽略，交给后续步骤判定。"""
+    """修复常见卡死：半途 rebase/merge、陈旧 index.lock。任何失败都忽略，交给后续步骤判定。"""
     git_dir = os.path.join(root, ".git")
     if any(os.path.isdir(os.path.join(git_dir, d)) for d in ("rebase-merge", "rebase-apply")):
         _run([git, "rebase", "--abort"], root, env, check=False)
+    if os.path.isfile(os.path.join(git_dir, "MERGE_HEAD")):
+        _run([git, "merge", "--abort"], root, env, check=False)
     lock = os.path.join(git_dir, "index.lock")
     if os.path.isfile(lock):
         try:
@@ -105,6 +107,23 @@ def _self_heal(root, git, env):
                 os.remove(lock)
         except OSError:
             pass
+
+
+def _integrate_remote(root, git, env):
+    """把 origin/main 并进本地，冲突一律以本机为准。
+
+    本机 state_dir 里的日志是整份快照（每天一个 jsonl + 累计 mission.log），
+    进这里之前刚拷过，冲突时本机内容不会比远端旧；别的微信号目录不会冲突，
+    照常并进来。2026-12-17 实测：远端有一次把当天日志截成 2 行，之后每轮
+    pull --rebase 都撞同一个冲突，自愈只中止不解决，上传整整卡死一上午。
+    """
+    _run([git, "fetch", "origin", "main"], root, env)
+    merged = _run([git, "-c", "user.name=wxmacro-log-uploader",
+                   "-c", "user.email=wxmacro-log-uploader@localhost",
+                   "merge", "-X", "ours", "--no-edit", "origin/main"], root, env, check=False)
+    if merged.returncode != 0:
+        _run([git, "merge", "--abort"], root, env, check=False)
+        raise LogSyncError(_clean_error(merged.stderr or merged.stdout))
 
 
 def sync_once(cfg, instance):
@@ -150,14 +169,10 @@ def sync_once(cfg, instance):
             committed = True
         remote = _run([git, "ls-remote", "--heads", "origin", "main"], root, env)
         if remote.stdout.strip():
-            pulled = _run([git, "pull", "--rebase", "origin", "main"], root, env, check=False)
-            if pulled.returncode != 0:  # 半途 rebase 会卡死后续所有同步，先中止再重试
-                _run([git, "rebase", "--abort"], root, env, check=False)
-                _run([git, "pull", "--rebase", "origin", "main"], root, env)
+            _integrate_remote(root, git, env)
         pushed = _run([git, "push", "origin", "HEAD:main"], root, env, check=False)
         if pushed.returncode != 0:
-            _run([git, "rebase", "--abort"], root, env, check=False)
-            _run([git, "pull", "--rebase", "origin", "main"], root, env)
+            _integrate_remote(root, git, env)
             pushed = _run([git, "push", "origin", "HEAD:main"], root, env, check=False)
         if pushed.returncode != 0:
             raise LogSyncError(_clean_error(pushed.stderr or pushed.stdout))
