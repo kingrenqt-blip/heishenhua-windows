@@ -3100,6 +3100,9 @@ def _task_group(cfg, task):
 #   ②所有候选都切不过去就冷却一段时间，冷却期内直接按原判定拒绝，不再反复 OCR。
 _SWITCH_BACKOFF = {"target": "", "until": 0.0}
 SWITCH_BACKOFF_SEC = 600
+# 单个群「列表+搜索都找不到」的冷却：同一个群 10 分钟内不重复滚列表，
+# 否则一轮兜底要在几个不存在的群上各滚 8 屏再各搜一次，任务全被拖住。
+_SWITCH_DEAD = {}
 
 
 def _ensure_chat(cfg, win, task=None, img=None):
@@ -3148,12 +3151,15 @@ def _ensure_chat(cfg, win, task=None, img=None):
                 # 白名单读不出就只试默认群，别让兜底逻辑把正常切群也带崩
                 pass
             candidates = candidates[:4]
+        candidates = [c for c in candidates
+                      if now - float(_SWITCH_DEAD.get(c) or 0) >= SWITCH_BACKOFF_SEC] or [target]
         last_exc = None
         for cand in candidates:
             try:
                 act.switch_chat(cfg, win, cand)
             except Exception as exc:  # ActError / 窗口丢失都算切换失败，不影响原判定
                 last_exc = exc
+                _SWITCH_DEAD[cand] = time.time()
                 # 默认群失败必记（这是用户要改配置的信号）；兜底候选失败先忍着，
                 # 全部失败时下面汇总成一条，避免一次发送刷 4 条一样的日志
                 if cand == target:
@@ -3168,6 +3174,7 @@ def _ensure_chat(cfg, win, task=None, img=None):
                 _record_switch(cfg, task, cand, False, why=str(second), shot=path)
                 continue
             _record_switch(cfg, task, cand, True, title=info.get("title_text"))
+            _SWITCH_DEAD.pop(cand, None)
             _SWITCH_BACKOFF.update(target="", until=0.0)
             _GROUP_STATE["name"] = info.get("matched") or cand
             _GROUP_STATE["silent_since"] = time.time()
@@ -9740,7 +9747,8 @@ def _record_log_upload(cfg, out):
            committed=out.get("committed"))
 
 
-def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop_epoch=None):
+def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop_epoch=None,
+             on_tick=None):
     token = _stop_ctx.set(stop_event) if stop_event is not None else None
     cfg_token = _stop_cfg_ctx.set(cfg)
     # 本轮启动时记下 epoch：停止广播比它新才拦，保证「停止→启动」能立刻恢复
@@ -9748,6 +9756,13 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
     try:
         while not (stop_event is not None and stop_event.is_set()):
             try:
+                # 控制台的跨天恢复等轻量回调放在截图前，窗口异常也不能阻断日期复位。
+                if on_tick is not None:
+                    try:
+                        on_tick()
+                    except Exception as exc:
+                        record(cfg, "tick_callback_error",
+                               why="%s: %s" % (type(exc).__name__, exc))
                 # 日志定时上传（2026-12-05）：放在截图之前，让截图异常前产生的日志
                 # 也有机会被上传；独立后台线程执行，不阻塞本 tick 的任务派发。
                 logsync.maybe_upload(

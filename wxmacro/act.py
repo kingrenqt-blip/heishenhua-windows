@@ -181,6 +181,7 @@ SEND_LOCK = ProcessSendLock(_make_send_lock())
 
 # Windows 虚拟键码；cmd() 在 Windows 上语义为 Ctrl 组合键，同名保留以对齐接口
 KEY_A, KEY_V, KEY_RETURN = 0x41, 0x56, 0x0D
+KEY_F, KEY_ESCAPE = 0x46, 0x1B
 KEY_CMD = 0x11  # VK_CONTROL
 KEY_DELETE, KEY_FORWARD_DELETE = 0x2E, 0x2E
 COMPOSER_PLACEHOLDER = ""  # 实际占位文案从 cfg.send.composer_placeholder 读
@@ -586,6 +587,81 @@ def _match_search_row(lines, name):
     return partial[0] if len(partial) == 1 else None
 
 
+# 顶部搜索框兜底切群（2026-12-18 用户要求：不要用固定坐标找群，走顶部搜索框输入群名）。
+# 列表匹配不上的常见原因：①②圈号被 OCR 读丢、群名带 emoji、同名前缀的两个群互相
+# 干扰成「多义匹配」、群沉到列表很后面。这些用搜索都能直接定位。
+# Windows 微信点搜索结果直接切主窗口会话；Mac 微信 4.x 可能开「搜一搜」新窗口，
+# 所以 Mac 默认不启用，配置 target.search_switch=true 才打开。
+SEARCH_BOX_REGION = (0.0, 0.0, 0.32, 0.10)      # 顶部左侧搜索框（占位文字「搜索」）
+SEARCH_RESULT_REGION = (0.0, 0.03, 0.45, 0.85)  # 搜索下拉结果面板
+# 结果区里的分类标题/入口，不是可点的会话行
+SEARCH_NOISE = ("搜索网络", "搜一搜", "更多", "聊天记录", "联系人", "公众号", "群聊")
+
+
+def _search_switch_enabled(cfg):
+    raw = getattr(cfg, "target", None) or {}
+    val = raw.get("search_switch") if hasattr(raw, "get") else None
+    if val is not None:
+        return bool(val)
+    return os.name == "nt"
+
+
+def _focus_search_box(cfg, win):
+    """优先用 OCR 点「搜索」占位框，比直接发 Ctrl/Cmd+F 可靠——快捷键失灵时群名会
+    被敲进聊天输入框。找不到占位文字（已聚焦/有内容）就退回快捷键。"""
+    from . import capture, ocr
+
+    img = capture.capture(win)
+    scale = capture.pixel_scale(win, img)
+    full = capture.size_of(img)
+    ox, oy, _, _ = capture.rect_from_region(SEARCH_BOX_REGION, full)
+    for line in ocr.recognize(capture.crop_ratio(img, SEARCH_BOX_REGION)):
+        if "搜索" not in line.text:
+            continue
+        sx, sy = to_screen(win, scale, ox + line.x + line.w / 2.0, oy + line.y + line.h / 2.0)
+        click(sx, sy, pause=0.1)
+        time.sleep(0.3)
+        return True
+    return False
+
+
+def _switch_via_search(cfg, win, name, wait=1.0):
+    """列表里翻不到时：顶部搜索框输入群名 → 点匹配的那条结果。找不到返回 False。"""
+    from . import capture, ocr
+
+    if not _focus_search_box(cfg, win):
+        cmd(KEY_F)
+        time.sleep(0.4)
+    cmd(KEY_A)          # 清掉上次搜索残留，再敲本次群名
+    key(KEY_DELETE)
+    time.sleep(0.15)
+    inject_text(name)
+    time.sleep(1.2)     # 等搜索结果出来
+    img = capture.capture(win)
+    scale = capture.pixel_scale(win, img)
+    full = capture.size_of(img)
+    lines = [l for l in ocr.recognize(capture.crop_ratio(img, SEARCH_RESULT_REGION))
+             if not any(t in l.text for t in SEARCH_NOISE)]
+    line = _match_search_row(lines, name)
+    if line is None:
+        # 没找到：清空已敲进去的文字再退出搜索，避免群名残留在搜索框/输入框里
+        cmd(KEY_A)
+        key(KEY_DELETE)
+        key(KEY_ESCAPE)
+        time.sleep(0.2)
+        return False
+    ox, oy, _, _ = capture.rect_from_region(SEARCH_RESULT_REGION, full)
+    sx, sy = to_screen(win, scale, ox + line.x + line.w / 2.0, oy + line.y + line.h / 2.0)
+    origin = pointer_location() if _restore_pointer_enabled(cfg) else None
+    try:
+        click(sx, sy, pause=0.15)
+        time.sleep(max(0.5, float(wait)))
+    finally:
+        if origin is not None:
+            restore_pointer(origin)
+    return True
+
+
 def switch_chat(cfg, win, name, wait=1.0):
     """在左侧会话列表里点目标群那一行，把会话切过去（自动切群用）。
 
@@ -633,7 +709,10 @@ def switch_chat(cfg, win, name, wait=1.0):
             if line is not None:
                 break
     if line is None:
-        raise ActError("切群失败：左侧会话列表里没看到「%s」（上下翻过列表也没有）" % name)
+        # 列表翻遍也没有：走顶部搜索框再试一次（2026-12-18）。Mac 默认不启用。
+        if _search_switch_enabled(cfg) and _switch_via_search(cfg, win, name, wait=wait):
+            return True
+        raise ActError("切群失败：左侧会话列表里没看到「%s」（上下翻过列表也没有，搜索同样没结果）" % name)
 
     # 滚动后列表还可能惯性位移：点之前再截一次重新定位，宁可多跑一次 OCR，
     # 也不能点错行（2026-11-28 实测：滚动后直接点，落在隔壁那群上）
