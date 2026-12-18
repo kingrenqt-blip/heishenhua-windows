@@ -1994,16 +1994,19 @@ class Mission:
                 return new
             if new != pre:
                 scheduler._note_group_reply(self.cfg)
+                self._note_mijing_busy(new, text)
                 return new
             # 与上次逐字相同：先记着，给机器人留够回复时间再用它
             stale = new
             if allow_stale and time.time() - sent_at >= stale_after:
                 self.log("「%s」回复与上次完全相同（状态没变），按当前状态继续" % text)
                 scheduler._note_group_reply(self.cfg)
+                self._note_mijing_busy(new, text)
                 return new
         # 超时：allow_stale 的幂等查询退回「最后读到的那条」，其余仍返回空
         if stale and allow_stale:
             scheduler._note_group_reply(self.cfg)
+            self._note_mijing_busy(stale, text)
             return stale
         self._log_foreign_once()
         # 2026-12-11 用户：机器人异常/自动回复失效时不切群。把秘境等任务的
@@ -2013,6 +2016,22 @@ class Mission:
         except Exception:
             pass
         return ""
+
+    def _note_mijing_busy(self, blob, text):
+        """任何指令被打回「秘境战斗未结束」时记一笔，主循环下一轮直接出手。
+
+        2026-12-18 实机（飞龙在天2）：战斗中的状态页 OCR 读不出「战斗进行中」，
+        主循环只会反复发「秘境 / 探索地点 / 搜索资源」，每条都被这条回执挡回，
+        聊天停在「❌ 秘境战斗未结束」，一条技能都不发。回执本身比状态页可靠，
+        记下来让主循环跳过状态查询、直接进 fight。
+        """
+        if not blob or str(text).startswith("秘境#"):
+            return
+        if "秘境战斗未结束" not in blob and "请先完成秘境" not in blob:
+            return
+        self.data["mijing_busy_at"] = time.time()
+        self._save()
+        self.log("指令「%s」被「秘境战斗未结束」挡回，下一轮直接出手" % text, "warn")
 
     def _log_foreign_once(self):
         """超时且只读到别人的回复时留一条日志：能直接看出是不是「我的称呼」配错了。
@@ -2078,6 +2097,17 @@ class Mission:
                     if scheduler.zhaixing_active(self.cfg):
                         self._phase = "等待摘星楼"
                         self.stop_flag.wait(20)
+                        continue
+                    # 2026-12-18：任何指令被「秘境战斗未结束」挡回（见 send_wait 的
+                    # _note_mijing_busy）就说明确实还在战斗里。状态页可能读不出战斗行，
+                    # 这时别再查状态，直接出手；标记只触发一次，后续挡回会重新记。
+                    busy_at = float(self.data.get("mijing_busy_at") or 0)
+                    if busy_at and time.time() - busy_at < 300:
+                        self.data.pop("mijing_busy_at", None)
+                        self._save()
+                        self.log("收到「秘境战斗未结束」回执，跳过状态查询直接出手", "warn")
+                        self._phase = "战斗"
+                        self.fight()
                         continue
                     self._seed_counts()
                     if self._finished:

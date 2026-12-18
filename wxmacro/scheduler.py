@@ -2866,7 +2866,10 @@ def _clear_mijing_battle(cfg, win, scale, hits=5):
                 return False
             blob = _query_reply(
                 cfg, win, scale, "秘境#a",
-                accept=lambda b: bool(RE_MIJING_FIGHT.search((b or "").replace(" ", ""))),
+                # 2026-12-18：回执又是「秘境战斗未结束」时也要认，说明这一击没落地/
+                # 战斗还没完，继续打；旧逻辑 accept 不认它 → 直接判打不动放弃。
+                accept=lambda b: (bool(RE_MIJING_FIGHT.search((b or "").replace(" ", "")))
+                                  or _mijing_busy(b)),
                 timeout=12, attempts=1)
             if not blob:
                 return False
