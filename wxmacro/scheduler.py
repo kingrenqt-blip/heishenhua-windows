@@ -3953,7 +3953,7 @@ def _is_zhengba_reply(block):
 
 
 def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0, accept=None,
-                           tail=0):
+                           tail=0, ignore_fast=False):
     """连发技能后统一读一次消息区，返回本轮新增回复拼成的文本。
 
     收到 want 条新回复就立刻返回（不等满 timeout）；读不到（截图失败/OCR 空）
@@ -3962,9 +3962,11 @@ def _collect_burst_replies(cfg, win, pre_block, want=4, settle=1.2, timeout=5.0,
     tail: 超时后额外把最后 tail 个块也拼进来。机器人对「活动已结束」的回复每轮
     都一模一样，按文本找 pre_block 会把新一轮同文回复误当成旧块（new 为空），
     导致永远判不到 halt；拼上最后几块兜底（2026-12-01 乱斗空刷的原因）。
+    ignore_fast: 2026-12-18 用户：争霸必须读到「未应援/无法发起进攻」这条回复，
+    快模式下也不缩短 settle/timeout（否则每轮读空，一整场白发技能）。
     """
     send_cfg = getattr(cfg, "send", None) or {}
-    if hasattr(send_cfg, "get") and send_cfg.get("fast", False):
+    if hasattr(send_cfg, "get") and send_cfg.get("fast", False) and not ignore_fast:
         # 2026-12-11 用户：发技能「发完即走、不等回复」。快模式下只极短嗅探一次
         # 回复判散场/击杀，不再按 settle/timeout 长等。
         settle = min(settle, 0.1)
@@ -4492,10 +4494,13 @@ _HEHUAN_ALIVE_KEYS = (
     "已有合欢魔主", "请先完成当前战斗",
 )
 _HEHUAN_GONE_KEYS = ("没有你召唤", "已消散", "消散", "不存在", "已被击杀", "已被击败")
+# 2026-12-18 用户：额度耗尽回执原文是「❌ ⚠️今日合欢魔主召唤次数已用尽（上限5次），
+# 请明日0点重置后再来！」。OCR 偶发丢「用尽」两字，用这句专属措辞兜底。
+_HEHUAN_EXHAUSTED_KEYS = ("今日合欢魔主召唤次数", "重置后再来")
 _HEHUAN_REFUSE_KEYS = (
     "无法召唤", "召唤失败", "次数已用完", "次数用尽", "次数已用尽", "用尽", "用完",
     "召唤次数已达", "已达上限", "召唤冷却中", "不在召唤时间",
-)
+) + _HEHUAN_EXHAUSTED_KEYS
 # 实测召唤成功也可能直接返回技能战报，不一定带「已召唤」；但「我的状态」等
 # 无关回执绝不能落入成功兜底，否则会虚增次数并对不存在的 boss 空放技能。
 _HEHUAN_SUMMON_OK_KEYS = ("已召唤", "召唤成功", "成功召唤", "boss累计伤害")
@@ -6251,6 +6256,25 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                                   or any(k in b for k in _HEHUAN_GONE_KEYS + _HEHUAN_REFUSE_KEYS)),
             )
             if not blob:
+                # 2026-12-18 用户（好运气）：额度用尽回执是固定文案，半小时一次完全
+                # 相同，_query_reply 只认「新增块」的去重会把它当成旧块过滤掉 → 整天
+                # 每轮都「召唤回复读不出」、台账一直 0/5、反复空召唤（当天实测 30 轮）。
+                # 读不出时再按「自己这条指令之后」扫一眼屏幕：只要自己这条指令下方就
+                # 是这句用尽回执，就按游戏回执把台账校准到 5 并当天停发。
+                onscreen = ""
+                try:
+                    lines = ocr.recognize(capture.crop_ratio(capture.capture(win),
+                                                             cfg.region("messages")))
+                    cut = _own_cmd_index(lines, "合欢魔主")
+                    if cut is not None:
+                        onscreen = "".join(ocr.normalize(l.text) for l in lines[cut + 1:])
+                except Exception:
+                    onscreen = ""
+                if any(k in onscreen for k in _HEHUAN_EXHAUSTED_KEYS):
+                    have = mark_exhausted("game_reply_onscreen")
+                    return {"status": "skipped",
+                            "why": "游戏回执今日召唤次数已用尽，已校准 %d/%d，当天停止"
+                                   % (have, cap)}
                 # 召唤回复读不出：不知道有没有 boss，宁可不打（空打=刷屏报错）
                 return {"status": "skipped", "why": "召唤回复读不出，跳过本轮攻击"}
             alive = _hehuan_boss_alive(blob)
@@ -6261,7 +6285,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                             "why": "boss 已不在，今日已召唤 %d/%d 次，当天停止" % (have, cap)}
                 continue  # 未满额才当场重召一次；下一轮开头会检查空回执预算
             if not alive and _hehuan_refused(blob):
-                if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")):
+                if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")
+                       + _HEHUAN_EXHAUSTED_KEYS):
                     # 游戏明确告知当日额度耗尽：以游戏回执校准本地计数到 cap
                     # 并回写；不能只写 halt，留下旧的 3/5、4/5。
                     have = mark_exhausted("game_reply", blob)
@@ -6556,7 +6581,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
             return {"status": "failed", "why": "缺状态"}
         day = time.strftime("%Y-%m-%d")
         if (state.data.get("zhengba_halt") or "") == day:
-            return {"status": "skipped", "why": "今日未应援无法进攻，等明日 08:00 应援后自动恢复"}
+            return {"status": "skipped",
+                    "why": "今日未应援，已停发争霸技能（等下一场应援成功后自动恢复）"}
         sec = cfg.zhengba or {}
         skills = [str(s) for s in (sec.get("skills") or ["a"])]
         if not skills:
@@ -6642,8 +6668,12 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         cmds = ["争霸#%s" % s for s in skills]
         pre = _pre_sky_block(cfg, win)
         sends = _burst_send(cfg, win, scale, cmds)
+        # 2026-12-18 用户：回复「你尚未应援归属任意阵营，无法发起进攻！」= 没应援，
+        # 收到就停发争霸技能（下一场应援成功再发）。快模式也要等这条回复（最长 4 秒），
+        # 否则回复读空、每 5 分钟白发一整场。
         hit_blob = _collect_burst_replies(cfg, win, pre, want=len(cmds),
-                                          accept=_is_zhengba_reply)
+                                          accept=_is_zhengba_reply,
+                                          settle=1.0, timeout=4.0, ignore_fast=True)
         fired = [{"skill": s, "ok": snd["ok"]} for s, snd in zip(skills, sends)]
         if "不在进攻阶段" in hit_blob or "静待开战" in hit_blob:
             # 2026-12-02：游戏已收场（:50 之后）。记录清楚，下一轮按间隔再来。
@@ -6651,14 +6681,17 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                           task=(task or {}).get("name"), reply=hit_blob[:160])
             return {"status": "skipped", "fired": fired,
                     "why": "回复显示已过进攻时段（静待开战），本轮停止"}
-        if "未应援" in hit_blob or "尚未应援" in hit_blob:
+        if ("未应援" in hit_blob or "尚未应援" in hit_blob
+                or "无法发起进攻" in hit_blob):
             state.data["zhengba_halt"] = day
             state.save()
             record(cfg, "zhengba", action="halt", why="未应援", fired=fired)
             record_ledger(cfg, "zhengba", event="halt",
                           task=(task or {}).get("name"), why="未应援",
                           fired=fired, reply=hit_blob[:160])
-            return {"status": "halted", "why": "回复显示未应援，今日争霸停止（等明日应援）", "fired": fired}
+            return {"status": "halted",
+                    "why": "回复显示未应援/无法发起进攻，已停发争霸技能（下一场应援成功后恢复）",
+                    "fired": fired}
         record(cfg, "zhengba", action="fire", fired=fired, reply=hit_blob[:200],
                ready=ready_keys)
         record_ledger(cfg, "zhengba", event="fire",
