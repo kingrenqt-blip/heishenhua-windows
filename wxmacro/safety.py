@@ -22,6 +22,23 @@ class GuardError(Exception):
     pass
 
 
+class WeChatLoggedOut(GuardError):
+    """微信已退出登录/停在登录窗口：标题区必然对不上，所有发送都应暂缓等重新登录。
+
+    继承 GuardError 保证任何没来得及单独处理的调用方仍按「拒绝发送」处理，
+    绝不降级放行；调度/秘境在主路径上会先捕获本类型做挂起与限频告警。
+    """
+
+
+# 登录窗口特征词（2026-12-19 两台 Windows 全天被拒复盘）：只在标题校验已经失败时
+# 用来区分「微信掉线停在登录窗」和「切错群/群名变了」，宁可漏判也不误判。
+# 文案取自微信 4.x 登录窗（「仅传输文件」「扫码登录」）及常见中文/英文登录按钮。
+LOGIN_WINDOW_HINTS = (
+    "仅传输文件", "扫码登录", "手机微信扫码", "扫一扫登录", "使用手机微信",
+    "切换账号", "登录其他账号", "登录其他微信", "Scan to log in", "Log in with",
+)
+
+
 # 上次命中的候选区域下标：校验在每条指令发送前都会跑，命中过的区域先试，
 # 稳态只 OCR 一次；换了窗口布局/量准了 regions 也不会有副作用（试错就回退）。
 _LAST_GOOD_PROBE = {"idx": 0}
@@ -133,6 +150,40 @@ def verify_target(cfg, title_img, needles=None):
     if len(blobs) > 1:
         msg += " 备用区域也没命中: %r" % ([b or "<空>" for b in blobs[1:]],)
     raise GuardError(msg)
+
+
+def login_window_hit(blob):
+    """OCR 文本命中登录窗口特征词 → 返回命中的词，否则 ""。"""
+    b = ocr.normalize(blob or "")
+    if not b:
+        return ""
+    return next((k for k in LOGIN_WINDOW_HINTS if ocr.normalize(k) in b), "")
+
+
+def looks_logged_out(img):
+    """整窗截图 OCR 命中登录窗口特征词 → 返回命中词，否则 ""。
+
+    任何异常都按「没命中」处理：这只是把「掉线」和「切错群」分开的辅助判定，
+    判定失败时上层仍按原来的 GuardError 拒绝发送，安全语义不变。
+    """
+    if img is None:
+        return ""
+    try:
+        lines = ocr.recognize(img)
+    except Exception:
+        return ""
+    hit = login_window_hit("".join(ocr.normalize(l.text) for l in lines))
+    if hit:
+        return hit
+    # 「仅传输文件」这类登录窗小字整窗 OCR 可能漏读：放大 2 倍再试一次
+    try:
+        from . import capture
+
+        big = capture.upscale(img, 2)
+        lines = ocr.recognize(big)
+    except Exception:
+        return ""
+    return login_window_hit("".join(ocr.normalize(l.text) for l in lines))
 
 
 def fingerprint(lines):

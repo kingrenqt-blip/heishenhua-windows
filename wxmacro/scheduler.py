@@ -3380,6 +3380,31 @@ SWITCH_BACKOFF_SEC = 600
 # 否则一轮兜底要在几个不存在的群上各滚 8 屏再各搜一次，任务全被拖住。
 _SWITCH_DEAD = {}
 
+# 微信退出登录/停在登录窗口（2026-12-19 飞龙在天2、好运气两台 Windows 全天被拒）：
+# 登录窗标题也叫「微信」，find_window 会一直把它当主窗口返回，标题区校验必然对不上。
+# 旧逻辑把它当「不在目标群」去自动切群/自愈，日志写成「找不到群」并刷几百条/天。
+# 现在识别到登录界面就记一条 wechat_logged_out（10 分钟限频），并把调度循环整体
+# 挂起 LOGGED_OUT_RETRY_SEC 秒后再探测；恢复登录后下一 tick 自动接着跑。
+_LOGGED_OUT = {"until": 0.0, "last_log": 0.0}
+LOGGED_OUT_RETRY_SEC = 60
+LOGGED_OUT_LOG_EVERY_SEC = 600
+
+
+def _note_logged_out(cfg, task, why):
+    """识别到微信登录窗口：挂起调度 + 限频记一条告警。返回 why 方便直接抛出。"""
+    now = time.time()
+    _LOGGED_OUT["until"] = now + LOGGED_OUT_RETRY_SEC
+    if now - float(_LOGGED_OUT.get("last_log") or 0) >= LOGGED_OUT_LOG_EVERY_SEC:
+        _LOGGED_OUT["last_log"] = now
+        name = task.get("name") if isinstance(task, dict) else task
+        record(cfg, "wechat_logged_out", task=name, why=why)
+    return why
+
+
+def _logged_out_waiting(now=None):
+    now = time.time() if now is None else now
+    return now < float(_LOGGED_OUT.get("until") or 0)
+
 
 def _ensure_chat(cfg, win, task=None, img=None):
     """群校验 + 自动切群：不在目标群时切到默认群，切完必须重新校验通过。
@@ -3403,6 +3428,17 @@ def _ensure_chat(cfg, win, task=None, img=None):
     except safety.GuardError as exc:
         # except 块结束后 exc 会被删除，必须另存一份给下面的兜底 raise 用
         first = exc
+    # 先分辨是不是微信退出登录：登录窗标题区必然对不上，这绝不是「切错群」，
+    # 不能走自动切群（会被记成「群不存在」还触发 600 秒冷却）
+    try:
+        login_hit = safety.looks_logged_out(img)
+    except Exception:
+        login_hit = ""
+    if login_hit:
+        why = _note_logged_out(
+            cfg, task,
+            "微信已退出登录：窗口停在登录界面（识别到 %r），暂缓发送等待重新登录" % login_hit)
+        raise safety.WeChatLoggedOut(why)
     try:
         if not safety.auto_switch_enabled(cfg):
             raise first
@@ -9684,6 +9720,9 @@ def execute_spend(cfg, state, task, execute, reason=""):
     win, img, scale = prepare(cfg, state)
     try:
         info, img = _ensure_chat(cfg, win, name, img)
+    except safety.WeChatLoggedOut as exc:
+        # 微信退出登录：不截图/不记 guard_wrong_chat，挂起与告警已由 _note_logged_out 处理
+        return {"task": name, "status": "refused", "why": str(exc)}
     except safety.GuardError as exc:
         path = snapshot(cfg, win, "wrong-chat")
         record(cfg, "guard_wrong_chat", task=name, reason=str(exc), shot=path)
@@ -9983,6 +10022,9 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
     win, img, scale = prepare(cfg, state)
     try:
         info, img = _ensure_chat(cfg, win, name, img)
+    except safety.WeChatLoggedOut as exc:
+        # 微信退出登录：不截图/不记 guard_wrong_chat，挂起与告警已由 _note_logged_out 处理
+        return {"task": name, "status": "refused", "why": str(exc)}
     except safety.GuardError as exc:
         path = snapshot(cfg, win, "wrong-chat")
         record(cfg, "guard_wrong_chat", task=name, reason=str(exc), shot=path)
@@ -10486,6 +10528,15 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
                 # 网页控制台的开关写在磁盘上（另一个 State 实例），每轮先合并，
                 # 让页面上的启用/停用、时间改动在下一个 tick 就生效
                 state.refresh_task_cfg()
+                if _logged_out_waiting():
+                    # 微信已退出登录：不截图/不派发任何任务，等到下个探测点再看是否恢复
+                    gate_left = max(0.5, min(float(tick_sec),
+                                             float(_LOGGED_OUT["until"]) - time.time()))
+                    if stop_event is not None:
+                        stop_event.wait(gate_left)
+                    else:
+                        time.sleep(gate_left)
+                    continue
                 win = capture.find_window(cfg)
                 img = capture.capture(win)
                 # 乱斗/擂台散场或窗口结束后切回默认群（用户 2026-12-09 / 2026-12-13）；

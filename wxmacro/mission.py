@@ -2118,6 +2118,13 @@ class Mission:
                     self.log("窗口/权限异常：%s，10 秒后重试" % exc, "warn")
                     self._phase = "等待窗口"
                     self._sleep(10)
+                except safety.WeChatLoggedOut as exc:
+                    # 微信退出登录/停在登录窗：不要走自愈轮询（6 个动作全部 GuardError 刷屏），
+                    # 直接等待重新登录，调度循环同样已挂起
+                    self.log("等待微信重新登录：%s" % exc, "error")
+                    self._phase = "等待微信登录"
+                    consecutive_errors = 0
+                    self._sleep(60)
                 except safety.GuardError as exc:
                     if self._screen_black():
                         self.log("屏幕锁定或休眠，10 秒后重试", "warn")

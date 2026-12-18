@@ -228,6 +228,10 @@ def _matches(info, aliases):
         haystack = (title + " " + cls).lower()
         if not any(str(a).lower() in haystack for a in aliases):
             continue
+        # 登录窗口不是聊天主窗口（2026-12-19 复盘）：标题同样叫「微信」，
+        # 混进候选会被 find_window 当主窗口返回，所有任务对着登录窗空转。
+        if "login" in cls.lower():
+            continue
         if w["w"] < 320 or w["h"] < 240:
             continue
         out.append(Window(int(w["hwnd"]), int(w["pid"]), title,
@@ -447,7 +451,11 @@ def reveal_window(aliases):
         if restored:
             user32.ShowWindow(hwnd, SW_RESTORE)
             time.sleep(0.3)
-        ok, _msg = ensure_frontmost(target)
+        ok, msg = ensure_frontmost(target)
+        if not ok:
+            # 2026-12-19 复盘：旧逻辑丢弃 ok 恒返回 True，日志写「ok:true 已置前」
+            # 实际窗口停在后台/已退出登录，误导排查
+            return False, "找到 %r 但未能置前：%s" % (target.title or target.id, msg)
         return True, "已%s并激活 %r" % ("还原" if restored else "置前", target.title or target.id)
     except Exception as exc:
         return False, "激活窗口失败：%s" % exc
