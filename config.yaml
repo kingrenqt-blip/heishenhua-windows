@@ -1166,6 +1166,16 @@ tasks:
     weekdays: [4]
     record_reply: true
     reply_wait_sec: 8
+  # 20:00 起每 3 分钟独立随机发一次「九州#1～9」；确认发送后写回最新目标，
+  # 进攻仍按自己的 150 秒节奏执行，两个任务的每日次数互不占额。
+  - name: jiuzhou_directive
+    label: 九州随机指路
+    command: "九州#1"       # 占位；实际每次由 jiuzhou_random 重新生成 1～9
+    jiuzhou_random: true
+    interval_sec: 180
+    window: ["20:00-21:00"]
+    weekdays: [4]
+    daily_max: 20
   - name: jiuzhou_battle
     label: 九州进攻/防守
     command: "我的九州→九州进攻#a"

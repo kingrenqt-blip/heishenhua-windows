@@ -1816,6 +1816,8 @@ def _prepare_unlocked(cfg, state, pin=True):
 
 
 def task_command(cfg, task, state=None):
+    if task.get("jiuzhou_random"):
+        return "九州#%d" % random.randint(1, len(JIUZHOU_STATES))
     if task.get("liujie_action") == "support":
         if state is not None:
             text, _, _ = liujie_support_command(cfg, state)
@@ -7029,6 +7031,18 @@ JIUZHOU_CMD = {
 # 群里指挥/用户发「九州#5」时按这张表映射成州名，再发「前往#冀州」赶路。
 JIUZHOU_STATES = ("雍州", "徐州", "青州", "豫州", "冀州", "兖州",
                   "梁州", "荆州", "扬州")
+
+
+def _jiuzhou_day_state(state, day=None):
+    day = day or time.strftime("%Y-%m-%d")
+    data = state.data.setdefault("jiuzhou", {})
+    if data.get("day") != day:
+        data.update(day=day, mode=None, halt=None, probes=0,
+                    halt_day=None, halt_why=None, target=None, travel_at=0)
+        state.save()
+    return data
+
+
 _JIUZHOU_STATE_RE = "|".join(JIUZHOU_STATES)
 
 # 群里指路指令：只认非常明确的写法，避免把游戏播报误当成指令——
@@ -7680,11 +7694,7 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
     sec = cfg.jiuzhou or {}
     forced = str(sec.get("mode") or "auto").lower()
     day = time.strftime("%Y-%m-%d")
-    data = state.data.setdefault("jiuzhou", {})
-    if data.get("day") != day:
-        data.update(day=day, mode=None, halt=None, probes=0,
-                    halt_day=None, halt_why=None, target=None, travel_at=0)
-        state.save()
+    data = _jiuzhou_day_state(state, day)
 
     if data.get("halt_day") == day:
         return {"status": "skipped",
@@ -10022,6 +10032,15 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             return {"task": name, "status": "failed", "why": str(exc)}
 
         result = act.confirm_sent(cfg, win, scale, text, pasted=bool((typed or {}).get("verified")))
+        if task.get("jiuzhou_random") and result.get("ok"):
+            target = parse_jiuzhou_target(text)
+            if target:
+                data = _jiuzhou_day_state(state, now.strftime("%Y-%m-%d"))
+                if target != data.get("target"):
+                    data["travel_at"] = 0
+                data["target"] = target
+                state.save()
+                record_ledger(cfg, "jiuzhou", event="directive", cmd=text, target=target)
         state.mark_fired(name)
         state.consume_slot(task)  # at 任务发送成功后占掉这个时点，同一分钟不再重发
         path = snapshot(cfg, win, "after-" + name)

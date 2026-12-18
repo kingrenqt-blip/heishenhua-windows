@@ -6352,6 +6352,68 @@ class TestJiuzhouRoutine(unittest.TestCase):
             out = scheduler._run_jiuzhou(self.cfg, None, None, self.state)
         return out, sent
 
+    def test_random_directive_command_regenerates_in_range(self):
+        task = {"command": "九州#1", "jiuzhou_random": True}
+        with mock.patch.object(scheduler.random, "randint", side_effect=[1, 9, 5]) as rnd:
+            commands = [scheduler.task_command(self.cfg, task, self.state) for _ in range(3)]
+        self.assertEqual(commands, ["九州#1", "九州#9", "九州#5"])
+        self.assertEqual(rnd.call_args_list, [mock.call(1, 9)] * 3)
+
+    def _execute_random_directive(self, confirm_ok):
+        from wxmacro import act
+        task = {
+            "name": "jiuzhou_directive", "command": "九州#1",
+            "jiuzhou_random": True, "interval_sec": 180,
+            "window": ["20:00-21:00"], "weekdays": [4], "daily_max": 20,
+        }
+        fixed = datetime(2026, 12, 18, 20, 0, 0)
+        with mock.patch.object(scheduler.random, "randint", return_value=5), \
+                mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+                mock.patch("wxmacro.scheduler.safety.verify_target",
+                           return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
+                mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
+                mock.patch.object(act, "type_into_composer",
+                                  return_value={"verified": "ocr"}) as typed, \
+                mock.patch.object(act, "confirm_sent", return_value={"ok": confirm_ok}), \
+                mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
+        return out, typed
+
+    def test_random_directive_success_updates_today_target(self):
+        self.state.data["jiuzhou"] = {
+            "day": "2000-01-01", "mode": "defend", "target": "雍州",
+            "halt_day": "2000-01-01", "halt_why": "旧停发标记",
+        }
+        out, typed = self._execute_random_directive(confirm_ok=True)
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(typed.call_args[0][3], "九州#5")
+        data = self.state.data["jiuzhou"]
+        self.assertEqual(data["day"], "2026-12-18")
+        self.assertEqual(data["target"], "冀州")
+        self.assertIsNone(data["mode"])
+        self.assertIsNone(data["halt_day"])
+        self.assertEqual(data["travel_at"], 0)
+
+    def test_random_directive_unconfirmed_keeps_target(self):
+        self.state.data["jiuzhou"] = {"day": "2026-12-18", "target": "雍州"}
+        out, _ = self._execute_random_directive(confirm_ok=False)
+        self.assertEqual(out["status"], "sent-unconfirmed")
+        self.assertEqual(self.state.data["jiuzhou"]["target"], "雍州")
+
+    def test_random_directive_due_every_three_minutes_on_friday(self):
+        task = {
+            "name": "jiuzhou_directive", "command": "九州#1",
+            "jiuzhou_random": True, "interval_sec": 180,
+            "window": ["20:00-21:00"], "weekdays": [4], "daily_max": 20,
+        }
+        start = datetime(2026, 12, 18, 20, 0, 0).timestamp()
+        self.assertTrue(self.state.due(task, self.cfg, now=start)[0])
+        self.state.mark_fired(task["name"], when=start)
+        self.assertFalse(self.state.due(task, self.cfg, now=start + 179)[0])
+        self.assertTrue(self.state.due(task, self.cfg, now=start + 180)[0])
+        saturday = datetime(2026, 12, 19, 20, 3, 0).timestamp()
+        self.assertFalse(self.state.due(task, self.cfg, now=saturday)[0])
+
     def test_parse_defend_when_garrisoned(self):
         self.assertEqual(scheduler.parse_jiuzhou_mode("你正在雍州驻守，本宗已占领雍州"), "defend")
         self.assertEqual(scheduler.parse_jiuzhou_mode("本宗请用【九州防守#a】"), "defend")

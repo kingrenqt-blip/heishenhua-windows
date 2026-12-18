@@ -161,7 +161,8 @@ class TestWindowsPackage(unittest.TestCase):
             "cfg = Config.load(r'%s/config.yaml')\n"
             "by = {t['name']: t for t in cfg.tasks}\n"
             "for n in ('xiezu_a', 'xiezu_reward', 'feisheng_signup', 'feisheng_a',\n"
-            "          'feisheng_reward', 'jiuzhou_go', 'jiuzhou_battle', 'jiuzhou_reward'):\n"
+            "          'feisheng_reward', 'jiuzhou_go', 'jiuzhou_directive',\n"
+            "          'jiuzhou_battle', 'jiuzhou_reward'):\n"
             "    assert n in by, n\n"
             "assert by['xiezu_a']['weekdays'] == [0, 1, 2]\n"
             "assert by['xiezu_a']['window'] == ['20:00-20:16']\n"
@@ -176,7 +177,13 @@ class TestWindowsPackage(unittest.TestCase):
             "assert by['feisheng_reward']['enabled'] is False\n"
             "assert by['jiuzhou_battle']['routine'] == 'jiuzhou'\n"
             "assert by['jiuzhou_battle']['weekdays'] == [4]\n"
+            "assert by['jiuzhou_battle']['interval_sec'] == 150\n"
             "assert by['jiuzhou_go']['command'] == '前往#雍州'\n"
+            "assert by['jiuzhou_directive']['jiuzhou_random'] is True\n"
+            "assert by['jiuzhou_directive']['interval_sec'] == 180\n"
+            "assert by['jiuzhou_directive']['window'] == ['20:00-21:00']\n"
+            "assert by['jiuzhou_directive']['weekdays'] == [4]\n"
+            "assert by['jiuzhou_directive']['daily_max'] == 20\n"
             "print('OK')\n"
         ) % (WIN_ROOT, WIN_ROOT)
         out = subprocess.check_output(
