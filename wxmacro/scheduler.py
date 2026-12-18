@@ -2058,17 +2058,19 @@ def parse_role(blob):
     110 级会被算成第 10 层而不是第 11 层。必须优先「你的等级」。
     """
     out = {}
-    b = blob.replace(" ", "")
-    m = re.search(r"你的等级[：:](\d+)", b) or re.search(r"(?<!推荐)等级[：:](\d+)", b)
+    # 2026-12-19「飞龙在天2」角色回执是带 emoji 的分行排版（⭐ 等级：102 / 💰 金币...），
+    # OCR 可能读丢冒号或把全角空格读成空白 → 统一去掉所有空白，冒号可选。
+    b = re.sub(r"\s+", "", blob or "")
+    m = re.search(r"你的等级[：:]?(\d+)", b) or re.search(r"(?<!推荐)等级[：:]?(\d+)", b)
     if m:
         out["level"] = int(m.group(1))
-    m = re.search(r"金币[：:]([\d,]+)", blob.replace(" ", ""))
+    m = re.search(r"金币[：:]?([\d,]+)", b)
     if m:
         out["gold"] = int(m.group(1).replace(",", ""))
-    m = re.search(r"战力[：:]([\d,]+)", blob.replace(" ", ""))
+    m = re.search(r"战力[：:]?([\d,]+)", b)
     if m:
         out["power"] = int(m.group(1).replace(",", ""))
-    m = re.search(r"经验[：:]([\d.]+)亿/([\d.]+)亿", blob.replace(" ", ""))
+    m = re.search(r"经验[：:]?([\d.]+)亿/([\d.]+)亿", b)
     if m:
         out["exp"], out["exp_max"] = float(m.group(1)), float(m.group(2))
     return out

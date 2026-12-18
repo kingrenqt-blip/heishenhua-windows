@@ -290,6 +290,23 @@ class TestParsers(unittest.TestCase):
         hint = "❌ 该副本对你来说太简单了，请挑战更高层数，目前等级都102了，应该进入副本#10"
         self.assertEqual(scheduler._dd_level_from_blob(hint), (102, 10))
 
+    def test_parse_role_emoji_layout_reply(self):
+        # 2026-12-19 飞龙在天2 角色回执：emoji 分行排版，102 级 → 副本层数 102//10=10。
+        blob = ("@飞龙在天\n🎮 【飞龙在天2】\n━━━━━━━━━━━━━━━━\n"
+                "🆔 编号：2ZGTRW\n🏯 流派：佛教　🚻 女\n⭐ 等级：102\n"
+                "✨ 经验：25.5225亿/30亿\n❤️ 生命：62155/62155\n"
+                "💰 金币：132186834　💎 钻石：7000\n⚡ 战力：216181\n"
+                "━━━━━━━━━━━━━━━━")
+        role = scheduler.parse_role(blob)
+        self.assertEqual(role["level"], 102)
+        self.assertEqual(role["gold"], 132186834)
+        self.assertEqual(role["power"], 216181)
+        self.assertEqual(role["exp"], 25.5225)
+        self.assertEqual(role["exp_max"], 30.0)
+        self.assertEqual(max(1, min(20, role["level"] // 10)), 10)
+        # OCR 读丢冒号也要能读等级
+        self.assertEqual(scheduler.parse_role("⭐ 等级 102")["level"], 102)
+
     def test_parse_equip(self):
         # 实测格式（2026-11-19 真实 OCR）：阵灵名+觉醒进度% 跟在强化后面
         blob = (
