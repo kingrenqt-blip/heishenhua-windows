@@ -5535,6 +5535,13 @@ class TestOwnedBurstReplies(unittest.TestCase):
                 accept=scheduler._is_worldboss_attack_reply)
         self.assertIn("boss累计伤害", blob)
 
+    def test_mention_digit_suffix_accepts_base_role_name(self):
+        # 2026-12-19 飞龙在天2：微信号昵称 @飞龙在天2，游戏回复只 @角色名 @飞龙在天。
+        self.assertTrue(scheduler._anchor_owned("@飞龙在天", ("@飞龙在天2",)))
+        self.assertTrue(scheduler._anchor_owned("@飞龙在天x", ("@飞龙在天2",)))
+        # 带中文后缀的他人昵称仍要拒绝
+        self.assertFalse(scheduler._anchor_owned("@飞龙在天徒弟", ("@飞龙在天2",)))
+
 
 class TestPaiweiRoutine(unittest.TestCase):
     """排位挑战（2026-12-16 用户规则）：目标 = 我的名次 - 20 直接挑战，

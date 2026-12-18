@@ -2579,13 +2579,20 @@ def _anchor_owned(anchor, mentions=None):
         want = ocr.normalize(name)
         if not want.startswith("@"):
             want = "@" + want
-        if text == want:
-            return True
-        # 实测本机中文称呼后会粘 OCR 噪声（@龙霸天x / @龙霸天9），不能误判别人；
-        # 后缀仍带中文才可能是「@龙霸天徒弟」这类完整他人昵称。
-        if (text.startswith(want) and re.search(r"[\u4e00-\u9fff]", want)
-                and not re.search(r"[\u4e00-\u9fff]", text[len(want):])):
-            return True
+        # 2026-12-19（飞龙在天2）：微信号昵称带纯数字后缀（@飞龙在天2），游戏回复
+        # 只 @ 角色昵称（@飞龙在天）→ 去掉尾部纯数字再匹配；带中文的仍按原规则。
+        cands = [want]
+        base = re.sub(r"\d+$", "", want)
+        if base != want and len(base) > 2:
+            cands.append(base)
+        for cand in cands:
+            if text == cand:
+                return True
+            # 实测本机中文称呼后会粘 OCR 噪声（@龙霸天x / @龙霸天9），不能误判别人；
+            # 后缀仍带中文才可能是「@龙霸天徒弟」这类完整他人昵称。
+            if (text.startswith(cand) and re.search(r"[\u4e00-\u9fff]", cand)
+                    and not re.search(r"[\u4e00-\u9fff]", text[len(cand):])):
+                return True
     # 明确写出中文姓名的才是其他玩家；@8/@8ky 等无法辨认的不误杀。
     return not re.search(r"[\u4e00-\u9fff]", text)
 

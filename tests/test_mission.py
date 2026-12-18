@@ -389,6 +389,14 @@ class TestReplyNamesConfig(unittest.TestCase):
         m.set_reply_cfg("@好运来")
         self.assertEqual(_reply_block(lines, m.reply_mentions, m.reply_from), "")
 
+    def test_mention_digit_suffix_accepts_base_role_name(self):
+        # 2026-12-19 飞龙在天2：配置 @飞龙在天2，游戏回复头是 @飞龙在天。
+        verdict, _ = mission_mod._mention_verdict("@飞龙在天", ["@飞龙在天2"])
+        self.assertEqual(verdict, "mine")
+        verdict, _ = mission_mod._mention_verdict(
+            "@飞龙在天❌上一层已通关，请先发送【进入#摘星楼】挑战第3层", ["@飞龙在天2"])
+        self.assertEqual(verdict, "mine")
+
     def test_snapshot_exposes_reply_cfg(self):
         cfg, m = self._mk()
         r = m.snapshot()["reply"]

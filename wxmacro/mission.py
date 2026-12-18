@@ -972,13 +972,20 @@ def _mention_verdict(txt, mentions):
         want = ocr.normalize(n)
         if not want.startswith("@"):
             want = "@" + want
-        if not s.startswith(want):
-            continue
-        rest = s[len(want):]
-        # 「@sky666」不是「@sky」：称呼后面紧跟英文/数字时算别人
-        if rest and rest[0].isascii() and rest[0].isalnum():
-            continue
-        return "mine", want
+        # 2026-12-19（飞龙在天2）：微信号昵称带纯数字后缀（@飞龙在天2），游戏回复
+        # 只 @ 角色昵称（@飞龙在天）→ 去掉尾部纯数字再匹配一次。
+        cands = [want]
+        base = re.sub(r"\d+$", "", want)
+        if base != want and len(base) > 2:
+            cands.append(base)
+        for cand in cands:
+            if not s.startswith(cand):
+                continue
+            rest = s[len(cand):]
+            # 「@sky666」不是「@sky」：称呼后面紧跟英文/数字时算别人
+            if rest and rest[0].isascii() and rest[0].isalnum():
+                continue
+            return "mine", want
     name = s[1:]
     if len(name) >= 2 and RE_CJK_CHAR.search(name):
         return "other", name
