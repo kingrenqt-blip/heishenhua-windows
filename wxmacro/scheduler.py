@@ -1817,7 +1817,8 @@ def _prepare_unlocked(cfg, state, pin=True):
 
 def task_command(cfg, task, state=None):
     if task.get("jiuzhou_random"):
-        return "九州#%d" % random.randint(1, len(JIUZHOU_STATES))
+        pick = jiuzhou_random_pick(state)
+        return pick[1] if pick else ""
     if task.get("liujie_action") == "support":
         if state is not None:
             text, _, _ = liujie_support_command(cfg, state)
@@ -7033,6 +7034,65 @@ JIUZHOU_STATES = ("雍州", "徐州", "青州", "豫州", "冀州", "兖州",
                   "梁州", "荆州", "扬州")
 
 
+def _jiuzhou_week_key(now=None):
+    """ISO 年周键（如 2026-W51），用于跨周清理本周锁死州。"""
+    if now is None:
+        dt = datetime.now()
+    elif hasattr(now, "isocalendar"):
+        dt = now
+    else:
+        dt = datetime.fromtimestamp(float(now))
+    iso = dt.isocalendar()
+    return "%04d-W%02d" % (iso[0], iso[1])
+
+
+def _jiuzhou_week_state(state, now=None):
+    data = state.data.setdefault("jiuzhou", {})
+    week = _jiuzhou_week_key(now)
+    if data.get("locked_week") != week:
+        data["locked_week"] = week
+        data["locked_states"] = []
+        state.save()
+    elif not isinstance(data.get("locked_states"), list):
+        data["locked_states"] = []
+    return data
+
+
+def _jiuzhou_locked_states(state, now=None):
+    if state is None:
+        return []
+    data = state.data.get("jiuzhou") or {}
+    if data.get("locked_week") != _jiuzhou_week_key(now):
+        return []
+    return [s for s in (data.get("locked_states") or []) if s in JIUZHOU_STATES]
+
+
+def _jiuzhou_record_locked(state, state_name, now=None):
+    if state_name not in JIUZHOU_STATES:
+        return []
+    data = _jiuzhou_week_state(state, now)
+    states = list(data.get("locked_states") or [])
+    if state_name not in states:
+        states.append(state_name)
+    data["locked_states"] = states
+    state.save()
+    return states
+
+
+def _jiuzhou_random_candidates(state=None, now=None):
+    locked = set(_jiuzhou_locked_states(state, now))
+    return [s for s in JIUZHOU_STATES if s not in locked]
+
+
+def jiuzhou_random_pick(state=None, now=None):
+    """从本周未锁死的州随机挑一个 → (州名, 「九州#N」)；全部锁死返回 None。"""
+    pool = _jiuzhou_random_candidates(state, now)
+    if not pool:
+        return None
+    picked = pool[random.randint(1, len(pool)) - 1]
+    return picked, "九州#%d" % (JIUZHOU_STATES.index(picked) + 1)
+
+
 def _jiuzhou_day_state(state, day=None):
     day = day or time.strftime("%Y-%m-%d")
     data = state.data.setdefault("jiuzhou", {})
@@ -7040,10 +7100,17 @@ def _jiuzhou_day_state(state, day=None):
         data.update(day=day, mode=None, halt=None, probes=0,
                     halt_day=None, halt_why=None, target=None, travel_at=0)
         state.save()
+    try:
+        week_now = datetime.strptime(day, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        week_now = None
+    _jiuzhou_week_state(state, week_now)
     return data
 
 
 _JIUZHOU_STATE_RE = "|".join(JIUZHOU_STATES)
+RE_JIUZHOU_LOCKED_STATE = re.compile(
+    r"【?\s*(%s)\s*】?[^，。\n]{0,12}?已被占领锁死" % _JIUZHOU_STATE_RE)
 
 # 群里指路指令：只认非常明确的写法，避免把游戏播报误当成指令——
 #   · 数字形式必须带「九州#」/「打#」/「攻#」等前缀（「全服九州战场」榜单里的
@@ -7606,6 +7673,88 @@ def parse_jiuzhou_location(blob):
     return (m.group(0) if m else None, traveling)
 
 
+def parse_jiuzhou_locked(blob):
+    """从「【冀州】本周已被占领锁死，请前往其他州」提取锁死州名；没有返回 None。"""
+    b = ocr.normalize(blob or "")
+    if not b or "锁死" not in b:
+        return None
+    m = RE_JIUZHOU_LOCKED_STATE.search(b)
+    if m:
+        return m.group(1)
+    if "已被占领锁死" in b or "本周已被占领" in b:
+        m2 = RE_JIUZHOU_LOC.search(b)
+        if m2:
+            return m2.group(0)
+    return None
+
+
+def _jiuzhou_travel_accept(cfg):
+    """「前往#州」/「九州#N」的直接回执：赶路出发或本周锁死。"""
+    def _acc(b):
+        nb = ocr.normalize(b or "")
+        if any(k in nb for k in ("本周已被占领锁死", "已被占领锁死", "请前往其他州",
+                                 "九州出发", "目的地")):
+            return True
+        mention = "@" + counter_instance(cfg)
+        return bool(mention) and mention in nb and "锁死" in nb
+    return _acc
+
+
+def _jiuzhou_travel_started(blob, target):
+    b = ocr.normalize(blob or "")
+    return target in b and any(k in b for k in ("九州出发", "目的地", "预计", "赶往"))
+
+
+def _jiuzhou_handle_locked(cfg, win, scale, state, locked, why="", now=None):
+    """记录本周锁死州、清空失效目标，并从剩余州立即随机改派。返回 (新州名, 回执)。"""
+    day = (now.strftime("%Y-%m-%d") if hasattr(now, "strftime")
+           else time.strftime("%Y-%m-%d"))
+    data = _jiuzhou_day_state(state, day)
+    states = _jiuzhou_record_locked(state, locked, now)
+    data["target"] = None
+    data["travel_at"] = 0
+    state.save()
+    record(cfg, "jiuzhou", action="locked", state=locked, locked=states, why=why)
+    record_ledger(cfg, "jiuzhou", event="locked", state=locked, locked=states, why=why)
+    for _ in range(len(JIUZHOU_STATES)):
+        pick = jiuzhou_random_pick(state, now)
+        if not pick:
+            record(cfg, "jiuzhou", action="all_locked", locked=states, why=why)
+            record_ledger(cfg, "jiuzhou", event="all_locked", locked=states, why=why)
+            return None, ""
+        target, cmd = pick
+        try:
+            reply = _query_reply(cfg, win, scale, cmd,
+                                 accept=_jiuzhou_travel_accept(cfg),
+                                 timeout=15, changed=False, attempts=1)
+        except act.ActError as exc:
+            record(cfg, "jiuzhou", action="directive_failed", command=cmd,
+                   reason=str(exc), why=why)
+            record_ledger(cfg, "jiuzhou", event="directive_failed", cmd=cmd,
+                          reason=str(exc), why=why)
+            return None, ""
+        again = parse_jiuzhou_locked(reply)
+        if again:
+            states = _jiuzhou_record_locked(state, again, now)
+            data["target"] = None
+            state.save()
+            record(cfg, "jiuzhou", action="locked", state=again, locked=states,
+                   why="改派再次锁死")
+            record_ledger(cfg, "jiuzhou", event="locked", state=again,
+                          locked=states, reply=(reply or "")[:200])
+            continue
+        data = _jiuzhou_day_state(state, day)
+        data["target"] = target
+        data["travel_at"] = 0
+        state.save()
+        record(cfg, "jiuzhou", action="directive", command=cmd, target=target,
+               why="锁死改派")
+        record_ledger(cfg, "jiuzhou", event="directive", cmd=cmd,
+                      target=target, why="锁死改派")
+        return target, reply or ""
+    return None, ""
+
+
 def _visible_chat_text(cfg, win):
     """当前群可视区的 OCR 文本（被动读，不发指令）。任何异常都返回空串。
 
@@ -7625,17 +7774,38 @@ def _jiuzhou_travel_to(cfg, win, scale, state, data, target, why=""):
 
     节流：45 秒内不重发同方向赶路（赶路 ETA 约 2 分钟，每 150s tick 重发会刷屏）。
     轮询最多 90 秒；没抵达就交给下一 tick 继续等，不在赶路途中发进攻。
+    若收到「【X】本周已被占领锁死」：记录 X、清空旧目标，立即从剩余州重新随机
+    并改派过去。
     """
     now = time.time()
     if now - float(data.get("travel_at") or 0) < 45:
         return False
-    cmd = "前往#%s" % target
-    sent = _send_plain(cfg, win, scale, cmd)
-    data["travel_at"] = now
-    state.save()
-    record(cfg, "jiuzhou", action="travel", target=target, why=why, ok=sent.get("ok"))
-    record_ledger(cfg, "jiuzhou", event="travel", target=target, why=why, ok=sent.get("ok"))
-    deadline = now + 90
+    for _attempt in range(len(JIUZHOU_STATES)):
+        cmd = "前往#%s" % target
+        reply = _query_reply(
+            cfg, win, scale, cmd,
+            accept=_jiuzhou_travel_accept(cfg), timeout=15,
+            changed=False, attempts=1)
+        data = _jiuzhou_day_state(state)
+        data["travel_at"] = time.time()
+        state.save()
+        record(cfg, "jiuzhou", action="travel", target=target, why=why,
+               ok=True, reply=(reply or "")[:120])
+        record_ledger(cfg, "jiuzhou", event="travel", target=target, why=why,
+                      ok=True, reply=(reply or "")[:200])
+        locked = parse_jiuzhou_locked(reply)
+        if not locked:
+            break
+        new_target, new_reply = _jiuzhou_handle_locked(
+            cfg, win, scale, state, locked, why=why or "赶路")
+        if not new_target:
+            return False
+        target = new_target
+        if _jiuzhou_travel_started(new_reply, target):
+            break
+    else:
+        return False
+    deadline = time.time() + 90
     while time.time() < deadline:
         time.sleep(12)
         blob = _query_reply(
@@ -7703,6 +7873,11 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
     # 群里指路：被动扫一遍当前群可见消息，「九州#5」「打冀州」这类指令改目标州。
     # 没有新指令就沿用 data.target（上次的目标），读不到也不强行赶路，保持原行为。
     directive = parse_jiuzhou_target(_visible_chat_text(cfg, win))
+    if directive and directive in _jiuzhou_locked_states(state):
+        new_target, _reply = _jiuzhou_handle_locked(
+            cfg, win, scale, state, directive, why="人工指路命中本周锁死州")
+        directive = new_target
+        data = _jiuzhou_day_state(state, day)
     if directive and directive != data.get("target"):
         data["target"] = directive
         data["travel_at"] = 0          # 换目标立即允许重发赶路
@@ -7710,6 +7885,8 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
         record(cfg, "jiuzhou", action="target", target=directive)
         record_ledger(cfg, "jiuzhou", event="target", target=directive)
     target = data.get("target")
+    if not target and not _jiuzhou_random_candidates(state):
+        return {"status": "skipped", "why": "本周九州已全部锁死，暂停九州进攻"}
     revive_state = sec.get("revive_state") or "雍州"
 
     mode = forced if forced in JIUZHOU_CMD else data.get("mode")
@@ -7742,11 +7919,17 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
         if down:
             if not _jiuzhou_travel_to(cfg, win, scale, state, data, target,
                                       why="重伤复活"):
+                target = data.get("target")
+                if not target:
+                    return {"status": "skipped", "why": "本周九州已全部锁死，暂停九州进攻"}
                 return {"status": "traveling", "target": target,
                         "why": "你已重伤，正在前往#%s复活" % target}
         elif loc and loc != target:
             if not _jiuzhou_travel_to(cfg, win, scale, state, data, target,
                                       why="转场至目标州"):
+                target = data.get("target")
+                if not target:
+                    return {"status": "skipped", "why": "本周九州已全部锁死，暂停九州进攻"}
                 return {"status": "traveling", "target": target,
                         "why": "正在前往#%s，抵达后再进攻" % target}
         elif traveling and loc == target:
@@ -9642,6 +9825,63 @@ def archive_liujie_board(cfg, state, task, blob, shot, now=None, winner_hint=Non
     return {"ranked": ranked, "first": first, "scored": scored}
 
 
+def _execute_jiuzhou_directive(cfg, win, scale, state, task, now, name, text):
+    """随机发送「九州#N」：确认后写回目标；回执显示本周锁死则立即排除并改派。"""
+    target = parse_jiuzhou_target(text)
+    try:
+        reply = _query_reply(cfg, win, scale, text,
+                             accept=_jiuzhou_travel_accept(cfg),
+                             timeout=15, changed=False, attempts=1)
+    except act.ActError as exc:
+        act.release_all()
+        path = snapshot(cfg, win, "act-fail")
+        record(cfg, "act_failed", task=name, reason=str(exc), shot=path)
+        data = _jiuzhou_day_state(state, now.strftime("%Y-%m-%d"))
+        data["target"] = None
+        state.save()
+        record_ledger(cfg, "jiuzhou", event="directive_failed", task=name,
+                      cmd=text, reason=str(exc))
+        return {"task": name, "status": "failed", "why": str(exc), "shot": path}
+    locked = parse_jiuzhou_locked(reply)
+    reroll_reply = ""
+    if locked:
+        new_target, reroll_reply = _jiuzhou_handle_locked(
+            cfg, win, scale, state, locked, why="随机指路", now=now)
+        data = _jiuzhou_day_state(state, now.strftime("%Y-%m-%d"))
+        if not new_target:
+            data["target"] = None
+            state.save()
+            state.mark_fired(name)
+            state.consume_slot(task)
+            path = snapshot(cfg, win, "after-" + name)
+            record(cfg, "sent", task=name, command=text, verified="ocr",
+                   confirm={"ok": True}, shot=path)
+            return {"task": name, "status": "sent", "command": text,
+                    "target": None, "rerolled": False,
+                    "reply": (reply or "")[:120],
+                    "why": "本周九州已全部锁死或改派失败"}
+        target = new_target
+        if not _jiuzhou_travel_started(reroll_reply, target):
+            _jiuzhou_travel_to(cfg, win, scale, state, data, target,
+                               why="锁死改派")
+            target = data.get("target")
+    else:
+        data = _jiuzhou_day_state(state, now.strftime("%Y-%m-%d"))
+        if target != data.get("target"):
+            data["travel_at"] = 0
+        data["target"] = target
+        state.save()
+        record_ledger(cfg, "jiuzhou", event="directive", cmd=text, target=target)
+    state.mark_fired(name)
+    state.consume_slot(task)
+    path = snapshot(cfg, win, "after-" + name)
+    record(cfg, "sent", task=name, command=text, verified="ocr",
+           confirm={"ok": True}, shot=path)
+    return {"task": name, "status": "sent", "command": text,
+            "target": target, "reply": (reply or "")[:120],
+            "locked": locked}
+
+
 def execute_task(cfg, state, task, execute, reason="", now=None):
     # 发送锁不下在这里：世界boss 等长 routine 一整轮要几分钟，整轮持锁会把
     # 其他任务全堵住。锁下放到每个「发指令+读回复」事务（_query_reply/_send_plain/
@@ -9691,6 +9931,14 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
     if task.get("spend"):
         return execute_spend(cfg, state, task, execute, reason)
     text = task_command(cfg, task, state)
+    if task.get("jiuzhou_random") and not text:
+        state.mark_fired(name, count=False)
+        record(cfg, "jiuzhou", action="all_locked", task=name,
+               why="本周九州已全部锁死，暂停随机指路")
+        record_ledger(cfg, "jiuzhou", event="all_locked", task=name,
+                      locked=_jiuzhou_locked_states(state))
+        return {"task": name, "status": "skipped",
+                "why": "本周九州已全部锁死，暂停随机指路"}
 
     # 摘星楼爬塔（用户 2026-11-26 明确要自动化）：指令在 routine 内构造，
     # forbidden 里的「进入#摘星楼」是给散任务用的兜底，这里按任务名放行。
@@ -9750,6 +9998,9 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             "title": info["title_text"],
             "reason": reason,
         }
+
+    if task.get("jiuzhou_random"):
+        return _execute_jiuzhou_directive(cfg, win, scale, state, task, now, name, text)
 
     # 六界应援前先发「我的阵营」核实本轮是否已应援（用户 2026-11-20：可追加
     # 不可换阵，防双押）；回复读不出就不押——不占时点，本分钟内后续 tick 重查。

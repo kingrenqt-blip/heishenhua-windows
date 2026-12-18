@@ -6359,34 +6359,40 @@ class TestJiuzhouRoutine(unittest.TestCase):
         self.assertEqual(commands, ["九州#1", "九州#9", "九州#5"])
         self.assertEqual(rnd.call_args_list, [mock.call(1, 9)] * 3)
 
-    def _execute_random_directive(self, confirm_ok):
-        from wxmacro import act
-        task = {
+    def _execute_random_directive(self, reply="🚶 九州出发\n目的地：【冀州】（5）",
+                                  error=None, task=None, fixed=None):
+        task = task or {
             "name": "jiuzhou_directive", "command": "九州#1",
             "jiuzhou_random": True, "interval_sec": 180,
             "window": ["20:00-21:00"], "weekdays": [4], "daily_max": 20,
         }
-        fixed = datetime(2026, 12, 18, 20, 0, 0)
+        fixed = fixed or datetime(2026, 12, 18, 20, 0, 0)
+        calls = []
+
+        def fake_query(cfg, win, scale, text, accept, timeout=30, changed=True, attempts=2):
+            calls.append(text)
+            if error is not None:
+                raise error
+            return reply
+
         with mock.patch.object(scheduler.random, "randint", return_value=5), \
                 mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
                 mock.patch("wxmacro.scheduler.safety.verify_target",
                            return_value={"matched": "部落4~15本①群", "title_text": "x"}), \
                 mock.patch.object(capture, "crop_ratio", side_effect=lambda img, r: img), \
-                mock.patch.object(act, "type_into_composer",
-                                  return_value={"verified": "ocr"}) as typed, \
-                mock.patch.object(act, "confirm_sent", return_value={"ok": confirm_ok}), \
+                mock.patch.object(scheduler, "_query_reply", side_effect=fake_query), \
                 mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
             out = scheduler.execute_task(self.cfg, self.state, task, True, now=fixed)
-        return out, typed
+        return out, calls
 
     def test_random_directive_success_updates_today_target(self):
         self.state.data["jiuzhou"] = {
             "day": "2000-01-01", "mode": "defend", "target": "雍州",
             "halt_day": "2000-01-01", "halt_why": "旧停发标记",
         }
-        out, typed = self._execute_random_directive(confirm_ok=True)
+        out, calls = self._execute_random_directive()
         self.assertEqual(out["status"], "sent")
-        self.assertEqual(typed.call_args[0][3], "九州#5")
+        self.assertEqual(calls, ["九州#5"])
         data = self.state.data["jiuzhou"]
         self.assertEqual(data["day"], "2026-12-18")
         self.assertEqual(data["target"], "冀州")
@@ -6394,11 +6400,112 @@ class TestJiuzhouRoutine(unittest.TestCase):
         self.assertIsNone(data["halt_day"])
         self.assertEqual(data["travel_at"], 0)
 
-    def test_random_directive_unconfirmed_keeps_target(self):
+    def test_random_directive_send_failure_clears_target(self):
+        from wxmacro import act
         self.state.data["jiuzhou"] = {"day": "2026-12-18", "target": "雍州"}
-        out, _ = self._execute_random_directive(confirm_ok=False)
-        self.assertEqual(out["status"], "sent-unconfirmed")
-        self.assertEqual(self.state.data["jiuzhou"]["target"], "雍州")
+        out, calls = self._execute_random_directive(
+            error=act.ActError("输入框发送失败"))
+        self.assertEqual(out["status"], "failed")
+        self.assertEqual(calls, ["九州#5"])
+        self.assertIsNone(self.state.data["jiuzhou"]["target"])
+
+    def test_random_directive_locked_rerolls_to_unlocked_state(self):
+        from wxmacro import act
+        self.state.data["jiuzhou"] = {
+            "day": "2026-12-18", "target": "雍州",
+            "locked_week": "2026-W51", "locked_states": ["冀州"],
+        }
+        # 候选 8 州（剔除冀州）中 random=5 → 兖州 → 九州#6
+        out, calls = self._execute_random_directive(
+            reply="🚶 九州出发\n目的地：【兖州】（6）")
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(calls, ["九州#6"])
+        self.assertEqual(self.state.data["jiuzhou"]["target"], "兖州")
+
+    def test_parse_jiuzhou_locked_state(self):
+        self.assertEqual(
+            scheduler.parse_jiuzhou_locked(
+                "@龙霸天 ❌ 【冀州】本周已被占领锁死，请前往其他州"),
+            "冀州")
+        self.assertIsNone(scheduler.parse_jiuzhou_locked(
+            "@龙霸天 🚶 九州出发 目的地：【荆州】（8）"))
+        self.assertEqual(
+            scheduler.parse_jiuzhou_locked("【雍州】本周已被占领锁死，请前往其他州"),
+            "雍州")
+
+    def test_locked_states_exclude_from_random_and_reset_weekly(self):
+        friday = datetime(2026, 12, 18, 20, 0, 0)
+        scheduler._jiuzhou_record_locked(self.state, "冀州", friday)
+        self.assertEqual(scheduler._jiuzhou_locked_states(self.state, friday), ["冀州"])
+        pool = scheduler._jiuzhou_random_candidates(self.state, friday)
+        self.assertNotIn("冀州", pool)
+        self.assertEqual(len(pool), 8)
+        with mock.patch.object(scheduler.random, "randint", return_value=1) as rnd:
+            cmd = scheduler.task_command(
+                self.cfg, {"command": "九州#1", "jiuzhou_random": True}, self.state)
+        self.assertEqual(cmd, "九州#1")
+        self.assertNotIn("冀州", cmd)
+        monday = datetime(2026, 12, 21, 20, 0, 0)
+        self.assertEqual(scheduler._jiuzhou_locked_states(self.state, monday), [])
+
+    def test_locked_reroll_skips_second_locked_state(self):
+        friday = datetime(2026, 12, 18, 20, 0, 0)
+        self.state.data["jiuzhou"] = {
+            "day": "2026-12-18", "target": "冀州",
+            "locked_week": "2026-W51", "locked_states": ["冀州"],
+        }
+        replies = iter([
+            "@龙霸天 ❌ 【雍州】本周已被占领锁死，请前往其他州",
+            "@龙霸天 🚶 九州出发\n目的地：【徐州】（2）",
+        ])
+        with mock.patch.object(scheduler.random, "randint", return_value=1), \
+                mock.patch.object(scheduler, "_query_reply",
+                                  side_effect=lambda *a, **k: next(replies)):
+            target, reply = scheduler._jiuzhou_handle_locked(
+                self.cfg, None, None, self.state, "冀州", now=friday)
+        self.assertEqual(target, "徐州")
+        self.assertIn("徐州", reply)
+        data = self.state.data["jiuzhou"]
+        self.assertEqual(data["target"], "徐州")
+        self.assertEqual(sorted(data["locked_states"]), ["冀州", "雍州"])
+        with mock.patch.object(scheduler.random, "randint", return_value=1):
+            self.assertEqual(scheduler.task_command(
+                self.cfg, {"command": "九州#1", "jiuzhou_random": True}, self.state),
+                "九州#2")
+
+    def test_travel_locked_reply_immediately_rerolls_and_retargets(self):
+        # 群里说九州#5 → 冀州；赶路收到锁死回执 → 立即改派未锁死州并前往
+        chat = "九州#5"
+        queue = [
+            "你在兖州，杀敌 0，攻城伤害 0",                       # probe 我的九州
+            "@龙霸天 ❌ 【冀州】本周已被占领锁死，请前往其他州",  # 前往#冀州 回执
+            "@龙霸天 🚶 九州出发\n目的地：【雍州】（1）",         # 立即改派九州#1
+            "位置:【雍州】杀敌 0",                               # 轮询抵达
+            "攻城伤害 1200",                                     # 九州进攻#a
+        ]
+        with mock.patch.object(scheduler.random, "randint", return_value=1), \
+                mock.patch.object(scheduler, "_query_reply",
+                                  side_effect=lambda *a, **k: queue.pop(0)), \
+                mock.patch.object(scheduler, "_visible_chat_text", return_value=chat), \
+                mock.patch.object(scheduler.time, "sleep"):
+            out = scheduler._run_jiuzhou(self.cfg, None, None, self.state)
+        self.assertEqual(out["status"], "sent")
+        data = self.state.data["jiuzhou"]
+        self.assertEqual(data["target"], "雍州")
+        self.assertEqual(data["locked_states"], ["冀州"])
+
+    def test_all_locked_skips_random_directive_without_send(self):
+        for name in scheduler.JIUZHOU_STATES:
+            scheduler._jiuzhou_record_locked(self.state, name)
+        task = {
+            "name": "jiuzhou_directive", "command": "九州#1",
+            "jiuzhou_random": True, "interval_sec": 180,
+            "window": ["20:00-21:00"], "weekdays": [4], "daily_max": 20,
+        }
+        self.assertEqual(scheduler.task_command(self.cfg, task, self.state), "")
+        out, calls = self._execute_random_directive(task=task)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(calls, [])
 
     def test_random_directive_due_every_three_minutes_on_friday(self):
         task = {

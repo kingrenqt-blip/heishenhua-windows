@@ -60,3 +60,10 @@
 - 完整 `tests.test_routines` 共运行 568 项，其中 558 项通过、10 项双修时间窗用例失败；使用改动前提交对这 10 项单独复跑，得到完全相同的 8 个失败和 2 个错误，确认不是本次改动引入。
 - Windows `test_config_rules_match_mac` 仍受既有 `garden_care` 配置差异影响；本次新增九州任务经逐字段比较在主端、Windows、Windows Lite 完全一致，未改动无关的灵植园配置。
 - 21:09 重启主端控制台，旧进程 28667 替换为新进程 84253。运行中 `/api/tasks` 已显示 `jiuzhou_directive` 为启用状态，计划为「每3分钟 · 周五 · 仅20:00-21:00」，当时窗口外且今日发送数为 0。
+
+### 2026-12-18 锁死州立即改派
+
+- `parse_jiuzhou_locked` 识别「【冀州】本周已被占领锁死，请前往其他州」，实际回执提取到冀州。
+- 锁死名单按 ISO 年周存 `state.jiuzhou.locked_week/locked_states`，跨周清空；随机指路候选池会排除本周锁死州。
+- 随机指路和「前往#州」均读取直接回执；收到锁死立即记录、清空旧目标、从剩余州重新随机并发送新的「九州#N」；全部锁死时跳过并记录原因。
+- 主端与 Windows/Windows Lite 的 `TestJiuzhouRoutine` 33 项用例全部通过（含锁死解析、按周清理、候选排除、连续锁死改派、发送失败与全部锁死跳过）；四端 `scheduler.py` 逐字一致并通过 `py_compile`。
