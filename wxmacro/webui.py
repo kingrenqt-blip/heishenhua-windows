@@ -781,6 +781,16 @@ function overviewHtml(){
     <tbody id="cnt-body"><tr><td colspan="4" class="dim">加载中…</td></tr></tbody></table>
    </div>
    <div class="kv dim" id="cnt-note"></div>
+   <div class="row" style="margin:8px 0 2px">
+    <select id="cnt-force-task" style="min-width:200px"></select>
+    <input type="text" id="cnt-force-inst" style="min-width:150px;margin:0"
+           placeholder="微信号（留空=本机）">
+    <input type="text" id="cnt-force-value" style="width:90px;margin:0" placeholder="次数">
+    <input type="text" id="cnt-force-cap" style="width:110px;margin:0" placeholder="上限(可空)">
+    <button onclick="saveCounterForce()">强制改台账数字</button>
+   </div>
+   <div class="kv dim">重启后次数没更新、或游戏里次数与台账对不上时，用这里手动改写：直接写本机 <b>task_counter.jsonl</b>（以本次为准，可以把虚高次数改小），不改 config.yaml，写完表格自动刷新。</div>
+   <pre id="cnt-force-res" class="res"></pre>
   </div>
   <div class="panel" style="margin-top:10px">
    <h2>各微信号最近任务结论（本机台账）</h2>
@@ -2059,6 +2069,7 @@ function paintCounters(d){
     body.innerHTML = '<tr><td colspan="4" class="dim">今天还没有次数台账'
       + (d.on ? '' : '（' + esc(d.why || '台账未加载') + '）') + '</td></tr>';
     if (note) note.textContent = '本机台账 + 各机上传快照（.wxmacro/log-upload）';
+    fillCounterTaskOptions(null);
     return;
   }
   const by = {};
@@ -2085,6 +2096,36 @@ function paintCounters(d){
     return '<tr><td>' + esc(inst) + '</td>' + cells + '<td class="nw dim">' + esc(last) + '</td></tr>';
   }).join('');
   if (note) note.textContent = '本机台账 + 各机上传快照（.wxmacro/log-upload）';
+  fillCounterTaskOptions(ordered);
+}
+// 2026-12-18 用户：重启后次数台账没更新 —— 这里手动强制写数字（本机台账，以本次为准）
+function fillCounterTaskOptions(keys){
+  const sel = document.getElementById('cnt-force-task');
+  if (!sel) return;
+  let want = (keys && keys.length) ? keys.slice() : (TASKS || []).map(t => t && t.name);
+  want = want.filter(Boolean);
+  if (!want.length) return;
+  const prev = sel.value;
+  sel.innerHTML = want.map(k => '<option value="' + esc(k) + '">' + esc(cntLabel(k))
+    + '</option>').join('');
+  if (prev && want.includes(prev)) sel.value = prev;
+}
+async function saveCounterForce(){
+  const box = document.getElementById('cnt-force-res');
+  const task = (document.getElementById('cnt-force-task') || {}).value || '';
+  const inst = ((document.getElementById('cnt-force-inst') || {}).value || '').trim();
+  const value = ((document.getElementById('cnt-force-value') || {}).value || '').trim();
+  const cap = ((document.getElementById('cnt-force-cap') || {}).value || '').trim();
+  if (!task){ if (box) box.textContent = '先选任务'; return; }
+  if (value === ''){ if (box) box.textContent = '次数先填数字'; return; }
+  try{
+    const r = await post('/api/counters/set', {task, instance: inst, value, cap});
+    if (box) box.textContent = r.ok
+      ? ('已写入：' + (r.instance || inst || '本机') + ' ' + cntLabel(r.task || task)
+         + ' = ' + r.value + (r.cap == null ? '' : ' / ' + r.cap))
+      : ('失败：' + (r.why || '未知原因'));
+    if (r.ok) loadCounters(true);
+  }catch(e){ /* post 里已提示连不上 */ }
 }
 // 本机最近任务结论（.wxmacro/task_notes.jsonl）：跟次数表同频刷新
 let _tnAt = 0;
@@ -2863,6 +2904,42 @@ class Control:
                          detail="押注策略 → %s" % out["strategy"])
         return dict(out, ok=True)
 
+    def force_set_counter(self, body=None):
+        """总览页「强制改台账数字」：把某微信号某任务的当日次数直接写成指定值。
+
+        2026-12-18 用户：重启后次数台账没更新，需要一个按钮手动改数字，不用
+        等任务再跑一轮。authoritative=True 允许把虚高次数改小（和游戏回执校准
+        同款），只写本机 .wxmacro/task_counter.jsonl，不碰 config.yaml。
+        """
+        db = getattr(scheduler, "ledgerdb", None)
+        if db is None:
+            return {"ok": False, "why": "台账模块未加载"}
+        body = body or {}
+        task = str(body.get("task") or "").strip()
+        if not task:
+            return {"ok": False, "why": "没选任务"}
+        try:
+            value = max(0, int(str(body.get("value")).strip()))
+        except (TypeError, ValueError):
+            return {"ok": False, "why": "次数要填整数"}
+        cap = body.get("cap")
+        try:
+            cap = None if cap in (None, "") else max(0, int(str(cap).strip()))
+        except (TypeError, ValueError):
+            return {"ok": False, "why": "上限要填整数或留空"}
+        who = str(body.get("instance") or "").strip() or None
+        ok = db.set_counter(self.cfg, task, value, cap=cap, instance=who,
+                            authoritative=True)
+        if not ok:
+            return {"ok": False, "why": "写本机台账失败（看 mission.log）"}
+        name = who or db.instance_name(self.cfg)
+        scheduler.record(self.cfg, "ui", action="counter_force_set",
+                         detail="强制改台账 %s %s=%d%s"
+                                % (name, task, value,
+                                   "" if cap is None else " / %d" % cap))
+        return {"ok": True, "instance": name, "task": task,
+                "value": value, "cap": cap}
+
     def read_gain(self):
         """秘境页「查今日收益」：让秘境线程发一次「今日秘境收益」。
 
@@ -3080,6 +3157,9 @@ def make_handler(control):
                 return
             if self.path == "/api/mission/today":
                 self._json(control.read_today())
+                return
+            if self.path == "/api/counters/set":
+                self._json(control.force_set_counter(self._body_json()))
                 return
             # /api/tasks/<name>/cfg 与 /api/tasks/<name>/run
             if len(parts) == 4 and parts[0] == "api" and parts[1] == "tasks":
