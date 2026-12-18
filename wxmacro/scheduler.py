@@ -4185,11 +4185,21 @@ def _dd_level_from_blob(blob):
 
     「进入副本【X】推荐等级:101~110 你的等级:106」优先用「你的等级」，
     没有时用推荐区间下限推层（101~110 → 第 10 层）。
+    2026-12-19 新回执：「该副本对你来说太简单了，请挑战更高层数，目前等级都
+    102了，应该进入副本#10」→ 优先按「应该进入副本#N」给层，等级按「等级都102」读。
     """
     b = (blob or "").replace(" ", "")
-    m = re.search(r"你的等级[：:](\d+)", b)
-    if m:
-        lv = int(m.group(1))
+    m = re.search(r"应该进入副本[#＃]?(\d+)", b)
+    hint_layer = max(1, min(20, int(m.group(1)))) if m else 0
+    lv = 0
+    for pat in (r"你的等级[：:](\d+)", r"等级都?(\d+)"):
+        m = re.search(pat, b)
+        if m:
+            lv = int(m.group(1))
+            break
+    if hint_layer:
+        return lv, hint_layer
+    if lv > 1:
         return lv, max(1, min(20, lv // 10))
     m = re.search(r"推荐等级[：:](\d+)\s*[~～\-]\s*(\d+)", b)
     if m:
@@ -8877,7 +8887,17 @@ def _daguai_pre_enter(cfg, win, scale, state, dual_end_cmd, enter_tpl, now):
     while ("{layer}" in enter_tpl and blob1
            and ("太简单" in blob1 or "更高层数" in blob1) and esc < 3):
         esc += 1
-        layer = min(20, (layer or 1) + 5)
+        # 2026-12-19 新回执带「目前等级都102了，应该进入副本#10」→ 优先按提示层进，
+        # 避免盲抬 5 层跳过正确层；读不出提示仍按 +5 抬层。
+        hinted_level, hinted_layer = _dd_level_from_blob(blob1)
+        if hinted_layer > (layer or 0):
+            layer = hinted_layer
+        else:
+            layer = min(20, (layer or 1) + 5)
+        if hinted_level > 1:
+            state.data["daguai_layer"] = {"layer": layer, "level": hinted_level,
+                                          "at": time.time()}
+            state.save()
         enter_cmd = enter_tpl.replace("{layer}", str(layer))
         pre1d = _pre_sky_block(cfg, win)
         sent1 = _send_plain(cfg, win, scale, enter_cmd, wait=2.0)

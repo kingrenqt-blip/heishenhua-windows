@@ -286,6 +286,9 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(scheduler._dd_level_from_blob(blob), (106, 10))
         # 只有推荐区间时按区间下限推层：101~110 → 第 10 层
         self.assertEqual(scheduler._dd_level_from_blob("推荐等级:101~110"), (0, 10))
+        # 2026-12-19 新回执：拒绝里直接给「应该进入副本#10」和「等级都102了」
+        hint = "❌ 该副本对你来说太简单了，请挑战更高层数，目前等级都102了，应该进入副本#10"
+        self.assertEqual(scheduler._dd_level_from_blob(hint), (102, 10))
 
     def test_parse_equip(self):
         # 实测格式（2026-11-19 真实 OCR）：阵灵名+觉醒进度% 跟在强化后面
@@ -1291,6 +1294,23 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(out["layer"], 11)
         self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#1",
                                 "进入副本#6", "进入副本#11"])
+
+    def test_dual_enter_too_simple_uses_hint_layer(self):
+        # 2026-12-19 新回执带「目前等级都102了，应该进入副本#10」→ 直接按提示进 #10。
+        self._seed_dd("dual", 13 * 3600, daguai_today=3)
+        self.state.data.pop("daguai_layer", None)
+        self.state.save()
+        hint = ("@龙霸天x该副本对你来说太简单了，请挑战更高层数，"
+                "目前等级都102了，应该进入副本#10")
+        out, sent = self._run(
+            "dungeon_loop", query_replies=(STATUS_DUAL_13H, ""),
+            enter_replies=(hint, ""))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["phase"], "dungeon")
+        self.assertEqual(out["layer"], 10)
+        self.assertEqual(sent, ["结束双修", "开始副本", "进入副本#1", "进入副本#10"])
+        self.assertEqual(self.state.data["daguai_layer"]["level"], 102)
+        self.assertEqual(self.state.data["daguai_layer"]["layer"], 10)
 
     def test_dual_full_12h_morning_window_opens_dungeon(self):
         self._seed_dd("dual", 13 * 3600, daguai_today=3)
@@ -2822,7 +2842,8 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def _run(self, summon_blob=DAGUAI_SUMMON_BLOB, hit_blob=BOSS_HIT_BLOB, pool=None,
-             role_blob=None, enter_reply="", send_ok=True, plain_ok=True, status_blob=None):
+             role_blob=None, enter_reply="", send_ok=True, plain_ok=True, status_blob=None,
+             reject_times=2):
         task = next(t for t in self.cfg.tasks if t["name"] == "daguai")
         if role_blob is None:
             # 默认 107 级 → 第 10 层
@@ -2855,9 +2876,9 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
                 return enter_reply
             if heal and n in (3, 4):
                 return ""
-            if toosimple and n == 3:
-                return enter_reply        # 第一次抬层仍被拒
-            if n == (5 if (heal or toosimple) else 3):
+            if toosimple and n < 2 + reject_times:
+                return enter_reply        # 抬层仍被拒
+            if n == 3 + (reject_times if toosimple else 0) + (2 if heal else 0):
                 return summon_blob
             return hit_blob
 
@@ -2963,6 +2984,19 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
                                        "进入副本#20", "打怪"])
         self.assertTrue(out.get("summoned"))
         self.assertEqual(self.bursts[0], ["boss#e", "boss#w", "boss#q", "boss#a"])
+
+    def test_layer_too_easy_hint_layer_overrides_plus_five(self):
+        # 2026-12-19 新回执带「目前等级都102了，应该进入副本#10」→ 按提示进 #10，
+        # 不再盲抬 5 层（9 → 14）跳过正确层；并把等级写回缓存。
+        out = self._run(
+            role_blob=ROLE_BLOB.replace("等级：105", "等级：98"),
+            enter_reply="@龙霸天x该副本对你来说太简单了，请挑战更高层数，"
+                        "目前等级都102了，应该进入副本#10",
+            reject_times=1)
+        self.assertEqual(self.plains, ["结束双修", "进入副本#9", "进入副本#10", "打怪"])
+        self.assertTrue(out.get("summoned"))
+        self.assertEqual(self.state.data["daguai_layer"]["layer"], 10)
+        self.assertEqual(self.state.data["daguai_layer"]["level"], 102)
 
     def test_existing_monster_still_attacked(self):
         # 2026-12-06 用户：打怪后必须立即发技能。「你已有怪物」说明场上有怪，
