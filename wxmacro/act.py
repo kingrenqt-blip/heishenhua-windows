@@ -535,9 +535,17 @@ SESSIONS_REGION_DEFAULT = (0.005, 0.075, 0.270, 0.960)
 def sessions_region(cfg):
     regions = getattr(cfg, "regions", None) or {}
     rect = regions.get("sessions") if hasattr(regions, "get") else None
-    if not rect:
-        return SESSIONS_REGION_DEFAULT
-    return (float(rect["x0"]), float(rect["y0"]), float(rect["x1"]), float(rect["y1"]))
+    base = (float(rect["x0"]), float(rect["y0"]), float(rect["x1"]), float(rect["y1"])) \
+        if rect else SESSIONS_REGION_DEFAULT
+    # 同 capture.fit_region：窗口变小/高 DPI 时列表占比变大，比例区域要跟着放大
+    try:
+        from . import capture
+        fix = getattr(capture, "fit_region", None)
+        if fix is not None:
+            return fix(cfg, "sessions", base)
+    except Exception:
+        pass
+    return base
 
 
 # 会话列表滚动（2026-11-28，与 Mac 端同规则）：目标群被挤到列表下面时翻出来。
@@ -855,10 +863,25 @@ def composer_region(cfg, win):
         W, H = float(win.width), float(win.height)
         if W <= 0 or H <= 0:
             return base
-        left = float(anchor.get("left_px", base[0] * W))
-        right = float(anchor.get("right_px", (1.0 - base[2]) * W))
-        top = float(anchor.get("top_from_bottom_px", (1.0 - base[1]) * H))
-        bottom = float(anchor.get("bottom_from_bottom_px", (1.0 - base[3]) * H))
+        # 2026-12-19 日志复盘：composer_anchor 的像素值是在 2392x1921@200% 的机器上量的
+        # （左侧列表 598px = 300 逻辑像素×2），换到 1080p/125% 机器上整块偏到
+        # 工具栏/发送按钮（好运气日志里输入框 OCR 读到「%口发送v」）。按当前窗口 DPI
+        # 折算回当前物理像素；取不到 DPI 就按 96（k=0.5），也比直用大 2 倍的锚点准。
+        try:
+            from . import capture
+            k = float(capture.window_dpi(win)) / 192.0
+        except Exception:
+            k = 0.5
+        if not (0.25 <= k <= 4.0):
+            k = 1.0
+
+        def _px(key, default_px):
+            return float(anchor[key]) * k if key in anchor else float(default_px)
+
+        left = _px("left_px", base[0] * W)
+        right = _px("right_px", (1.0 - base[2]) * W)
+        top = _px("top_from_bottom_px", (1.0 - base[1]) * H)
+        bottom = _px("bottom_from_bottom_px", (1.0 - base[3]) * H)
         x0, x1 = left / W, (W - right) / W
         y0, y1 = (H - top) / H, (H - bottom) / H
         if 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0:
@@ -911,6 +934,19 @@ _MESSAGE_LEAK_HINTS = (
 def _looks_like_message(text):
     """OCR 结果是否明显来自聊天消息区（而非输入框草稿）。"""
     return bool(text) and any(h in text for h in _MESSAGE_LEAK_HINTS)
+
+
+# 输入框区域串到工具栏/发送按钮的 OCR 特征（2026-12-19 日志复盘：好运气、飞龙在天2
+# 在 1080p/高 DPI 机器上稳定读到「%口发送v」）。这类结果不是用户输入内容，要触发
+# 放大/候选窄带重试，而不是直接被当成「输入错了」拒发。
+_UI_CHROME_HINTS = (
+    "发送", "语音输入", "按住说话", "长按说话", "表情", "截图", "聊天记录",
+)
+
+
+def _looks_like_ui_chrome(text):
+    """OCR 结果是否来自发送按钮/工具栏一类的界面元素（而非输入框草稿）。"""
+    return bool(text) and any(h in text for h in _UI_CHROME_HINTS)
 
 
 def _probe_regions_of(region):
@@ -1024,6 +1060,13 @@ def _composer_click_candidates(cfg, win):
             ratio = cfg.region("composer")
         except Exception:
             ratio = (0.260, 0.855, 0.950, 0.945)
+        try:
+            from . import capture
+            fix = getattr(capture, "fit_region", None)
+            if fix is not None:
+                ratio = fix(cfg, "composer", ratio)
+        except Exception:
+            pass
         add("ratio-anchor", ratio, ax, 0.5)
         add("ratio-lower", (ratio[0], max(0.0, ratio[1] - 0.03),
                             ratio[2], min(1.0, ratio[3] + 0.02)), ax, 0.5)
@@ -1087,9 +1130,12 @@ def verify_typed(cfg, win, want, pre, tries=3, region=None):
     for i in range(tries):
         img = _capture(win)
         got = _blob_from_img(img, base_region)
-        if got == "":
-            # 短指令/小字号在原生分辨率下可能整段漏读，放大一次再判
-            got = _blob_from_img(img, base_region, zoom=3)
+        if got == "" or _looks_like_ui_chrome(got):
+            # 短指令/小字号在原生分辨率下可能整段漏读，放大一次再判；
+            # 读到「发送」等工具栏字样同样说明首轮识别不可信，放大重来。
+            zoomed = _blob_from_img(img, base_region, zoom=3)
+            if zoomed:
+                got = zoomed
         last = got
         cwant, cgot = _canon_loose(want), _canon_loose(got)
         if cgot == cwant:
@@ -1118,7 +1164,8 @@ def verify_typed(cfg, win, want, pre, tries=3, region=None):
             # boss 伤害播报（「你对boss累计伤害…」）而非输入框草稿。此时严格区和
             # 宽区都不含 want，但那不是「输入错了」，是区域串台。逐条候选窄带再找，
             # 任一含 want 即认定粘贴成功；都不含则按 mismatch 处理，绝不误放。
-            if _looks_like_message(got) or _looks_like_message(wide):
+            if (_looks_like_message(got) or _looks_like_message(wide)
+                    or _looks_like_ui_chrome(got) or _looks_like_ui_chrome(wide)):
                 for _label, probe_region in probes:
                     try:
                         alt = _blob_from_img(img, probe_region)

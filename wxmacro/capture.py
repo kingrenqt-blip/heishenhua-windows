@@ -281,8 +281,11 @@ def find_window(cfg):
     hint = cfg.window.get("title_hint")
     for w in wins:
         if hint and hint in w.title:
+            _ACTIVE_CFG["cfg"] = cfg
             return w
-    return max(wins, key=lambda w: w.width * w.height)
+    found = max(wins, key=lambda w: w.width * w.height)
+    _ACTIVE_CFG["cfg"] = cfg
+    return found
 
 
 def timing_on():
@@ -321,6 +324,7 @@ def capture(win):
         raise CaptureError("截图返回空，通常是桌面会话不可用或窗口被遮挡。")
     grab_ms = (time.perf_counter() - t1) * 1000
     out = img.convert("RGB")
+    _note_layout(win, out)
     if timing:
         print("[timing] capture %dx%d grab=%.0fms front=%.0fms total=%.0fms"
               % (out.width, out.height, grab_ms, front_ms,
@@ -345,7 +349,14 @@ def rect_from_region(region, img_size):
 
 
 def crop_ratio(img, region):
-    """按比例裁剪，region = (x0,y0,x1,y1)，原点在图像左上角。"""
+    """按比例裁剪，region = (x0,y0,x1,y1)，原点在图像左上角。
+
+    上层（scheduler/mission 这些与 Mac 逐字一致的纯逻辑模块）按配置比例传
+    消息区/自己气泡区；Windows 这里按当前窗口/DPI 自动换算成实际像素比例，
+    避免小窗口/125%~150% 缩放下消息区把群名抬头一起截进来（日志里表现为
+    「状态回复未识别：部落4~15本2群…」）。
+    """
+    region = _fit_configured_region(region)
     x, y, w, h = rect_from_region(region, size_of(img))
     sub = img.crop((x, y, x + w, y + h))
     if sub is None:
@@ -367,22 +378,36 @@ TITLE_PROBES = (
 )
 
 
-def title_probe_regions(cfg):
-    """校验会话归属时依次尝试的区域 [(标签, rect)]，第一个命中白名单即通过。"""
+def title_probe_regions(cfg, size=None):
+    """校验会话归属时依次尝试的区域 [(标签, rect)]，第一个命中白名单即通过。
+
+    2026-12-19 日志复盘：好运气/飞龙在天2 标题区稳定只识别到「中」「口」「中x」，
+    窗口尺寸/DPI 与量 config 时不同导致固定比例裁剪落到了左侧会话列表上。
+    这里先按当前窗口逻辑尺寸重算一条 adaptive 候选（实测逻辑窗口 1196x960.5、
+    会话列表固定约 300 逻辑像素），剩下的老候选继续兜底。
+    """
     out, seen = [], set()
-    for label, rect in TITLE_PROBES:
-        rect = cfg.region("title") if rect is None else rect
+
+    def add(label, rect):
         key = tuple(round(float(x), 3) for x in rect)
         if key in seen:
-            continue
+            return
         seen.add(key)
-        out.append((label, rect))
+        out.append((label, tuple(float(x) for x in rect)))
+
+    adaptive = _adaptive_title_rect(cfg, size)
+    if adaptive:
+        add("adaptive", adaptive)
+    for label, rect in TITLE_PROBES:
+        rect = cfg.region("title") if rect is None else rect
+        add(label, rect)
     return out
 
 
 def title_crops(img, cfg):
     """给 safety.verify_target 的候选图列表（顺序 = title_probe_regions）。"""
-    return [crop_ratio(img, rect) for _label, rect in title_probe_regions(cfg)]
+    return [crop_ratio(img, rect)
+            for _label, rect in title_probe_regions(cfg, size_of(img))]
 
 
 def upscale(img, factor=3):
@@ -430,6 +455,149 @@ def window_dpi(win):
     except Exception:
         pass
     return 96
+
+
+# ---- 布局自适应（2026-12-19 日志复盘）----
+# Windows 两台 VM 的日志里：标题区只读到「中/口/口?」、消息区混进群名抬头、
+# 输入框读到「%口发送v」、切群在左侧列表里找不到群。根因是微信 4.x 的会话列表、
+# 聊天头部、输入框都是固定逻辑像素，而 config.regions 是按一台窗口量出的比例：
+# 窗口逻辑尺寸或系统缩放一变，比例裁剪就落到相邻区域上。
+# 基准逻辑窗口 1196x960.5 来自 windows/config.yaml 的实测来源（2392x1921@200%）；
+# 现在按「当前窗口 DPI 换算回逻辑像素 → 套固定逻辑坐标 → 换回当前像素比例」。
+_LAYOUT_BASE_LOGICAL = (1196.0, 960.5)
+_LAYOUT = {"dpi": 0, "size": None}
+_ACTIVE_CFG = {"cfg": None}
+
+
+def _note_layout(win, img):
+    """记录最近一次截图窗口的 DPI 与像素尺寸，供 fit_region / title_crops 换算。"""
+    try:
+        if img is not None:
+            _LAYOUT["size"] = size_of(img)
+    except Exception:
+        pass
+    try:
+        if win is not None:
+            dpi = window_dpi(win)
+            if dpi > 0:
+                _LAYOUT["dpi"] = dpi
+    except Exception:
+        pass
+
+
+def layout_scale():
+    """当前窗口 DPI 相对 96 的缩放系数；未知按 1.0。"""
+    try:
+        dpi = float(_LAYOUT.get("dpi") or 0)
+    except (TypeError, ValueError):
+        dpi = 0.0
+    return max(1.0, dpi / 96.0) if dpi > 0 else 1.0
+
+
+def _base_logical(cfg):
+    """量 config.regions 时的基准逻辑窗口大小（有 pin_rect 以它为准）。"""
+    try:
+        win_cfg = getattr(cfg, "window", None)
+        if hasattr(win_cfg, "get"):
+            rect = win_cfg.get("pin_rect")
+            if rect:
+                return float(rect["width"]), float(rect["height"])
+    except (TypeError, KeyError, ValueError):
+        pass
+    return _LAYOUT_BASE_LOGICAL
+
+
+def _clip_region(region):
+    """比例区域夹回 [0,1]；退化（宽/高 < 1%）返回 None。"""
+    x0, y0, x1, y1 = (min(max(0.0, float(v)), 1.0) for v in region)
+    if x1 - x0 < 0.01 or y1 - y0 < 0.01:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def fit_region(cfg, name, region):
+    """把配置的基准比例换算成当前窗口/DPI 的物理比例（换算不了就原样返回）。
+
+    锚定规则按区域语义：messages/outgoing 右/下贴边、左/上从列表与头部起算；
+    sessions 从左上起算（宽度固定）；composer 贴右下；其余按左上起算。
+    """
+    size = _LAYOUT.get("size")
+    if not size or not _LAYOUT.get("dpi"):
+        return region
+    try:
+        W, H = float(size[0]), float(size[1])
+        if W <= 0 or H <= 0:
+            return region
+        s = layout_scale()
+        W0, H0 = _base_logical(cfg)
+        x0, y0, x1, y1 = (float(v) for v in region)
+        if name in ("messages", "outgoing"):
+            out = (x0 * W0 * s / W, y0 * H0 * s / H,
+                   1.0 - (1.0 - x1) * W0 * s / W,
+                   1.0 - (1.0 - y1) * H0 * s / H)
+        elif name == "sessions":
+            out = (x0 * W0 * s / W, y0 * H0 * s / H,
+                   x1 * W0 * s / W, 1.0 - (1.0 - y1) * H0 * s / H)
+        elif name == "composer":
+            out = (x0 * W0 * s / W, 1.0 - (1.0 - y0) * H0 * s / H,
+                   1.0 - (1.0 - x1) * W0 * s / W,
+                   1.0 - (1.0 - y1) * H0 * s / H)
+        else:
+            out = (x0 * W0 * s / W, y0 * H0 * s / H,
+                   x1 * W0 * s / W, y1 * H0 * s / H)
+        return _clip_region(out) or region
+    except Exception:
+        return region
+
+
+def _find_cfg_region(cfg, name):
+    try:
+        return tuple(float(v) for v in cfg.region(name))
+    except Exception:
+        return None
+
+
+def _fit_configured_region(region):
+    """crop_ratio 入口：若传入的恰是配置里的 messages/outgoing 比例就自适应换算。
+
+    这两个区域只用于 OCR 裁剪、不参与点击坐标，所以在这里统一换算最安全，
+    scheduler/mission 这些纯逻辑模块无需任何改动（保持与 Mac 版逐字一致）。
+    子区域（composer 候选窄带等）不会与配置原值精确相等，不会被二次换算。
+    """
+    cfg = _ACTIVE_CFG.get("cfg")
+    if cfg is None or not region or len(region) != 4:
+        return region
+    for name in ("messages", "outgoing"):
+        base = _find_cfg_region(cfg, name)
+        if base and all(abs(float(a) - float(b)) < 1e-6 for a, b in zip(region, base)):
+            return fit_region(cfg, name, base)
+    return region
+
+
+def _adaptive_title_rect(cfg, size=None):
+    """按当前窗口逻辑尺寸重算的标题区候选（避开左侧列表，不误放）。"""
+    size = size or _LAYOUT.get("size")
+    if not size or not _LAYOUT.get("dpi"):
+        return None
+    try:
+        W, H = float(size[0]), float(size[1])
+        if W <= 0 or H <= 0:
+            return None
+        s = layout_scale()
+        W0, H0 = _base_logical(cfg)
+        base = cfg.region("title")
+        x0, _y0, _x1, y1 = (float(v) for v in base)
+        # 左边必须 ≥ 会话列表右缘：列表里也有群名，截进去会放行错误会话
+        nx0 = x0 * W0 * s / W
+        ny1 = y1 * H0 * s / H
+        # 小窗口头部占比被放大，但不要贪到消息区（上限 0.20）
+        ny1 = min(0.20, max(0.06, ny1))
+        rect = _clip_region((nx0, 0.0, 1.0, ny1))
+        if not rect:
+            return None
+        return rect
+    except Exception:
+        return None
 
 
 def reveal_window(aliases):

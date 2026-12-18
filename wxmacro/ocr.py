@@ -53,20 +53,45 @@ def _unpack_rect(bb):
 
 def recognize(img, langs=("zh-Hans", "en-US"), accurate=True, min_confidence=0.25):
     """PIL.Image → [Line]，坐标单位为像素、原点左上，按 (y, x) 排序。"""
-    global _OCR_ENGINE
     t0 = time.perf_counter()
+    try:
+        src = img.convert("RGB")
+    except Exception as exc:
+        raise OcrError("图像转换失败（需要 numpy + Pillow）：%s" % exc)
+    w, h = src.size
+    # 标题区/输入框这类窄条裁剪只有几十像素高，RapidOCR 会整段漏读
+    # （2026-11-22 Windows 实机：title 0 行 → 所有任务被 refused）。
+    # 放大后再识别，Line 坐标按倍率折回原图像素，上层点击坐标语义不变。
+    factor = 3 if min(w, h) < 80 else (2 if min(w, h) < 160 else 1)
+    out = _recognize_with(src, factor, langs, min_confidence)
+    text_len = sum(len(line.text.strip()) for line in out)
+    # 2026-12-19 日志复盘：好运气、飞龙在天2 的标题区稳定只识别到「中」「口」「x」
+    # （宽窄条原生分辨率下 RapidOCR 只读出 1~2 个字），会话校验永远不过、任务拒发。
+    # 首轮读数过短就放大 3 倍重识一次，取字数更多的结果。
+    if text_len <= 2 and factor < 3 and max(w, h) >= 120:
+        try:
+            more = _recognize_with(src, 3, langs, min_confidence)
+        except Exception:
+            more = None
+        if more and sum(len(line.text.strip()) for line in more) > text_len:
+            out = more
+            factor = 3
+    out.sort(key=lambda l: (l.y, l.x))
+    if os.environ.get("WXMACRO_TIMING") == "1":
+        print("[timing] ocr %dx%d x%d lines=%d total=%.0fms"
+              % (w, h, factor, len(out), (time.perf_counter() - t0) * 1000))
+    return out
+
+
+def _recognize_with(src, factor, langs, min_confidence):
+    """单次识别：把 src 按 factor 放大后送 OCR，坐标再折回原图。"""
+    global _OCR_ENGINE
     try:
         import numpy as np
         from PIL import Image
 
-        src = img.convert("RGB")
-        w, h = src.size
-        # 标题区/输入框这类窄条裁剪只有几十像素高，RapidOCR 会整段漏读
-        # （2026-11-22 Windows 实机：title 0 行 → 所有任务被 refused）。
-        # 放大后再识别，Line 坐标按倍率折回原图像素，上层点击坐标语义不变。
-        factor = 3 if min(w, h) < 80 else (2 if min(w, h) < 160 else 1)
         if factor > 1:
-            src = src.resize((w * factor, h * factor), Image.LANCZOS)
+            src = src.resize((src.size[0] * factor, src.size[1] * factor), Image.LANCZOS)
         arr = np.asarray(src)
     except Exception as exc:
         raise OcrError("图像转换失败（需要 numpy + Pillow）：%s" % exc)
@@ -94,10 +119,6 @@ def recognize(img, langs=("zh-Hans", "en-US"), accurate=True, min_confidence=0.2
         raise
     except Exception as exc:
         raise OcrError("RapidOCR 识别失败：%s" % exc)
-    out.sort(key=lambda l: (l.y, l.x))
-    if os.environ.get("WXMACRO_TIMING") == "1":
-        print("[timing] ocr %dx%d x%d lines=%d total=%.0fms"
-              % (w, h, factor, len(out), (time.perf_counter() - t0) * 1000))
     return out
 
 
