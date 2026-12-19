@@ -28,7 +28,8 @@ limits:
   quiet_hours: []
 forbidden: [寻宝boss, 扫荡摘星]
 equip:
-  batch_command: 批量免费一键升级#1#2#3#4#5#6#7#8#9#10
+  batch_command: "批量免费一键升级{slots}"
+  slots: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 zhenling: {}
 zhenfa:
   upgrade_slots: [9, 10, 1]
@@ -4169,8 +4170,10 @@ class TestEquipRoutine(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, query_replies=()):
-        task = next(t for t in self.cfg.tasks if t["name"] == "equip_upgrade")
+    def _run(self, query_replies=(), overrides=None):
+        if overrides:
+            self.state.set_task_cfg("equip_upgrade", overrides)
+        task = scheduler.find_effective(self.cfg, self.state, "equip_upgrade")
         sent = []
 
         def fake_send_plain(cfg, win, scale, text, wait=1.5):
@@ -4200,7 +4203,7 @@ class TestEquipRoutine(unittest.TestCase):
         out, sent = self._run(query_replies=(ROLE_BLOB,))
         self.assertEqual(out["status"], "sent")
         self.assertEqual(out["char_level"], 105)
-        self.assertEqual(sent, ["批量免费一键升级#1#2#3#4#5#6#7#8#9#10"])
+        self.assertEqual(sent, ["批量免费一键升级#1#2#3#4#5#6#7#8#9#10#11#12#13#14"])
         self.assertEqual(self.state.data["equip_level"]["level"], 105)
 
     def test_same_level_second_run_skipped(self):
@@ -4213,8 +4216,22 @@ class TestEquipRoutine(unittest.TestCase):
         role106 = ROLE_BLOB.replace("等级：105", "等级：106")
         out, sent = self._run(query_replies=(role106,))
         self.assertEqual(out["char_level"], 106)
-        self.assertEqual(sent, ["批量免费一键升级#1#2#3#4#5#6#7#8#9#10"])
+        self.assertEqual(sent, ["批量免费一键升级#1#2#3#4#5#6#7#8#9#10#11#12#13#14"])
         self.assertEqual(self.state.data["equip_level"]["level"], 106)
+
+    def test_slots_override_only_selected(self):
+        # 控制台勾选序号覆盖（按序号升序拼接，最多 14 号）
+        out, sent = self._run(query_replies=(ROLE_BLOB,),
+                              overrides={"equip_slots": [14, 2, 5]})
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["批量免费一键升级#2#5#14"])
+
+    def test_legacy_literal_command_still_sent(self):
+        # 旧配置 batch_command 直接写完整指令（无 {slots}）保持兼容
+        self.cfg.equip = {"batch_command": "批量免费一键升级#1#2#3"}
+        out, sent = self._run(query_replies=(ROLE_BLOB,))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(sent, ["批量免费一键升级#1#2#3"])
 
     def test_role_unreadable_fails(self):
         out, sent = self._run(query_replies=("",))
@@ -4306,6 +4323,37 @@ class TestZhenlingRoutine(unittest.TestCase):
             row = _json.loads(fh.readline())
         self.assertEqual(row["event"], "progress")
         self.assertEqual([(p["slot"], p["progress"]) for p in row["pieces"]], [(1, 53), (8, 61)])
+
+    def test_query_zhenling_progress_sends_equip_only(self):
+        # 2026-12-19 用户：阵灵觉醒进度发「装备」就能获得到——按钮只发装备不发觉醒
+        queried = []
+
+        def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
+                             changed=True, attempts=2, **kw):
+            queried.append(text)
+            blob = equip_blob([(1, "攻击", 53), (8, "命中", 61)])
+            return blob if accept(blob) else ""
+
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch.object(scheduler, "_ensure_chat",
+                               return_value=({"matched": "x", "title_text": "x"}, object())), \
+             mock.patch.object(scheduler, "_query_reply", side_effect=fake_query_reply), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.query_zhenling_progress(self.cfg)
+        self.assertTrue(out["ok"])
+        self.assertEqual(queried, ["装备"])
+        self.assertEqual([(p["slot"], p["progress"]) for p in out["pieces"]],
+                         [(1, 53), (8, 61)])
+
+    def test_query_zhenling_progress_unreadable(self):
+        with mock.patch.object(scheduler, "prepare", return_value=(object(), object(), 2.0)), \
+             mock.patch.object(scheduler, "_ensure_chat",
+                               return_value=({"matched": "x", "title_text": "x"}, object())), \
+             mock.patch.object(scheduler, "_query_reply", return_value=""), \
+             mock.patch.object(scheduler, "snapshot", return_value="shot.png"):
+            out = scheduler.query_zhenling_progress(self.cfg)
+        self.assertFalse(out["ok"])
+        self.assertIn("读不出", out["why"])
 
 
 class TestZhenlingAutoRoutine(unittest.TestCase):

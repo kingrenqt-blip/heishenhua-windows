@@ -293,6 +293,16 @@ def task_rows(cfg, state):
             row["strengthen_slots"] = (task.get("strengthen_slots")
                                        if task.get("strengthen_slots") is not None else defaults)
             row["command"] = "背包#强化石→按优先级平均分配→专属一键强化#序号#次数"
+        if task.get("routine") == "equip":
+            sec = cfg.equip or {}
+            defaults = [int(x) for x in (sec.get("slots") or list(range(1, 15)))]
+            slots = task.get("equip_slots")
+            slots = sorted(defaults if slots is None else [int(x) for x in slots])
+            row["equip_slots"] = slots
+            row["equip_slots_default"] = defaults
+            tpl = str(sec.get("batch_command") or "").strip()
+            if "{slots}" in tpl:
+                row["command"] = tpl.replace("{slots}", "".join("#%d" % s for s in slots))
         if task.get("routine") == "garden":
             # 2026-12-15 用户：种什么/买种子/种几块地在卡片上直接可配。
             # 空 = 回退 config.yaml 的 garden 段。
@@ -1323,6 +1333,8 @@ function statsPageHtml(){
    <span class="kv dim" style="margin:0">阵灵进度来自「阵灵进度记录」任务发的「装备」，觉醒操作仍由你本人决定。</span></div>
   <div class="panel" style="margin-top:10px">
    <h2>阵灵觉醒进度（最近一次快照）</h2>
+   <div class="row"><button onclick="askZhenling(this)">发送「装备」查进度</button>
+    <span class="kv dim" style="margin:0">发「装备」就能读到 10 槽觉醒进度；觉醒操作仍由你本人决定。</span></div>
    <div class="kv dim" id="st-progress-at">—</div>
    <table class="stat-table"><thead><tr><th>槽位</th><th>属性</th><th>阵灵</th><th>觉醒进度</th></tr></thead>
     <tbody id="st-progress-body"><tr><td colspan="4" class="dim">—</td></tr></tbody></table>
@@ -1377,7 +1389,7 @@ function paintStatsPage(st, m){
            + esc(it.spirit || '—') + '</td><td>' + cell + '</td></tr>';
     }).join('');
   } else {
-    set('st-progress-at', '还没有进度快照：到「阵法系统 → 阵灵进度记录」启用任务后才会每天记录', 'kv dim');
+    set('st-progress-at', '还没有进度快照：点上方「发送装备查进度」立即发「装备」获取（或启用「一键觉醒阵灵」任务定时记录）', 'kv dim');
     if (pb) pb.innerHTML = '<tr><td colspan="4" class="dim">—</td></tr>';
   }
 
@@ -1497,6 +1509,7 @@ const AT_MINS = ['00','05','10','15','20','25','30','35','40','45','50','55'];
 let slotSeq = [];
 let awakenSeq = [];
 let strengthenSeq = [];
+let equipSlots = [];
 
 function atRowHtml(t){
   const parts = String(t || '08:00').split(':');
@@ -1570,6 +1583,21 @@ function toggleStrengthenSlot(n, on){
   }
 }
 
+// 批量免费一键升级装备：序号勾选 1~14（无先后顺序，按序号升序发送）
+function equipSlotHtml(n, on){
+  return `<label class="slot${on?' on':''}" id="equip-slot-${n}">` +
+    `<input type="checkbox" ${on?'checked':''} onchange="toggleEquipSlot(${n}, this.checked)">` +
+    `${n}</label>`;
+}
+
+function toggleEquipSlot(n, on){
+  if (on){ if (equipSlots.indexOf(n) < 0) equipSlots.push(n); }
+  else { equipSlots = equipSlots.filter(x => x !== n); }
+  equipSlots.sort((a, b) => a - b);
+  const el = document.getElementById('equip-slot-' + n);
+  if (el) el.classList.toggle('on', on);
+}
+
 // 挑战镇魂编号勾选芯片（复用 .slot 样式，id 独立避免和阵法 slot 冲突）
 const ZHENHUN_BOSSES = {
   1: {boss:'乾天界主', array:'乾天阵', ling:'天罡阵灵'},
@@ -1626,6 +1654,7 @@ function taskHtml(r){
   slotSeq = (r.slots || []).slice();
   awakenSeq = (r.awaken_slots || []).slice();
   strengthenSeq = (r.strengthen_slots || []).slice();
+  equipSlots = (r.equip_slots || []).slice();
   return `<div class="panel">
    <div class="crumb"><button class="ghost" onclick="switchTab('home')">🏠 首页</button>
     <button class="ghost" onclick="switchTab('${groupOf(r.name)||'home'}')">← 返回分组</button></div>
@@ -1668,6 +1697,12 @@ function taskHtml(r){
      <div class="kv dim">装备序号：点击顺序就是分配优先级；一个不勾 = 用配置默认 ${esc((r.strengthen_slots_default||[]).join(','))}</div>
      <div class="slot-box" id="t-strengthen-slots">${Array.from({length:10}, (_, i) => strengthenSlotHtml(i+1, (r.strengthen_slots||[]).indexOf(i+1)+1)).join('')}</div>
      <div class="row"><button onclick="saveCfg('${r.name}')">保存强化优先级</button></div>
+   </div>` : ''}
+   ${r.routine==='equip' ? `<div class="row">
+     <h3>批量免费一键升级配置</h3>
+     <div class="kv dim">装备序号：勾选要升级的槽位（1~14，按序号升序拼接成指令）；一个不勾 = 用配置默认 ${esc((r.equip_slots_default||[]).join(','))}</div>
+     <div class="slot-box" id="t-equip-slots">${Array.from({length:14}, (_, i) => equipSlotHtml(i+1, (r.equip_slots||[]).indexOf(i+1)>=0)).join('')}</div>
+     <div class="row"><button onclick="saveCfg('${r.name}')">保存装备升级序号</button></div>
    </div>` : ''}
    ${r.routine==='garden' ? `<div class="row">
      <h3>灵植园设置</h3>
@@ -1771,6 +1806,18 @@ async function askGain(btn){
   }
 }
 
+async function askZhenling(btn){
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '发送中…';
+  try{
+    const r = await post('/api/mission/zhenling', {});
+    if (r && r.ok === false) toast(r.why || '查询没开始');
+    else { toast('已发送「装备」，几秒后自动刷新进度'); setTimeout(refreshDynamic, 600); }
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+  }
+}
+
 async function askToday(btn){
   const old = btn.textContent;
   btn.disabled = true; btn.textContent = '查询中…';
@@ -1828,6 +1875,9 @@ async function saveCfg(name){
   }
   if (document.getElementById('t-strengthen-slots')){
     body.strengthen_slots = strengthenSeq.length ? strengthenSeq.slice() : null;
+  }
+  if (document.getElementById('t-equip-slots')){
+    body.equip_slots = equipSlots.length ? equipSlots.slice() : null;
   }
   if (document.getElementById('t-seed-buy')){
     body.seed_buy = document.getElementById('t-seed-buy').checked;
@@ -2279,6 +2329,19 @@ def clean_slots(values):
         except (TypeError, ValueError):
             continue
         if 1 <= v <= 10 and v not in cleaned:
+            cleaned.append(v)
+    return cleaned
+
+
+def clean_equip_slots(values):
+    """装备升级槽位清洗：1~14 整数、去重、保序；非法的丢弃。"""
+    cleaned = []
+    for x in values or []:
+        try:
+            v = int(str(x).strip())
+        except (TypeError, ValueError):
+            continue
+        if 1 <= v <= 14 and v not in cleaned:
             cleaned.append(v)
     return cleaned
 
@@ -2948,6 +3011,26 @@ class Control:
         """
         return self._mission_query(self.mission.read_gain_now, "今日秘境收益")
 
+    def read_zhenling(self):
+        """统计页「发送装备查进度」：后台线程发一次「装备」并写入进度快照。
+
+        2026-12-19 用户：阵灵觉醒进度发「装备」就能获得到，不必等任务定时跑。
+        发送要走微信窗口和 SEND_LOCK，放后台线程避免卡住 HTTP 请求。
+        """
+        def _run():
+            try:
+                with scheduler.act.activation_allowed_for_action():
+                    out = scheduler.query_zhenling_progress(self.cfg, reason="manual-web")
+            except Exception as exc:
+                scheduler.record(self.cfg, "ui", action="zhenling_progress",
+                                 detail="查阵灵觉醒进度失败：%s" % exc)
+                return
+            scheduler.record(self.cfg, "ui", action="zhenling_progress",
+                             detail="查阵灵觉醒进度：" +
+                                    ("成功" if out.get("ok") else (out.get("why") or "失败")))
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "started": True, "cmd": "装备"}
+
     def read_today(self):
         """秘境页「查今日探索」：按当前界发「今日秘境X」，重读探索程度。
 
@@ -3155,6 +3238,9 @@ def make_handler(control):
             if self.path == "/api/mission/gain":
                 self._json(control.read_gain())
                 return
+            if self.path == "/api/mission/zhenling":
+                self._json(control.read_zhenling())
+                return
             if self.path == "/api/mission/today":
                 self._json(control.read_today())
                 return
@@ -3206,6 +3292,17 @@ def make_handler(control):
                             patch["strengthen_slots"] = cleaned
                         else:
                             patch["strengthen_slots"] = None
+                    if "equip_slots" in body:
+                        raw = body["equip_slots"]
+                        if raw:
+                            cleaned = clean_equip_slots(raw)
+                            if not cleaned:
+                                self.send_response(400)
+                                self.end_headers()
+                                return
+                            patch["equip_slots"] = cleaned
+                        else:
+                            patch["equip_slots"] = None
                     for key, lo, hi in (("awaken_count", 1, 999),
                                         ("awaken_min_stock", 0, 9999),
                                         ("awaken_max_progress", 0, 100)):

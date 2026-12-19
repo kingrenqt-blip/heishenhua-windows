@@ -1845,6 +1845,7 @@ def effective_tasks(cfg, state):
         for key in ("awaken_slots", "awaken_count", "awaken_min_stock", "awaken_max_progress"):
             t[key] = ov.get(key)
         t["strengthen_slots"] = ov.get("strengthen_slots")  # None=回退 equip_strengthen.slots
+        t["equip_slots"] = ov.get("equip_slots")  # 装备升级勾选序号；None=回退 config equip.slots
         # 灵植园页面覆盖（2026-12-15 用户：种什么/购买种子/种几块地要能配）；
         # None=回退 config.yaml 的 garden 段
         for key in ("plant", "tier", "seed_buy", "seed_qty", "plant_lands"):
@@ -5144,6 +5145,38 @@ def _run_zhenling_auto(cfg, win, scale, state=None, task=None):
             "stock": stock, "pieces": pieces}
 
 
+def query_zhenling_progress(cfg, reason="manual-web"):
+    """控制台「发送装备查进度」：只发一次「装备」把 10 槽觉醒进度写进台账。
+
+    2026-12-19 用户：「阵灵觉醒进度（最近一次快照）」发送装备就能获得到，
+    不用等定时任务。只查不发觉醒，复用 routine=zhenling 只读分支。
+    """
+    state = safety.State(cfg)
+    win, img, scale = prepare(cfg, state)
+    try:
+        _ensure_chat(cfg, win, "zhenling_progress", img)
+    except safety.WeChatLoggedOut as exc:
+        return {"ok": False, "why": str(exc)}
+    except safety.GuardError as exc:
+        path = snapshot(cfg, win, "wrong-chat")
+        record(cfg, "guard_wrong_chat", task="zhenling_progress",
+               reason=str(exc), shot=path)
+        return {"ok": False, "why": str(exc)}
+    try:
+        out = _run_routine(cfg, win, scale, "zhenling", state,
+                           task={"name": "zhenling_progress", "routine": "zhenling"})
+    except act.ActError as exc:
+        act.release_all()
+        path = snapshot(cfg, win, "act-fail")
+        record(cfg, "act_failed", task="zhenling_progress", reason=str(exc), shot=path)
+        return {"ok": False, "why": str(exc)}
+    record(cfg, "routine", task="zhenling_progress", routine="zhenling", **out)
+    pieces = out.get("pieces") or []
+    ok = bool(pieces) and any(p.get("progress") is not None for p in pieces)
+    return {"ok": ok, "why": "" if ok else (out.get("why") or "装备回复读不出阵灵进度"),
+            "pieces": pieces}
+
+
 # ---- 每满 10 级领奖（用户 2026-11-28）----
 LEVEL10_STEP = 10
 
@@ -6502,12 +6535,30 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                 "why": "当场重召后 boss 仍不存在（今天第 %d 次空回执），等下一轮；"
                        "累计 %d 次后当天停发" % (gone_streak(), GONE_BUDGET)}
     if kind == "equip":
-        # 装备升级：角色每升一级才发一次「批量免费一键升级#1~#10」（只花免费次数，
-        # 覆盖全部 10 个槽位）。装备等级上限=角色等级；角色没升级时上限不动，跳过不发。
+        # 装备升级：角色每升一级才发一次「批量免费一键升级#1#2...」（只花免费次数，
+        # 覆盖页面勾选的槽位，默认 1~14 全部槽位）。装备等级上限=角色等级；
+        # 角色没升级时上限不动，跳过不发。
         sec = cfg.equip or {}
-        cmd = str(sec.get("batch_command") or "").strip()
-        if not cmd:
+        tpl = str(sec.get("batch_command") or "").strip()
+        if not tpl:
             return {"status": "skipped", "why": "equip 段没配 batch_command"}
+        slots = (task or {}).get("equip_slots")
+        if slots is None:
+            slots = sec.get("slots")
+        if slots is None:
+            slots = list(range(1, 15))
+        try:
+            slots = [int(x) for x in slots]
+        except (TypeError, ValueError):
+            return {"status": "failed", "why": "装备升级序号配置非法"}
+        slots = sorted(s for s in dict.fromkeys(slots) if 1 <= s <= 14)
+        if "{slots}" in tpl:
+            if not slots:
+                return {"status": "skipped", "why": "没勾选装备升级序号（页面勾选后保存）"}
+            cmd = tpl.replace("{slots}", "".join("#%d" % s for s in slots))
+        else:
+            # 旧配置直接写完整指令，保持兼容
+            cmd = tpl
         role = parse_role(_query_reply(cfg, win, scale, "角色", accept=lambda b: "等级" in b, timeout=20, changed=False))
         char_level = int(role.get("level", 0) or 0)
         if not char_level:
@@ -6528,7 +6579,8 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
         if state is not None:
             state.data["equip_level"] = {"level": char_level, "at": time.time()}
             state.save()
-        return {"status": "sent", "char_level": char_level, "command": cmd, "ok": step["ok"]}
+        return {"status": "sent", "char_level": char_level, "command": cmd,
+                "slots": slots, "ok": step["ok"]}
     if kind == "equip_strengthen":
         return _run_equip_strengthen(cfg, win, scale, state, task)
     if kind == "zhenling":
