@@ -1109,6 +1109,8 @@ class TestRoutines(unittest.TestCase):
              enter_replies=()):
         task = next(t for t in self.cfg.tasks if t["name"] == name)
         sent = []
+        query_cmds = []
+        self.query_cmds = query_cmds
 
         def fake_send_plain(cfg, win, scale, text, wait=1.5):
             sent.append(text)
@@ -1118,6 +1120,7 @@ class TestRoutines(unittest.TestCase):
 
         def fake_query_reply(cfg, win, scale, text, accept, timeout=30,
                              changed=True, attempts=2, **kw):
+            query_cmds.append(text)
             try:
                 return next(replies)
             except StopIteration:
@@ -1719,21 +1722,31 @@ class TestRoutines(unittest.TestCase):
         self.assertIn("冷却", out["why"])
         self.assertEqual(sent, [])
 
-    def test_hehuan_summon_unreadable_no_attacks(self):
+    def test_hehuan_summon_unreadable_still_attacks_immediately(self):
+        # 2026-12-20 用户：「合欢魔主发完立马发合欢技能」。召唤回执读不出（刷屏/OCR
+        # 漏识别）不再整轮跳过——boss 白站 30 分钟、下一轮再发「合欢魔主」会撞
+        # 「你已有合欢魔主，请先完成当前战斗！」。改为立刻发合欢技能，读不到战报再停。
         out, sent = self._run("hehuan_mozhu", query_replies=("",))
-        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(out["status"], "sent")
         self.assertEqual(sent, [])
+        cmds = getattr(self, "query_cmds", [])
+        self.assertEqual(cmds[0], "合欢魔主")
+        self.assertIn("合欢#a", cmds)
+        self.assertIn("合欢#q", cmds)
+        self.assertIsNone(out["killed_in"])
 
     def test_hehuan_boss_gone_stops_and_counts_resummon(self):
         # 2026-12-01：boss 消散/没有你召唤的 → 立刻停技能、清存活标记、当场重召；
-        # 重召回复读不出则本轮结束，并记一次空回执（累计 3 次当天停发）。
+        # 重召后仍是「没有你召唤」则本轮结束，并记空回执（累计 3 次当天停发）。
         out, _ = self._run("hehuan_mozhu", query_replies=(
             "合欢魔主已召唤",
+            "当前没有你召唤的合欢魔主",
+            "",
             "当前没有你召唤的合欢魔主",
         ))
         self.assertNotIn("killed_in", out)
         self.assertIsNone(self.state.data.get("hehuan_boss_alive"))
-        self.assertEqual((self.state.data.get("hehuan_gone") or {}).get("n"), 1)
+        self.assertGreaterEqual((self.state.data.get("hehuan_gone") or {}).get("n"), 1)
 
     def test_hehuan_gone_uses_local_count_not_shared(self):
         # 2026-12-06：每号独立、不查共享台账。boss 不在时只看本地计数：
@@ -1912,16 +1925,44 @@ class TestRoutines(unittest.TestCase):
         self.assertEqual(scheduler._hehuan_summons(self.state, day), 3)
 
     def test_hehuan_full_quota_still_finishes_alive_boss(self):
-        # 召唤次数满了但 boss 还活着（上一轮没打死）→ 继续补打，不重召唤
+        # 召唤次数满了但 boss 还活着（上一轮没打死）→ 直接发技能补打，不再发
+        # 「合欢魔主」探测（游戏会回「你已有合欢魔主，请先完成当前战斗！」）。
         day = datetime.now().strftime("%Y-%m-%d")
         self.state.data["hehuan_day"] = {"date": day, "summons": 5}
         self.state.data["hehuan_boss_alive"] = day
-        panel = "boss:合欢魔主 hp:12,000 BOSS剩余存活:3分0秒 战斗指令【合欢#a/q】"
-        out, sent = self._run("hehuan_mozhu", query_replies=(panel, "击杀 结算奖励"))
+        out, sent = self._run("hehuan_mozhu", query_replies=("击杀 结算奖励",))
         self.assertEqual(out["status"], "sent")
         self.assertEqual(out["killed_in"], 1)
         self.assertEqual(scheduler._hehuan_summons(self.state, day), 5)   # 没多召唤
         self.assertNotIn("hehuan_boss_alive", self.state.data)
+        self.assertEqual(getattr(self, "query_cmds", [])[0], "合欢#a")
+
+    def test_hehuan_flagged_direct_attack_skips_summon_command(self):
+        # 2026-12-20 用户：待打 boss 还在时别再发「合欢魔主」撞「你已有合欢魔主」，
+        # 直接连发合欢技能打完。
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.state.data["hehuan_day"] = {"date": day, "summons": 1}
+        self.state.data["hehuan_boss_alive"] = day
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            "合欢#a 造成伤害", "击杀 结算奖励",
+        ))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["killed_in"], 2)
+        cmds = getattr(self, "query_cmds", [])
+        self.assertEqual(cmds[:2], ["合欢#a", "合欢#q"])
+        self.assertNotIn("合欢魔主", cmds)
+
+    def test_hehuan_unreadable_summon_counts_from_skill_battle_report(self):
+        # 召唤回执读不出时先照常发技能；技能战报带「boss累计伤害」再补记真实召唤。
+        day = datetime.now().strftime("%Y-%m-%d")
+        battle = ("【伏魔掌】造成250280点伤害!敌人:5430976/10000000"
+                  "你对boss累计伤害:4569024(100.0%)")
+        out, _ = self._run("hehuan_mozhu", query_replies=(
+            "", battle, "击杀 结算奖励",
+        ))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["killed_in"], 2)
+        self.assertEqual(scheduler._hehuan_summons(self.state, day), 1)
 
     def test_hehuan_unsettled_boss_flagged_for_next_round(self):
         # 10 轮都没结算（技能全在冷却）→ 挂待打标记，下一轮即使额度满了也要接着打

@@ -6499,77 +6499,91 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                     state.data["hehuan_halt"] = today
                     state.save()
                     return {"status": "skipped", "why": "今日已召唤 %d/%d 次，无待打 boss" % (have, cap)}
-            blob = _query_reply(
-                cfg, win, scale, "合欢魔主",
-                accept=lambda b: (_hehuan_boss_alive(b) or _hehuan_summon_succeeded(b)
-                                  or any(k in b for k in _HEHUAN_GONE_KEYS + _HEHUAN_REFUSE_KEYS)),
-            )
-            if not blob:
-                # 2026-12-18 用户（好运气）：额度用尽回执是固定文案，半小时一次完全
-                # 相同，_query_reply 只认「新增块」的去重会把它当成旧块过滤掉 → 整天
-                # 每轮都「召唤回复读不出」、台账一直 0/5、反复空召唤（当天实测 30 轮）。
-                # 读不出时再按「自己这条指令之后」扫一眼屏幕：只要自己这条指令下方就
-                # 是这句用尽回执，就按游戏回执把台账校准到 5 并当天停发。
-                onscreen = ""
-                try:
-                    lines = ocr.recognize(capture.crop_ratio(capture.capture(win),
-                                                             cfg.region("messages")))
-                    cut = _own_cmd_index(lines, "合欢魔主")
-                    if cut is not None:
-                        onscreen = "".join(ocr.normalize(l.text) for l in lines[cut + 1:])
-                except Exception:
+            # 2026-12-20 用户（好运气）：「合欢魔主发完立马发合欢技能」。
+            # ① 上一轮已挂待打 boss 标记（hehuan_boss_alive）时不再重发「合欢魔主」探测：
+            #    游戏会回「你已有合欢魔主，请先完成当前战斗！」刷屏还拖慢出手；直接进
+            #    技能循环，boss 真要已消散，技能回执会回「没有你召唤」，照常重召/停手。
+            # ② 刚发完「合欢魔主」召唤回执读不出（群里刷屏/OCR 漏识别）不再整轮跳过：
+            #    召唤多半已成功，旧逻辑跳过后 boss 白站 30 分钟，下一轮再发「合欢魔主」
+            #    就撞「你已有合欢魔主，请先完成当前战斗！」。改为照常立刻发合欢技能，
+            #    由技能回执判断 boss 在不在（不在走重召/停手，不盲打空转）。
+            pending_count = False   # 召唤回执读不出：等技能战报/探针确认成功再计数
+            if not flagged:
+                blob = _query_reply(
+                    cfg, win, scale, "合欢魔主",
+                    accept=lambda b: (_hehuan_boss_alive(b) or _hehuan_summon_succeeded(b)
+                                      or any(k in b for k in _HEHUAN_GONE_KEYS + _HEHUAN_REFUSE_KEYS)),
+                    timeout=8, attempts=1)
+                if not blob:
+                    # 2026-12-18 用户（好运气）：额度用尽回执是固定文案，半小时一次完全
+                    # 相同，_query_reply 只认「新增块」的去重会把它当成旧块过滤掉 → 整天
+                    # 每轮都「召唤回复读不出」、台账一直 0/5、反复空召唤（当天实测 30 轮）。
+                    # 读不出时再按「自己这条指令之后」扫一眼屏幕：只要自己这条指令下方就
+                    # 是这句用尽回执，就按游戏回执把台账校准到 5 并当天停发。
                     onscreen = ""
-                if any(k in onscreen for k in _HEHUAN_EXHAUSTED_KEYS):
-                    have = mark_exhausted("game_reply_onscreen")
+                    try:
+                        lines = ocr.recognize(capture.crop_ratio(capture.capture(win),
+                                                                 cfg.region("messages")))
+                        cut = _own_cmd_index(lines, "合欢魔主")
+                        if cut is not None:
+                            onscreen = "".join(ocr.normalize(l.text) for l in lines[cut + 1:])
+                    except Exception:
+                        onscreen = ""
+                    if any(k in onscreen for k in _HEHUAN_EXHAUSTED_KEYS):
+                        have = mark_exhausted("game_reply_onscreen")
+                        return {"status": "skipped",
+                                "why": "游戏回执今日召唤次数已用尽，已校准 %d/%d，当天停止"
+                                       % (have, cap)}
+                    pending_count = True
+                alive = _hehuan_boss_alive(blob)
+                if not alive and any(k in blob for k in _HEHUAN_GONE_KEYS):
+                    exhausted, have = gone(blob)
+                    if exhausted:
+                        return {"status": "skipped",
+                                "why": "boss 已不在，今日已召唤 %d/%d 次，当天停止" % (have, cap)}
+                    continue  # 未满额才当场重召一次；下一轮开头会检查空回执预算
+                if not alive and _hehuan_refused(blob):
+                    if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")
+                           + _HEHUAN_EXHAUSTED_KEYS):
+                        # 游戏明确告知当日额度耗尽：以游戏回执校准本地计数到 cap
+                        # 并回写；不能只写 halt，留下旧的 3/5、4/5。
+                        have = mark_exhausted("game_reply", blob)
+                        return {"status": "skipped",
+                                "why": "游戏回执今日召唤次数已用尽，已校准 %d/%d，当天停止"
+                                       % (have, cap)}
+                    return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
+                if not alive and not _hehuan_summon_succeeded(blob) and not pending_count:
                     return {"status": "skipped",
-                            "why": "游戏回执今日召唤次数已用尽，已校准 %d/%d，当天停止"
-                                   % (have, cap)}
-                # 召唤回复读不出：不知道有没有 boss，宁可不打（空打=刷屏报错）
-                return {"status": "skipped", "why": "召唤回复读不出，跳过本轮攻击"}
-            alive = _hehuan_boss_alive(blob)
-            if not alive and any(k in blob for k in _HEHUAN_GONE_KEYS):
-                exhausted, have = gone(blob)
-                if exhausted:
-                    return {"status": "skipped",
-                            "why": "boss 已不在，今日已召唤 %d/%d 次，当天停止" % (have, cap)}
-                continue  # 未满额才当场重召一次；下一轮开头会检查空回执预算
-            if not alive and _hehuan_refused(blob):
-                if any(k in blob for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")
-                       + _HEHUAN_EXHAUSTED_KEYS):
-                    # 游戏明确告知当日额度耗尽：以游戏回执校准本地计数到 cap
-                    # 并回写；不能只写 halt，留下旧的 3/5、4/5。
-                    have = mark_exhausted("game_reply", blob)
-                    return {"status": "skipped",
-                            "why": "游戏回执今日召唤次数已用尽，已校准 %d/%d，当天停止"
-                                   % (have, cap)}
-                return {"status": "skipped", "why": "召唤失败：%s" % blob[:40]}
-            if not alive and not _hehuan_summon_succeeded(blob):
-                return {"status": "skipped",
-                        "why": "未识别为召唤成功，不计次数、不攻击：%s" % blob[:40]}
-            if alive:
-                # 游戏面板是权威次数来源；补打本身不加分，但「剩余 r/cap」可补齐
-                # 重启前、手动或其他漏记的召唤。只向上校准，避免 OCR 抖动把次数回退。
-                quota = _hehuan_panel_quota(blob)
-                if quota:
-                    used, total = quota
-                    if total == cap and used > _hehuan_summons(state, today):
-                        state.data["hehuan_day"] = {"date": today, "summons": used}
-            # alive / 召唤成功：召唤链路是好的，清空当天的空回执计数
-            state.data["hehuan_gone"] = {"date": today, "n": 0}
-            state.save()
-            if alive:
-                record_ledger(cfg, "hehuan", event="resume", date=today,
-                              summons=_hehuan_summons(state, today), cap=cap, blob=(blob or "")[:200])
-                # 补打轮次也刷一次台账：次数不变，但 updated_at 会动，控制台能看出
-                # 这台在打收尾（不是卡住）
-                _sync_counter(cfg, state, name="hehuan_mozhu")
+                            "why": "未识别为召唤成功，不计次数、不攻击：%s" % blob[:40]}
+                if alive:
+                    # 游戏面板是权威次数来源；补打本身不加分，但「剩余 r/cap」可补齐
+                    # 重启前、手动或其他漏记的召唤。只向上校准，避免 OCR 抖动把次数回退。
+                    quota = _hehuan_panel_quota(blob)
+                    if quota:
+                        used, total = quota
+                        if total == cap and used > _hehuan_summons(state, today):
+                            state.data["hehuan_day"] = {"date": today, "summons": used}
+                if alive or _hehuan_summon_succeeded(blob):
+                    # alive / 召唤成功：召唤链路是好的，清空当天的空回执计数
+                    state.data["hehuan_gone"] = {"date": today, "n": 0}
+                    state.save()
+                if alive:
+                    record_ledger(cfg, "hehuan", event="resume", date=today,
+                                  summons=_hehuan_summons(state, today), cap=cap,
+                                  blob=(blob or "")[:200])
+                    # 补打轮次也刷一次台账：次数不变，但 updated_at 会动，控制台能看出
+                    # 这台在打收尾（不是卡住）
+                    _sync_counter(cfg, state, name="hehuan_mozhu")
+                elif not pending_count:
+                    n = _hehuan_bump(state, today)
+                    state.save()
+                    record_ledger(cfg, "hehuan", event="summon", date=today,
+                                  summons=n, cap=cap, blob=(blob or "")[:200])
+                    # 召唤成功立刻入库（技能循环可能要打十几轮，别等整轮结束才计数）
+                    _sync_counter(cfg, state, name="hehuan_mozhu")
             else:
-                n = _hehuan_bump(state, today)
-                state.save()
-                record_ledger(cfg, "hehuan", event="summon", date=today,
-                              summons=n, cap=cap, blob=(blob or "")[:200])
-                # 召唤成功立刻入库（技能循环可能要打十几轮，别等整轮结束才计数）
-                _sync_counter(cfg, state, name="hehuan_mozhu")
+                record(cfg, "hehuan_direct_attack",
+                       why="待打 boss 标记在，跳过「合欢魔主」直接发合欢技能")
 
             killed_in = None
             silent = 0
@@ -6593,6 +6607,15 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                                               any(k in b for k in _HEHUAN_GONE_KEYS)),
                             timeout=15)
                         if _hehuan_boss_alive(probe):
+                            if pending_count:
+                                # 召唤回执读不出但探针确认 boss 在场：补记一次真实召唤
+                                n = _hehuan_bump(state, today)
+                                state.save()
+                                record_ledger(cfg, "hehuan", event="summon", date=today,
+                                              summons=n, cap=cap, blob=(probe or "")[:200],
+                                              source="probe_alive")
+                                _sync_counter(cfg, state, name="hehuan_mozhu")
+                                pending_count = False
                             silent = 0
                             continue
                         if probe and any(k in probe for k in _HEHUAN_GONE_KEYS):
@@ -6610,6 +6633,16 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                                     "why": "连续读不到攻击回复，停止"}
                     continue
                 silent = 0
+                if pending_count and _hehuan_summon_succeeded(reply):
+                    # 召唤回执读不出，但技能战报带明确「已召唤/召唤成功/boss累计伤害」：
+                    # 补记一次真实召唤（不确认的战报不计次，遵守计数铁律）。
+                    n = _hehuan_bump(state, today)
+                    state.save()
+                    record_ledger(cfg, "hehuan", event="summon", date=today,
+                                  summons=n, cap=cap, blob=(reply or "")[:200],
+                                  source="skill_reply")
+                    _sync_counter(cfg, state, name="hehuan_mozhu")
+                    pending_count = False
                 if any(k in reply for k in ("结算", "击杀", "奖励", "掉落", "结束")):
                     killed_in = i + 1
                     settle(True, killed_in=killed_in, skipped_cd=skipped_cd)
@@ -6622,6 +6655,14 @@ def _run_routine(cfg, win, scale, kind, state=None, task=None):
                                 "why": "boss 已不在，今日已召唤 %d/%d 次，当天停止" % (have, cap)}
                     resummon = True
                     break
+                if any(k in reply for k in ("用尽", "用完", "次数已达", "已达上限", "次数已用完")
+                       + _HEHUAN_EXHAUSTED_KEYS):
+                    # 待打标记直接进技能循环时（没再发「合欢魔主」），额度用尽回执会
+                    # 在这里出现：校准到 cap 并当天停发，理由同召唤查询处。
+                    have = mark_exhausted("skill_reply", reply)
+                    return {"status": "skipped", "summon_replied": True,
+                            "why": "游戏回执今日召唤次数已用尽，已校准 %d/%d，当天停止"
+                                   % (have, cap)}
                 # 2026-11-23 用户：技能回复带 cd: 字样=该技能冷却中不可用，轮流发另一个，
                 # 不把「技能还没冷却好」当成沉默/失败。用 BOSS_SKILLS 的技能名做匹配，
                 # 兼容面板格式（【神威斩】cd:00:26:44）和裸 cd 字样。
