@@ -6057,6 +6057,8 @@ class TestAutoSwitchChat(unittest.TestCase):
     """2026-11-23：不在目标群时自动切到默认群，切完必须重新校验通过。"""
 
     def setUp(self):
+        scheduler._SWITCH_BACKOFF.update(target="", until=0.0)
+        scheduler._SWITCH_DEAD.clear()
         self._patchers = [
             mock.patch.object(capture, "capture", return_value=object()),
             mock.patch.object(capture, "title_crops", return_value=[object()]),
@@ -6113,9 +6115,63 @@ class TestAutoSwitchChat(unittest.TestCase):
              mock.patch("wxmacro.scheduler.safety.default_target", return_value="部落4~15本2群"), \
              mock.patch("wxmacro.scheduler.safety.verify_target",
                         side_effect=safety.GuardError("切过去还是错的")), \
-             mock.patch("wxmacro.scheduler.act.switch_chat", return_value=True):
+             mock.patch("wxmacro.scheduler.act.switch_chat", return_value=True), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
             with self.assertRaises(safety.GuardError):
                 scheduler._ensure_chat(mock.Mock(), mock.Mock())
+
+    def test_fallback_candidates_use_effective_whitelist(self):
+        # 2026-12-19 日志复盘：控制台收窄白名单后，兜底只能切当前生效白名单里的群，
+        # 不能再用 config 旧 title_contains（切过去必然校验不过，还会拉满 600 秒退避）
+        from wxmacro import act
+
+        calls = []
+        state = {"group": "别的群"}
+
+        def fake_switch(cfg, win, name):
+            calls.append(name)
+            if name == "部落常驻":
+                raise act.ActError("列表里没有")
+            state["group"] = name
+
+        def fake_verify(cfg, crops, needles=None):
+            if state["group"] == "星辰备用群":
+                return {"matched": "星辰备用群", "title_text": state["group"]}
+            raise safety.GuardError("标题区没命中目标会话")
+
+        with mock.patch("wxmacro.scheduler.safety.auto_switch_enabled", return_value=True), \
+             mock.patch("wxmacro.scheduler.safety.default_target", return_value="部落常驻"), \
+             mock.patch("wxmacro.scheduler.safety.target_needles",
+                        return_value=["星辰备用群", "部落常驻"]), \
+             mock.patch("wxmacro.scheduler.safety.verify_target", side_effect=fake_verify), \
+             mock.patch("wxmacro.scheduler.act.switch_chat", side_effect=fake_switch):
+            info, _img = scheduler._ensure_chat(mock.Mock(), mock.Mock(), "boss_a")
+        self.assertEqual(calls, ["部落常驻", "星辰备用群"])
+        self.assertEqual(info["matched"], "星辰备用群")
+
+    def test_verify_after_switch_retries_until_title_refreshes(self):
+        # 2026-12-19 日志复盘：点击切群成功但标题栏刷新慢，立刻校验仍读到旧群名；
+        # 重试后读到新群名应判成功，不记切群失败
+        calls = []
+        verify_calls = {"n": 0}
+
+        def fake_verify(cfg, crops, needles=None):
+            verify_calls["n"] += 1
+            if verify_calls["n"] <= 2:   # 初次校验 + 切群后第一次（旧标题）
+                raise safety.GuardError("标题区没命中目标会话")
+            return {"matched": "部落常驻", "title_text": "部落常驻"}
+
+        with mock.patch("wxmacro.scheduler.safety.auto_switch_enabled", return_value=True), \
+             mock.patch("wxmacro.scheduler.safety.default_target", return_value="部落常驻"), \
+             mock.patch("wxmacro.scheduler.safety.target_needles", return_value=["部落常驻"]), \
+             mock.patch("wxmacro.scheduler.safety.verify_target", side_effect=fake_verify), \
+             mock.patch("wxmacro.scheduler.act.switch_chat",
+                        side_effect=lambda cfg, win, name: calls.append(name)), \
+             mock.patch("wxmacro.scheduler.time.sleep"):
+            info, _img = scheduler._ensure_chat(mock.Mock(), mock.Mock(), "boss_a")
+        self.assertEqual(calls, ["部落常驻"])
+        self.assertEqual(verify_calls["n"], 3)
+        self.assertEqual(info["matched"], "部落常驻")
 
 
 class TestWindowAutoRestore(unittest.TestCase):
@@ -6269,6 +6325,13 @@ class TestGroupSilentSwitch(unittest.TestCase):
         self.assertEqual(scheduler.next_group(self.cfg, self.NAMES[2]), self.NAMES[0])
         # 认不出当前群就从第一个开始
         self.assertEqual(scheduler.next_group(self.cfg, "不认识的群"), self.NAMES[0])
+
+    def test_next_group_rotates_in_effective_whitelist(self):
+        # 2026-12-19：target_override 收窄后静默切群也只在生效白名单里轮换
+        with mock.patch("wxmacro.scheduler.safety.target_needles",
+                        return_value=["星辰备用群", "部落常驻"]):
+            self.assertEqual(scheduler.next_group(self.cfg, "星辰备用群"), "部落常驻")
+            self.assertEqual(scheduler.next_group(self.cfg, "部落常驻"), "星辰备用群")
 
     def test_silent_sec_reads_config_with_default(self):
         self.assertEqual(scheduler.group_silent_sec(self.cfg), 180)

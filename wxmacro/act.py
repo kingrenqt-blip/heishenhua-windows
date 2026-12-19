@@ -604,6 +604,29 @@ SEARCH_BOX_REGION = (0.0, 0.0, 0.32, 0.10)      # 顶部左侧搜索框（占位
 SEARCH_RESULT_REGION = (0.0, 0.03, 0.45, 0.85)  # 搜索下拉结果面板
 # 结果区里的分类标题/入口，不是可点的会话行
 SEARCH_NOISE = ("搜索网络", "搜一搜", "更多", "聊天记录", "联系人", "公众号", "群聊")
+# 搜索视图残留特征（2026-12-19 日志复盘：飞龙在天2 06:43 搜索没找到群后，窗口停在
+# 搜索页不放，标题区只能读到「ai搜西」「<空>」，后续切群/会话校验连续失败）
+SEARCH_VIEW_HINTS = ("搜索网络", "搜一搜", "AI搜索", "ai搜索", "聊天记录")
+
+
+def _close_search(win, wait=0.25):
+    """清空搜索框并退出搜索视图，避免微信停在搜索结果页不放。"""
+    from . import capture, ocr
+
+    cmd(KEY_A)
+    key(KEY_DELETE)
+    time.sleep(wait)
+    for _ in range(3):
+        key(KEY_ESCAPE)
+        time.sleep(wait)
+        try:
+            img = capture.capture(win)
+            text = "".join(l.text for l in ocr.recognize(
+                capture.crop_ratio(img, SEARCH_RESULT_REGION)))
+        except Exception:
+            return
+        if not any(t in text for t in SEARCH_VIEW_HINTS):
+            return
 
 
 def _search_switch_enabled(cfg):
@@ -648,15 +671,23 @@ def _switch_via_search(cfg, win, name, wait=1.0):
     img = capture.capture(win)
     scale = capture.pixel_scale(win, img)
     full = capture.size_of(img)
-    lines = [l for l in ocr.recognize(capture.crop_ratio(img, SEARCH_RESULT_REGION))
-             if not any(t in l.text for t in SEARCH_NOISE)]
+    raw = ocr.recognize(capture.crop_ratio(img, SEARCH_RESULT_REGION))
+    # 2026-12-19 日志复盘：搜索面板下部「聊天记录」是消息片段，点进去会打开提到群名
+    # 的那个旧会话（切柴鸡部落宗门群却落到星辰备用群/1群）。只认「聊天记录」小节之前
+    # 的联系人/群聊结果；没读到该小节才退回全量过滤。
+    lines = []
+    for l in raw:
+        if "聊天记录" in l.text:
+            break
+        if any(t in l.text for t in SEARCH_NOISE):
+            continue
+        lines.append(l)
+    if not lines:
+        lines = [l for l in raw if not any(t in l.text for t in SEARCH_NOISE)]
     line = _match_search_row(lines, name)
     if line is None:
-        # 没找到：清空已敲进去的文字再退出搜索，避免群名残留在搜索框/输入框里
-        cmd(KEY_A)
-        key(KEY_DELETE)
-        key(KEY_ESCAPE)
-        time.sleep(0.2)
+        # 没找到：清空文字并彻底退出搜索视图，避免窗口停在搜索页导致后续全被拒
+        _close_search(win)
         return False
     ox, oy, _, _ = capture.rect_from_region(SEARCH_RESULT_REGION, full)
     sx, sy = to_screen(win, scale, ox + line.x + line.w / 2.0, oy + line.y + line.h / 2.0)

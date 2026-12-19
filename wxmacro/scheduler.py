@@ -3426,6 +3426,30 @@ def _logged_out_waiting(now=None):
     return now < float(_LOGGED_OUT.get("until") or 0)
 
 
+# 切群后标题栏刷新有延迟（2026-12-19 日志复盘：飞龙在天2 12:52~13:48 连续 6 次切到
+# 2群 后立刻校验仍读到 1群，13:53 再读已经变成 2群；好运气切到部落常驻后一次读到
+# 「x口」）。点击返回成功不等于界面已刷新，给几次机会再判失败，避免误记切群失败。
+SWITCH_VERIFY_TRIES = 3
+SWITCH_VERIFY_DELAY = 0.6
+
+
+def _verify_after_switch(cfg, win, extra=None, tries=None, delay=None):
+    """切群后重新截图校验标题区，容忍界面刷新延迟；仍失败抛最后一次 GuardError。"""
+    extra = extra or {}
+    tries = SWITCH_VERIFY_TRIES if tries is None else max(1, int(tries))
+    delay = SWITCH_VERIFY_DELAY if delay is None else float(delay)
+    last = None
+    for idx in range(tries):
+        img = capture.capture(win)
+        try:
+            return safety.verify_target(cfg, capture.title_crops(img, cfg), **extra), img
+        except safety.GuardError as exc:
+            last = exc
+            if idx + 1 < tries:
+                time.sleep(delay)
+    raise last
+
+
 def _ensure_chat(cfg, win, task=None, img=None):
     """群校验 + 自动切群：不在目标群时切到默认群，切完必须重新校验通过。
 
@@ -3475,7 +3499,11 @@ def _ensure_chat(cfg, win, task=None, img=None):
         candidates = [target]
         if not switch_name:
             try:
-                for cand in safety.target_candidates(cfg):
+                # 2026-12-19 日志复盘：兜底候选必须来自「当前生效白名单」。
+                # 网页控制台 target_override 收窄白名单后（好运气 3 个群、飞龙在天2 4 个群），
+                # 旧代码用 config 全部 title_contains 兜底，切到 部落4~15本①群/详阅公告
+                # 必然校验不过，还把 _SWITCH_BACKOFF 拉满 600 秒，导致整段时间任务全拒发。
+                for cand in safety.target_needles(cfg):
                     cand = str(cand or "").strip()
                     if cand and cand not in candidates:
                         candidates.append(cand)
@@ -3497,9 +3525,8 @@ def _ensure_chat(cfg, win, task=None, img=None):
                 if cand == target:
                     _record_switch(cfg, task, cand, False, why=str(exc))
                 continue
-            img2 = capture.capture(win)
             try:
-                info = safety.verify_target(cfg, capture.title_crops(img2, cfg), **extra)
+                info, img2 = _verify_after_switch(cfg, win, extra)
             except safety.GuardError as second:
                 last_exc = second
                 path = snapshot(cfg, win, "wrong-chat-switch")
@@ -3558,7 +3585,8 @@ def group_silent_sec(cfg):
 
 def next_group(cfg, current=""):
     """白名单里 current 的下一个群（循环）；current 认不出来就用第一个。"""
-    names = [n for n in safety.target_candidates(cfg) if n]
+    # 只在当前生效白名单里轮换（target_override 收窄后不能切到 config 里的旧群）
+    names = [n for n in safety.target_needles(cfg) if n]
     if not names:
         return ""
     if current in names:
@@ -3605,8 +3633,7 @@ def _note_group_silent(cfg, win=None, scale=None, what=""):
             if win is None:  # 秘境等没有现成窗口的调用方，切换前才取，避免每轮空截图
                 win, _img, scale = prepare(cfg, None)
             act.switch_chat(cfg, win, target)
-            info = safety.verify_target(cfg, capture.title_crops(capture.capture(win), cfg),
-                                        needles=[target])
+            info, _img = _verify_after_switch(cfg, win, {"needles": [target]})
         except Exception as exc:  # 切群任何异常都不能把发送链路带崩，只记账
             record(cfg, "group_switch", frm=cur, to=target, ok=False, why=str(exc)[:200])
             record_ledger(cfg, "group", event="switch_failed", frm=cur, to=target,
