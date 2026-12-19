@@ -2105,13 +2105,24 @@ RE_BAG_SPIRIT = re.compile(r"([\u4e00-\u9fff]{2,6}阵灵)[^0-9]{0,8}(\d{1,4})")
 
 
 def parse_bag_strengthen_stones(blob):
-    """「背包#强化石」→ 专属强化石数量；读不出返回 None，不给强化流程猜数量。"""
+    """「背包#强化石」→ 专属强化石数量；读不出返回 None，不给强化流程猜数量。
+
+    实测背包回复：「[11]强化石(7) [19】专属强化石(1) 背包已使用72/130」。
+    强化回执里同样带「专属强化石」字样（「所需道具：专属强化石×54」「背包持有：
+    专属强化石×3」），旧实现按全文最大数字取值，会把「所需道具」当成持有量——
+    背包只剩 3 颗却按 34 次去发强化，整轮失败刷屏。现在强化回执整块不采信，
+    「所需道具」后面的数字也一律跳过。
+    """
     s = ocr.normalize(blob or "")
     if not s:
+        return None
+    if any(k in s for k in ("专属一键强化", "强化失败", "所需道具", "数量不足")):
         return None
     found = False
     count = 0
     for m in re.finditer(r"专属强化石[^0-9]{0,4}(\d{1,6})", s):
+        if "所需道具" in s[max(0, m.start() - 10):m.start()]:
+            continue
         found = True
         if s[m.end():m.end() + 1] in ("万", "金", "元", "银", "铜", "两", "%"):
             continue
@@ -4951,10 +4962,18 @@ def _run_equip_strengthen(cfg, win, scale, state=None, task=None):
 
     bag_cmd = str(sec.get("bag_cmd") or "背包#强化石").strip()
     tpl = str(sec.get("strengthen_cmd") or "专属一键强化#{slot}#{count}").strip()
+
+    def _bag_reply(block):
+        if not block:
+            return False
+        # 强化回执（成功/失败）也含「强化石」「背包持有」，旧 accept 会把它当成
+        # 背包回复，再把「所需道具：专属强化石×N」读成持有量 → 0 颗也照发强化。
+        if any(k in block for k in ("专属一键强化", "强化失败", "所需道具", "数量不足")):
+            return False
+        return any(k in block for k in ("强化石", "背包", "未找到", "没有"))
+
     bag_blob = _query_reply(
-        cfg, win, scale, bag_cmd,
-        accept=lambda b: any(k in b for k in ("强化石", "背包", "未找到", "没有")),
-        timeout=20, changed=False)
+        cfg, win, scale, bag_cmd, accept=_bag_reply, timeout=20, changed=False)
     stones = parse_bag_strengthen_stones(bag_blob)
     if stones is None:
         return {"status": "failed", "why": "专属强化石数量读不出，停止装备强化"}

@@ -328,11 +328,18 @@ class TestParsers(unittest.TestCase):
 
     def test_parse_bag_strengthen_stones_and_allocate(self):
         self.assertEqual(scheduler.parse_bag_strengthen_stones("[23]专属强化石(17)"), 17)
+        self.assertEqual(scheduler.parse_bag_strengthen_stones(
+            "[11]强化石(7) [19】专属强化石(3) 背包已使用72/130"), 3)
         self.assertEqual(scheduler.parse_bag_strengthen_stones("专属强化石×25"), 25)
         self.assertEqual(scheduler.parse_bag_strengthen_stones("背包 强化石(8)"), 0)
         self.assertEqual(scheduler.parse_bag_strengthen_stones("背包里没有强化石"), 0)
         self.assertIsNone(scheduler.parse_bag_strengthen_stones("专属强化石数量未知"))
         self.assertIsNone(scheduler.parse_bag_strengthen_stones(""))
+        # 强化失败回执不能当背包回复：「所需道具」的数量不是持有量
+        self.assertIsNone(scheduler.parse_bag_strengthen_stones(
+            "【后羿射日戒】专属一键强化 0/3 次 成功 0，失败 0；消耗专属强化石 0 颗\n"
+            "⚠️ 专属强化石数量不足，强化失败！\n"
+            "所需道具：专属强化石×54\n背包持有：专属强化石×3"))
         self.assertEqual(scheduler.allocate_strengthen_counts(25, [1, 10, 3]),
                          [(1, 9), (10, 8), (3, 8)])
         self.assertEqual(scheduler.allocate_strengthen_counts(2, [1, 10, 3]),
@@ -3178,6 +3185,19 @@ class TestEquipStrengthen(unittest.TestCase):
         out, query, send = self._run("专属强化石×2", [1, 10, 3])
         self.assertEqual([c.args[3] for c in send.call_args_list], [
             "专属一键强化#1#1", "专属一键强化#10#1"])
+
+    def test_strengthen_failure_reply_never_used_as_bag_stock(self):
+        blob = ("🔨【后羿射日戒】🌟专属一键强化 0/1 次（当前 +0，上限 Lv.102）"
+                "成功 0，失败 0；消耗专属强化石 0 颗 "
+                "⚠️专属强化石数量不足，强化失败！所需道具：专属强化石×1 "
+                "背包持有：专属强化石×0")
+        out, query, send = self._run(blob, [1, 10, 3])
+        self.assertEqual(out["status"], "failed")
+        send.assert_not_called()
+        accept = query.call_args.kwargs["accept"]
+        self.assertFalse(accept(blob))
+        self.assertTrue(accept("[11]强化石(7) [19】专属强化石(3) 背包已使用72/130"))
+        self.assertTrue(accept("背包里没有强化石"))
 
 
 class TestZhaixingWorldbossMutex(unittest.TestCase):
