@@ -9131,7 +9131,13 @@ def _worldboss_rotation_targets(cfg, current):
 
 
 def _rotate_worldboss_group(cfg, win, scale, state, data, now, reason):
-    """击杀后逐群寻找存活 Boss；不在轮换过程中发「世界boss」主动召唤。"""
+    """逐群寻找存活 Boss；本轮换群期间不主动发「世界boss」。
+
+    2026-12-19 用户：攻击被拒「需在召唤它的群内战斗」时，要么切其他群打，
+    要么发「世界boss」。各群都转完仍没有可打 Boss 时：已知真实召唤冷却
+    （summon_at）就等到点重试；否则不能当成本群击杀干等 30 分钟，要放下
+    need_summon 让下一轮（哪怕赶路轮）立刻发「世界boss」召唤/查询。
+    """
     queue = list(data.get("rotation_queue") or [])
     while queue:
         target = queue.pop(0)
@@ -9152,7 +9158,13 @@ def _rotate_worldboss_group(cfg, win, scale, state, data, now, reason):
         return _run_worldboss(cfg, win, scale, state)
     data.update(alive=False, group_retry=0,
                 rotation_active=False, rotation_queue=[])
+    summon_on_empty = bool(data.pop("rotation_summon_on_empty", False))
     if not data.get("summon_at"):
+        if summon_on_empty:
+            data.update(alive=None, dead_at=None, need_summon=1)
+            state.save()
+            record(cfg, "worldboss_rotation_done", why="各群均无存活 Boss，下一轮发世界boss召唤")
+            return {"status": "sent", "why": "各群均无存活 Boss，下轮重新探测并召唤世界boss"}
         data["dead_at"] = now
     state.save()
     record(cfg, "worldboss_rotation_done", why="各群均无存活 Boss，进入召唤冷却等待")
@@ -9216,7 +9228,9 @@ def _run_worldboss_inner(cfg, win, scale, state):
         # 状态越旧」的死循环——明明天前群 boss 活着却判成已死。直接发技能，用回复判定
         # 真实状态：本群活则命中；不在本群/已死则由技能回执触发切回 boss 群或跨群轮换，
         # 而不是干等自己的召唤冷却。
-        alive = True  # 真实状态由技能回复判定
+        # 2026-12-19：上一轮已确认各群都没有可打 Boss 且放下 need_summon 时，赶路轮
+        # 也不该再盲发一轮空技能，交给下面的 summon 分支先发「世界boss」。
+        alive = not bool(int(data.get("need_summon") or 0))
 
     if alive:
         ticks = int(data.get("ticks") or 0) + 1
@@ -9311,9 +9325,8 @@ def _run_worldboss_inner(cfg, win, scale, state):
                                                reason="not_in_group")
             # 2026-12-14 用户「秘境赶路怎么不做世界boss」：这句回执 = boss 活在
             # 别的群，不等于本群无 boss。先切回记下的 boss 群（默认群兜底）重打；
-            # 仍被拒只标状态未知、下轮重探 —— 绝不自召唤、不写召唤冷却。
-            # 旧逻辑在此自召唤，撞上「召唤冷却 34 分钟」后每轮 skip，活 boss
-            # 半个多小时没人打（12:24 实测）。
+            # 2026-12-19 用户：仍被拒就「发世界boss 或者切换其他群发」——先把没试过的
+            # 白名单群挨个切过去打，全都没有可打 Boss 再放下 need_summon 立刻召唤/查询。
             target = data.get("boss_group") or safety.default_target(cfg)
             if target and not data.get("group_retry"):
                 data["group_retry"] = 1
@@ -9326,16 +9339,28 @@ def _run_worldboss_inner(cfg, win, scale, state):
                     record(cfg, "worldboss_group_retry", to=target, ok=True)
                     return _run_worldboss(cfg, win, scale, state)
             data["group_retry"] = 0
-            data["alive"] = None
+            current = _current_group_name() or target or ""
+            tried = {g for g in (current, target) if g}
+            queue = [g for g in _worldboss_rotation_targets(cfg, current) if g not in tried]
+            if queue:
+                data.update(rotation_active=True, rotation_queue=queue,
+                            rotation_summon_on_empty=True)
+                state.save()
+                record(cfg, "worldboss_not_in_group", why="回到boss群仍被拒，切换其他群寻找",
+                       to=queue[0], raw=(blob or "")[:200])
+                return _rotate_worldboss_group(cfg, win, scale, state, data, now,
+                                               reason="not_in_group")
+            data.update(alive=None, dead_at=None, need_summon=1)
             state.save()
-            record(cfg, "worldboss_not_in_group", why="回到boss群仍被拒，下轮重新探测",
+            record(cfg, "worldboss_not_in_group", why="回到boss群仍被拒，下轮发世界boss召唤",
                    raw=(blob or "")[:200])
-            return {"status": "sent", "why": "回到boss群仍被拒，下轮重新探测"}
+            return {"status": "sent", "why": "回到boss群仍被拒，下轮重新探测并召唤世界boss"}
         if hit and hit.get("status") == "dead":
             # 2026-12-17：本群击杀后先原地发一次「世界boss」。已有/新召唤 Boss
             # 就原地续打；明确召唤冷却才跨群用技能寻找其他存活 Boss。
             _mark_boss_group(data)
             current = data.get("boss_group") or _current_group_name()
+            data.pop("rotation_summon_on_empty", None)
             data.update(alive=False, group_retry=0, dead_at=now, summon_at=None,
                         rotation_active=False, rotation_queue=[],
                         last_summon_try=now)
@@ -9358,6 +9383,7 @@ def _run_worldboss_inner(cfg, win, scale, state):
                 return _run_worldboss(cfg, win, scale, state)
             if summon_status == "dead":
                 left = parse_boss_summon_left(summon_blob or "")
+                data.pop("rotation_summon_on_empty", None)
                 data["rotation_active"] = True
                 data["rotation_queue"] = _worldboss_rotation_targets(cfg, current)
                 if left is not None:
@@ -9374,6 +9400,7 @@ def _run_worldboss_inner(cfg, win, scale, state):
             data["group_retry"] = 0
             data["rotation_active"] = False
             data["rotation_queue"] = []
+            data.pop("rotation_summon_on_empty", None)
             data["dead_at"] = None
             data["summon_at"] = None
             _mark_boss_group(data)
