@@ -2947,6 +2947,49 @@ def _fallback_query_blocks(lines, tail):
     return blocks
 
 
+# 2026-12-19：Windows 小窗口里长面板回复（秘境状态 / 角色 / 我的灵植园）比消息区
+# 高，微信自动滚到底部 → 顶部「@我/等级/界域」被顶出可视区，OCR 只剩页脚按钮行，
+# 状态回复一直「未识别」、角色等级一直「读不出」。读回复超过 CLIPPED_SCROLL_AFTER
+# 秒仍没命中 accept，就滚轮往上翻再 OCR 一次（读完滚回底部）。
+CLIPPED_SCROLL_AFTER = 2.0
+CLIPPED_SCROLL_UP = 4
+CLIPPED_SCROLL_DOWN = 8
+
+
+def scrolled_reply_lines(cfg, win, up=CLIPPED_SCROLL_UP, down=CLIPPED_SCROLL_DOWN):
+    """长回复顶部被顶出可视区时的兜底：消息区往上滚几格再截图 OCR，随后滚回底部。
+
+    返回滚上去之后识别到的 lines（滚不动/截图失败返回 []）；归属判断与 accept
+    仍由调用方用自己的块切分去做，本函数不判内容。
+    """
+    if _stopped():
+        return []
+    point = None
+    lines = []
+    try:
+        img = capture.capture(win)
+        scale = capture.pixel_scale(win, img)
+        ox, oy, rw, rh = capture.rect_from_region(cfg.region("messages"),
+                                                 capture.size_of(img))
+        # 滚动点取消息区正中（与 act.switch_chat 翻会话列表的坐标换算一致）
+        point = (win.x + (ox + rw * 0.5) / scale, win.y + (oy + rh * 0.5) / scale)
+        act.scroll_at(point[0], point[1], up)
+        time.sleep(0.5)
+        lines = ocr.recognize(capture.crop_ratio(capture.capture(win),
+                                                 cfg.region("messages")))
+    except Exception:
+        lines = []
+    finally:
+        if point is not None:
+            try:
+                # 滚回底部（多滚几格，到底自动停），恢复新消息在最下方的默认视图
+                act.scroll_at(point[0], point[1], -down)
+                time.sleep(0.2)
+            except Exception:
+                pass
+    return lines
+
+
 def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attempts=2):
     """发一条查询指令，等 @sky 回复块出现且被 accept 命中；超时返回空串。
 
@@ -2994,7 +3037,9 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
                 raise last_exc
             if not changed:
                 time.sleep(1.0)
+            sent_at = time.time()
             deadline = time.time() + timeout
+            scrolled = False       # 本次发送是否已做过「往上滚看长回复」兜底
             while time.time() < deadline:
                 if _stopped():
                     return ""
@@ -3032,6 +3077,19 @@ def _query_reply(cfg, win, scale, text, accept, timeout=30, changed=True, attemp
                         return block
                     if block and _mijing_busy(block):
                         busy_block = block
+                if not scrolled and time.time() - sent_at >= CLIPPED_SCROLL_AFTER:
+                    # 回复还没命中 accept，可能长面板顶部被滚出可视区：滚上去再判一次
+                    scrolled = True
+                    up_lines = scrolled_reply_lines(cfg, win)
+                    up_blocks = _sky_blocks(up_lines, mentions=mentions) if up_lines else []
+                    if not any(b and accept(b) for b in up_blocks):
+                        up_blocks = up_blocks + _fallback_query_blocks(up_lines, up_lines)
+                    for block in up_blocks:
+                        if block and accept(block):
+                            _note_group_reply(cfg)
+                            return block
+                        if block and _mijing_busy(block):
+                            busy_block = block
             # 被「秘境战斗未结束」挡回：替它把这场打完，再把原指令重发一次。
             # 只重发一次（retried），避免秘境一直打不完时死循环刷屏。
             if busy_block and not retried and _mijing_auto_clear(cfg):

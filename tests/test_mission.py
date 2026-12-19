@@ -3723,5 +3723,35 @@ class TestSendChecksTargetGroup(unittest.TestCase):
         typ.assert_not_called()
 
 
+class TestClippedReplyScroll(unittest.TestCase):
+    """2026-12-19：长面板顶部被顶出可视区（只读到页脚），send_wait 滚上去再读一次。"""
+
+    def test_scrolled_reply_used_when_footer_only(self):
+        import tempfile
+        cfg = type("Cfg", (), {"raw": {"mission": {"realms": ["巫界"]}},
+                               "state_dir": tempfile.mkdtemp(prefix="clip_")})
+        m = Mission(cfg)
+        m._type = lambda text: None
+
+        class Clock:
+            def __init__(self):
+                self.now = 0.0
+
+            def time(self):
+                return self.now
+
+            def sleep(self, sec):
+                self.now += sec
+
+        clock = Clock()
+        full = N("巫界秘境界域:巫界·蛮荒巫域地点:【巫王墓】(17)本地探索:0/3")
+        with mock.patch.object(mission_mod, "time", clock), \
+             mock.patch.object(mission_mod.scheduler, "_note_group_reply"):
+            m.reply_blob = lambda: N("【提交任务】【放弃任务】【前往#编号】【探索地点】【离开秘境】58")
+            m._scrolled_reply_blob = lambda: full
+            out = m.send_wait("秘境", timeout=15, accept=_accept_status, allow_stale=True)
+        self.assertIn("本地探索", out)
+
+
 if __name__ == "__main__":
     unittest.main()

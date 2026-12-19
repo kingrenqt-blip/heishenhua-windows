@@ -133,8 +133,10 @@ def _accept_any(b):
 def _accept_status(b):
     # 2026-12-02 用户：「❌ 秘境战斗未结束。发送【秘境#a/q/w/e】出手」也算有效状态，
     # 含义是战斗还在继续、必须继续发技能，不能当无回复空等。
-    return any(k in b for k in (
-        "界域", "地点", "战斗进行中", "秘境战斗未结束", "任务已完成", "发现资源",
+    # 2026-12-19：裸「地点」会被面板页脚「【探索地点】」命中（长回复顶部被滚出可视区时
+    # 只剩页脚 → accept 误判成有效状态 → 解析全空 →「状态回复未识别」）。地点必须带冒号。
+    return bool(re.search(r"地点[：:]", b)) or any(k in b for k in (
+        "界域", "战斗进行中", "秘境战斗未结束", "任务已完成", "发现资源",
         "途中", "预计到达", "敌方剩余", "镇魂之战", "没有可提交", "本地探索",
         "气血", "不在秘境",
     ))
@@ -1919,6 +1921,26 @@ class Mission:
         self._reply_foreign = foreign
         return blob
 
+    def _scrolled_reply_blob(self):
+        """长回复顶部被顶出可视区（只读到页脚按钮行）时：消息区往上滚再读一次。
+
+        2026-12-19（好运气/飞龙在天2）：Windows 小窗口里「秘境」状态面板比消息区高，
+        微信自动滚到底 → 顶部 @我 / 界域 / 地点 / 本地探索 被顶出可视区，OCR 只剩
+        「【提交任务】…【离开秘境】58」，accept 永不命中，一路「状态回复未识别」。
+        """
+        try:
+            win = self._locate()
+            lines = scheduler.scrolled_reply_lines(self.cfg, win)
+            if not lines:
+                return ""
+            blob, foreign = _reply_block_info(lines, self.reply_mentions or None,
+                                              self.reply_from or None)
+            if foreign:
+                self._reply_foreign = foreign
+            return blob
+        except Exception:
+            return ""
+
     def _screen_black(self):
         """锁屏/显示器休眠时窗口截图全黑，OCR 全空，要当成可恢复的等待而不是故障。
 
@@ -1995,10 +2017,17 @@ class Mission:
         sent_at = time.time()
         deadline = sent_at + timeout
         stale = ""
+        scrolled = False       # 本次是否已做过「往上滚看长回复」兜底
         while time.time() < deadline and not self.stop_flag.is_set() \
                 and not self._global_stopped():
             time.sleep(0.6)
             new = self.reply_blob()
+            if (not new or not accept(new)) and not scrolled \
+                    and time.time() - sent_at >= scheduler.CLIPPED_SCROLL_AFTER:
+                scrolled = True
+                up = self._scrolled_reply_blob()
+                if up and accept(up):
+                    new = up
             if not new or not accept(new):
                 continue
             # 2026-12-01：「秘境战斗未结束…出手」每次都一字不差，new != pre 会把它
