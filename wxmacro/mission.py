@@ -257,6 +257,33 @@ def _is_status_page(b):
                                 "坐骑速度", "【前往#编号】"))
 
 
+# 2026-12-19 巫界秘境新排版（🗺️ 巫界秘境 / 界域：巫界 · 蛮荒巫域·上古祭天 /
+# 地点：【天雷古道】（18）★★★★☆ / 本地探索：3/3 / 任务行 / 空行 / 页脚）比旧版高：
+# Windows 小窗口里底部「本地探索:3/3」可见、顶部「地点：【…】(18)」被顶出可视区，
+# accept 因命中「本地探索」提前放行 → 解析不出地点 → 卡在「状态回复未识别」。
+# 这类被裁断的面板要滚动补读再把上下两段拼起来。
+_STATUS_PAGE_MARKS = ("本地探索", "坐骑速度", "秘境地图", "前往#编号", "界域")
+# 不一定带完整面板字段、但本身就能处理的有效回复（战斗/赶路/事件等）
+_STATUS_SELF_CONTAINED = (
+    "不在秘境", "战斗进行中", "秘境战斗未结束", "遭遇", "敌方剩余",
+    "途中不能探索", "预计到达", "发现资源", "传送阵", "遇见故人",
+    "任务已完成", "没有可提交", "上交", "秘境试炼", "可接", "新任务",
+    "镇魂之战",
+)
+
+
+def status_page_incomplete(b):
+    """秘境状态页被窗口截断（有面板特征，但地点或本地探索缺一项）→ True。"""
+    s = ocr.normalize(b or "")
+    if not s:
+        return False
+    if parse_location(s) and parse_explores(s) is not None:
+        return False
+    if any(k in s for k in _STATUS_SELF_CONTAINED):
+        return False
+    return any(k in s for k in _STATUS_PAGE_MARKS) or bool(re.search(r"地点[：:]", s))
+
+
 def _is_role_status_page(b):
     """角色状态页（双修中 / 入副本探索中等），不是秘境指令回执。
 
@@ -1941,6 +1968,47 @@ class Mission:
         except Exception:
             return ""
 
+    def _scrolled_reply_blob_deep(self):
+        """滚得更深再读一次：新排版状态页更高，单次上翻（CLIPPED_SCROLL_UP）可能
+        只看到「界域/地点」看不到「本地探索」，深翻一屏才能补全底部字段。"""
+        try:
+            win = self._locate()
+            up = scheduler.CLIPPED_SCROLL_UP * 2
+            lines = scheduler.scrolled_reply_lines(
+                self.cfg, win, up=up, down=up + scheduler.CLIPPED_SCROLL_DOWN)
+            if not lines:
+                return ""
+            blob, foreign = _reply_block_info(lines, self.reply_mentions or None,
+                                              self.reply_from or None)
+            if foreign:
+                self._reply_foreign = foreign
+            return blob
+        except Exception:
+            return ""
+
+    def _complete_status(self, b):
+        """状态页被窗口裁断时滚动补读：把本次读到的和往上滚读到的拼起来。
+
+        补全后返回拼接文本；补不齐原样返回 b（上层照旧走「状态回复未识别」）。
+        """
+        if not status_page_incomplete(b):
+            return b
+        parts = [ocr.normalize(b or "")]
+        for reader in (self._scrolled_reply_blob, self._scrolled_reply_blob_deep):
+            try:
+                up = reader()
+            except Exception:
+                up = ""
+            if not up:
+                continue
+            merged = "".join(parts) + ocr.normalize(up)
+            if not status_page_incomplete(merged):
+                self.log("状态页被窗口截断，滚动补读后已拼全（地点 %s，本地探索 %s）"
+                         % (parse_location(merged), parse_explores(merged)))
+                return merged
+            parts.append(ocr.normalize(up))
+        return b
+
     def _screen_black(self):
         """锁屏/显示器休眠时窗口截图全黑，OCR 全空，要当成可恢复的等待而不是故障。
 
@@ -2267,6 +2335,7 @@ class Mission:
                 except Exception as exc:      # 单个动作异常不影响下一动作
                     self.log("自愈动作「%s」异常：%r，继续下一个" % (name, exc), "warn")
                     continue
+                st = self._complete_status(st)
                 if self._status_advanced(st):
                     self.log("自愈成功：「%s」后状态已恢复，回到正常流程" % name, "win")
                     self._phase = "运行中"
@@ -2307,6 +2376,7 @@ class Mission:
 
     def _deliver_status(self, b):
         """把一份有效的「秘境」状态回复分派到具体动作（从 _step 拆出，供自愈复用）。"""
+        b = self._complete_status(b)
         # 状态页常驻上一场镇魂战报：顺手记阵灵掉落（同签名只记一次，用户 2026-11-24）
         try:
             self._note_drops(b, "状态")
@@ -3347,6 +3417,7 @@ class Mission:
 
     def _detect_realm(self):
         b = self.send_wait("秘境", accept=_accept_status)
+        b = self._complete_status(b) if b else b
         r = parse_realm(b) if b else None
         if r:
             self.log("探测到实际界域：%s" % r)

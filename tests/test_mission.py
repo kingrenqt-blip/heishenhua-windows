@@ -35,6 +35,7 @@ from wxmacro.mission import (
     parse_task_progress,
     parse_today,
     parse_travel_secs,
+    status_page_incomplete,
     today_progress,
     merge_zhenfa_needs,
     clean_zhenhun_targets,
@@ -3751,6 +3752,49 @@ class TestClippedReplyScroll(unittest.TestCase):
             m._scrolled_reply_blob = lambda: full
             out = m.send_wait("秘境", timeout=15, accept=_accept_status, allow_stale=True)
         self.assertIn("本地探索", out)
+
+    def test_wu_realm_new_page_parses(self):
+        """2026-12-19 巫界秘境新排版（标题/副界域/任务行/空行）完整解析。"""
+        page = N("""@好运气
+🗺️ 巫界秘境
+━━━━━━━━━━━━━━━━
+界域：巫界 · 蛮荒巫域·上古祭天
+地点：【天雷古道】（18） ★★★★☆
+天雷古道一步一雷坑。
+本地探索：3/3
+坐骑速度：400
+境内无时限
+【天演童子】完成地点探索×5（1/5）
+
+完成后【提交任务】，或【放弃任务】
+
+【提交任务】【放弃任务】【前往#编号】【探索地点】【秘境地图】【离开秘境】
+━━━━━━━━━━━━━━━━""")
+        self.assertEqual(parse_realm(page), "巫界")
+        self.assertEqual(parse_location(page), ("天雷古道", 18))
+        self.assertEqual(parse_explores(page), 3)
+        self.assertFalse(status_page_incomplete(page))
+        self.assertIsNone(parse_task_progress(page))   # 1/5 未完成，不触发提交
+
+    def test_partial_status_merged_by_scroll(self):
+        """只读到下半段（本地探索3/3、无地点）→ 滚上去补读上半段后拼全。"""
+        import tempfile
+        cfg = type("Cfg", (), {"raw": {"mission": {"realms": ["巫界"]}},
+                               "state_dir": tempfile.mkdtemp(prefix="clip_")})
+        m = Mission(cfg)
+        bottom = N("天雷古道一步一雷坑。本地探索：3/3坐骑速度：400境内无时限"
+                   "【天演童子】完成地点探索×5（1/5）"
+                   "【提交任务】【放弃任务】【前往#编号】【探索地点】【秘境地图】【离开秘境】")
+        top = N("巫界秘境《》━界域：巫界 · 蛮荒巫域·上古祭天"
+                "地点：【天雷古道】（18）★★★★☆")
+        self.assertTrue(status_page_incomplete(bottom))
+        self.assertTrue(status_page_incomplete(top))
+        m._scrolled_reply_blob = lambda: top
+        out = m._complete_status(bottom)
+        self.assertEqual(parse_realm(out), "巫界")
+        self.assertEqual(parse_location(out), ("天雷古道", 18))
+        self.assertEqual(parse_explores(out), 3)
+        self.assertFalse(status_page_incomplete(out))
 
 
 if __name__ == "__main__":
