@@ -2154,9 +2154,18 @@ def parse_bag_strengthen_stones(blob):
     return None
 
 
+STRENGTHEN_REPLY_KEYS = ("专属一键强化", "数量不足", "强化失败", "所需道具")
+
+
+def strengthen_reply_short_of_stones(blob):
+    """强化回执提示强化石不够（数量不足/强化失败/所需道具）时返回 True。"""
+    s = ocr.normalize(blob or "")
+    return any(k in s for k in ("数量不足", "强化失败", "所需道具"))
+
+
 def allocate_strengthen_counts(stones, slots):
     """按优先级平均分配强化石；余数从第一优先级开始每件多分 1 个。"""
-    slots = [int(s) for s in dict.fromkeys(slots) if 1 <= int(s) <= 10]
+    slots = [int(s) for s in dict.fromkeys(slots) if 1 <= int(s) <= 14]
     if stones is None or stones <= 0 or not slots:
         return []
     base, extra = divmod(int(stones), len(slots))
@@ -5067,7 +5076,7 @@ def _run_equip_strengthen(cfg, win, scale, state=None, task=None):
         slots = [int(x) for x in raw_slots]
     except (TypeError, ValueError):
         return {"status": "failed", "why": "强化装备序号配置非法"}
-    slots = list(dict.fromkeys(s for s in slots if 1 <= s <= 10))
+    slots = list(dict.fromkeys(s for s in slots if 1 <= s <= 14))
     if not slots:
         return {"status": "skipped", "why": "没配强化装备序号（页面勾选后保存）"}
 
@@ -5091,16 +5100,36 @@ def _run_equip_strengthen(cfg, win, scale, state=None, task=None):
     if stones <= 0:
         return {"status": "skipped", "stones": 0, "why": "背包没有专属强化石，本轮不强化"}
     allocations = allocate_strengthen_counts(stones, slots)
+
+    def _strengthen_reply(block):
+        if not block:
+            return False
+        s = ocr.normalize(block)
+        return any(k in s for k in STRENGTHEN_REPLY_KEYS)
+
     sent = []
+    short_reply = ""
     for slot, count in allocations:
         cmd = tpl.format(slot=slot, count=count)
-        step = _send_plain(cfg, win, scale, cmd)
-        sent.append({"slot": slot, "count": count, "command": cmd, "ok": step["ok"]})
+        reply = _query_reply(cfg, win, scale, cmd, accept=_strengthen_reply,
+                             timeout=20, changed=True)
+        sent.append({"slot": slot, "count": count, "command": cmd, "ok": bool(reply)})
+        # 回执提示强化石数量不足：后面排队的强化发了也只会失败刷屏，立即停发
+        if strengthen_reply_short_of_stones(reply):
+            short_reply = reply
+            break
+    rest = len(allocations) - len(sent)
     record_ledger(cfg, "equip_strengthen", event="strengthen", stones=stones,
-                  slots=slots, items=sent)
-    return {"status": "sent", "stones": stones, "sent": sent,
-            "why": "专属强化石 %d 个，按优先级分配 %s" % (
-                stones, "、".join("%d号:%d次" % (x["slot"], x["count"]) for x in sent))}
+                  slots=slots, items=sent, stopped_for_stones=bool(short_reply),
+                  not_sent=rest if short_reply else 0)
+    why = "专属强化石 %d 个，按优先级分配 %s" % (
+        stones, "、".join("%d号:%d次" % (x["slot"], x["count"]) for x in sent))
+    if short_reply:
+        why += "；回执提示专属强化石数量不足，已停发剩余 %d 个装备强化" % rest
+    out = {"status": "sent", "stones": stones, "sent": sent, "why": why}
+    if short_reply:
+        out["stopped"] = True
+    return out
 
 
 def _run_zhenling_auto(cfg, win, scale, state=None, task=None):

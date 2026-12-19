@@ -3207,19 +3207,34 @@ class TestDaguaiAttackRoutine(unittest.TestCase):
 
 
 class TestEquipStrengthen(unittest.TestCase):
-    def _run(self, reply, slots):
+    OK_REPLY = ("🔨【后羿射日戒】🌟专属一键强化 1/1 次（当前 +1，上限 Lv.111）"
+                "成功 1，失败 0；消耗专属强化石 1 颗")
+    SHORT_REPLY = ("🔨【祝融焚天冠】🌟专属一键强化 0/10 次（当前 +39，上限 Lv.111）"
+                   "成功 0，失败 0；消耗专属强化石 0 颗 "
+                   "⚠️专属强化石数量不足，强化失败！所需道具：专属强化石×40 "
+                   "背包持有：专属强化石×4")
+
+    def _run(self, reply, slots, strengthen_replies=None):
         cfg = mock.Mock()
         cfg.raw = {"equip_strengthen": {"slots": slots}}
-        with mock.patch.object(scheduler, "_query_reply", return_value=reply) as query, \
-             mock.patch.object(scheduler, "_send_plain", return_value={"ok": True}) as send, \
+        pending = list(strengthen_replies or [])
+
+        def fake_query(cfg_, win_, scale_, cmd, **kw):
+            if cmd == "背包#强化石":
+                return reply
+            return pending.pop(0) if pending else self.OK_REPLY
+
+        query = mock.MagicMock(side_effect=fake_query)
+        with mock.patch.object(scheduler, "_query_reply", query), \
              mock.patch.object(scheduler, "record_ledger"):
             out = scheduler._run_equip_strengthen(cfg, object(), 1.0)
-        return out, query, send
+        sent = [c.args[3] for c in query.call_args_list[1:]]
+        return out, query, sent
 
     def test_queries_bag_then_allocates_by_priority(self):
-        out, query, send = self._run("[23]专属强化石(25)", [1, 10, 3])
-        self.assertEqual(query.call_args[0][3], "背包#强化石")
-        self.assertEqual([c.args[3] for c in send.call_args_list], [
+        out, query, sent = self._run("[23]专属强化石(25)", [1, 10, 3])
+        self.assertEqual(query.call_args_list[0].args[3], "背包#强化石")
+        self.assertEqual(sent, [
             "专属一键强化#1#9", "专属一键强化#10#8", "专属一键强化#3#8"])
         self.assertEqual(out["stones"], 25)
 
@@ -3227,23 +3242,45 @@ class TestEquipStrengthen(unittest.TestCase):
         for reply, status in (("背包 强化石(8)", "skipped"),
                               ("无法识别的回复", "failed")):
             with self.subTest(reply=reply):
-                out, query, send = self._run(reply, [1, 10, 3])
+                out, query, sent = self._run(reply, [1, 10, 3])
                 self.assertEqual(out["status"], status)
-                send.assert_not_called()
+                self.assertEqual(sent, [])
 
     def test_fewer_stones_than_slots_only_uses_priority_prefix(self):
-        out, query, send = self._run("专属强化石×2", [1, 10, 3])
-        self.assertEqual([c.args[3] for c in send.call_args_list], [
-            "专属一键强化#1#1", "专属一键强化#10#1"])
+        out, query, sent = self._run("专属强化石×2", [1, 10, 3])
+        self.assertEqual(sent, ["专属一键强化#1#1", "专属一键强化#10#1"])
+
+    def test_slots_support_up_to_14(self):
+        out, query, sent = self._run("专属强化石×14", [11, 12, 13, 14, 15, 0])
+        self.assertEqual(sent, [
+            "专属一键强化#11#4", "专属一键强化#12#4",
+            "专属一键强化#13#3", "专属一键强化#14#3"])
+        self.assertEqual(out["stones"], 14)
+
+    def test_stops_remaining_strengthens_after_stone_short_reply(self):
+        # 第一件就回强化石不足：后面排队的装备强化全部停发
+        out, query, sent = self._run("专属强化石×25", [1, 10, 3],
+                                     [self.SHORT_REPLY])
+        self.assertEqual(sent, ["专属一键强化#1#9"])
+        self.assertEqual(out["status"], "sent")
+        self.assertTrue(out.get("stopped"))
+        self.assertIn("已停发剩余 2 个", out["why"])
+        self.assertEqual(len(out["sent"]), 1)
+        # 第一件成功、第二件回强化石不足：第三件不再发
+        out, query, sent = self._run("专属强化石×25", [1, 10, 3],
+                                     [self.OK_REPLY, self.SHORT_REPLY])
+        self.assertEqual(sent, ["专属一键强化#1#9", "专属一键强化#10#8"])
+        self.assertTrue(out.get("stopped"))
+        self.assertIn("已停发剩余 1 个", out["why"])
 
     def test_strengthen_failure_reply_never_used_as_bag_stock(self):
         blob = ("🔨【后羿射日戒】🌟专属一键强化 0/1 次（当前 +0，上限 Lv.102）"
                 "成功 0，失败 0；消耗专属强化石 0 颗 "
                 "⚠️专属强化石数量不足，强化失败！所需道具：专属强化石×1 "
                 "背包持有：专属强化石×0")
-        out, query, send = self._run(blob, [1, 10, 3])
+        out, query, sent = self._run(blob, [1, 10, 3])
         self.assertEqual(out["status"], "failed")
-        send.assert_not_called()
+        self.assertEqual(sent, [])
         accept = query.call_args.kwargs["accept"]
         self.assertFalse(accept(blob))
         self.assertTrue(accept("[11]强化石(7) [19】专属强化石(3) 背包已使用72/130"))
