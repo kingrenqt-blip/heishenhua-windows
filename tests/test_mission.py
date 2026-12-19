@@ -346,6 +346,11 @@ class TestReplyNamesConfig(unittest.TestCase):
         self.assertEqual(mission_mod.clean_reply_mentions(["@a", "b", "", None]), ["@a", "@b"])
         self.assertEqual(mission_mod.clean_reply_mentions(""), [])
         self.assertEqual(mission_mod.clean_reply_mentions(None), [])
+        # 2026-12-19：同号多群昵称连写（@飞龙在天2@飞龙在天）拆成两个称呼
+        self.assertEqual(mission_mod.clean_reply_mentions("@飞龙在天2@飞龙在天"),
+                         ["@飞龙在天2", "@飞龙在天"])
+        self.assertEqual(mission_mod.clean_reply_mentions(["@飞龙在天2@飞龙在天"]),
+                         ["@飞龙在天2", "@飞龙在天"])
 
     def test_clean_rejects_illegal(self):
         with self.assertRaises(ValueError):
@@ -396,6 +401,14 @@ class TestReplyNamesConfig(unittest.TestCase):
         verdict, _ = mission_mod._mention_verdict(
             "@飞龙在天❌上一层已通关，请先发送【进入#摘星楼】挑战第3层", ["@飞龙在天2"])
         self.assertEqual(verdict, "mine")
+        # 反方向：配置 @飞龙在天，另一个群回复 @飞龙在天2 也是本机
+        verdict, _ = mission_mod._mention_verdict("@飞龙在天2", ["@飞龙在天"])
+        self.assertEqual(verdict, "mine")
+        # 带中文后缀的仍是别人（@飞龙在天徒弟 / @飞龙在天2徒弟）
+        verdict, _ = mission_mod._mention_verdict("@飞龙在天徒弟", ["@飞龙在天2"])
+        self.assertEqual(verdict, "other")
+        verdict, _ = mission_mod._mention_verdict("@飞龙在天2徒弟", ["@飞龙在天"])
+        self.assertEqual(verdict, "other")
 
     def test_snapshot_exposes_reply_cfg(self):
         cfg, m = self._mk()

@@ -17,6 +17,7 @@
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -318,6 +319,15 @@ def liujie_bets(cfg, day, exclude_instance=None):
 
 # ------------------------------------------------------------------ 任务次数
 
+def _norm_instance(value):
+    """次数台账里的微信号名规范化：旧配置把同号多个群昵称连写成「飞龙在天2@飞龙在天」，
+    取第一段，避免同一个微信号在控制台显示成多行。"""
+    s = str(value or "").strip().lstrip("@＠")
+    if "@" in s or "＠" in s:
+        s = re.split(r"[@＠]", s)[0].strip()
+    return s
+
+
 def _counter_rows(cfg, day=None, task=None):
     rows = _read_jsonl(_path(cfg, COUNTER_FILE))
     merged = {}
@@ -326,10 +336,13 @@ def _counter_rows(cfg, day=None, task=None):
             continue
         if task and item.get("task") != task:
             continue
-        key = (item.get("instance") or "", item.get("task") or "")
+        inst = _norm_instance(item.get("instance"))
+        key = (inst, item.get("task") or "")
         cur = merged.get(key)
         if cur is None:
-            merged[key] = dict(item)
+            row = dict(item)
+            row["instance"] = inst
+            merged[key] = row
             continue
         # 文件按时间追加，读取以最后一次写入为准；默认写入仍会取 max 防回退，
         # 只有游戏回执的 authoritative 校准允许把虚高次数改小。
@@ -378,7 +391,9 @@ def _uploaded_counter_rows(cfg, day=None, task=None):
                 continue
             if task and item.get("task") != task:
                 continue
-            rows.append(item)
+            row = dict(item)
+            row["instance"] = _norm_instance(row.get("instance"))
+            rows.append(row)
     return rows
 
 

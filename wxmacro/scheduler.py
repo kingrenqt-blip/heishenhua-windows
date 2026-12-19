@@ -4346,7 +4346,16 @@ def counter_instance(cfg):
         except Exception:
             mentions = []
     if mentions:
-        name = re.sub(r"^@+", "", str(mentions[0]).strip()).strip()
+        # 2026-12-19：同一微信号在不同群的昵称不同（@飞龙在天 / @飞龙在天2），
+        # 旧配置可能把它们连写成 "@飞龙在天2@飞龙在天" → 只认第一段，避免控制台
+        # /日志上传把同一个号拆成多个微信号。
+        name = ""
+        for item in mentions:
+            s = re.sub(r"^[@＠]+", "", str(item).strip())
+            parts = [p for p in re.split(r"[\s,，、;；/@＠]+", s) if p]
+            if parts:
+                name = parts[0]
+                break
         if name:
             return name[:32]
     return ledgerdb.instance_name(cfg)

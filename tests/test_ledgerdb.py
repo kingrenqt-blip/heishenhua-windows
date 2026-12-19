@@ -229,6 +229,18 @@ class TestCountersWithUpload(unittest.TestCase):
                                     "task": "daguai", "value": 8, "cap": 8}])
         self.assertEqual(ledgerdb.counters(self.cfg, self.day, with_upload=True), [])
 
+    def test_concat_alias_instance_merges_into_one(self):
+        # 2026-12-19：旧配置把同号两个群昵称连写成「飞龙在天2@飞龙在天」，
+        # 控制台/日志上传不应显示成两个微信号；与本机同名行的新数据合并。
+        ledgerdb.set_counter(self.cfg, "daguai", 3, cap=8, day=self.day, instance="飞龙在天2")
+        self._write_upload("飞龙在天2@飞龙在天", [
+            {"day": self.day, "instance": "飞龙在天2@飞龙在天", "task": "daguai",
+             "value": 8, "cap": 8, "updated_at": "2999-01-01T00:00:00"},
+        ])
+        rows = ledgerdb.counters(self.cfg, self.day, with_upload=True)
+        got = {(r["instance"], r["task"]): r["value"] for r in rows}
+        self.assertEqual(got, {("飞龙在天2", "daguai"): 8})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

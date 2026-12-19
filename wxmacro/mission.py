@@ -972,8 +972,8 @@ def _mention_verdict(txt, mentions):
         want = ocr.normalize(n)
         if not want.startswith("@"):
             want = "@" + want
-        # 2026-12-19（飞龙在天2）：微信号昵称带纯数字后缀（@飞龙在天2），游戏回复
-        # 只 @ 角色昵称（@飞龙在天）→ 去掉尾部纯数字再匹配一次。
+        # 2026-12-19（飞龙在天2）：同一个微信号在不同群的昵称可能差一个纯数字后缀
+        # （@飞龙在天 / @飞龙在天2），两个方向都按本机认；带中文后缀的（@飞龙在天徒弟）仍是别人。
         cands = [want]
         base = re.sub(r"\d+$", "", want)
         if base != want and len(base) > 2:
@@ -982,8 +982,16 @@ def _mention_verdict(txt, mentions):
             if not s.startswith(cand):
                 continue
             rest = s[len(cand):]
-            # 「@sky666」不是「@sky」：称呼后面紧跟英文/数字时算别人
-            if rest and rest[0].isascii() and rest[0].isalnum():
+            # 称呼后面紧跟英文时算别人（@龙霸天x）
+            if rest and rest[0].isascii() and rest[0].isalpha():
+                continue
+            # 纯数字后缀视为同号另一个群昵称；数字后面再跟英文的仍是别人
+            tail = re.sub(r"^\d+", "", rest) if rest[:1].isdigit() else rest
+            if tail and tail[0].isascii() and tail[0].isalnum():
+                continue
+            # 整行只多出 1~4 个汉字（@飞龙在天徒弟）→ 别人的昵称；
+            # 后面粘着游戏正文（@sky需要【秘境通行令】…）仍算本机
+            if re.fullmatch(r"[\u4e00-\u9fff]{1,4}", tail.strip()):
                 continue
             return "mine", want
     name = s[1:]
@@ -1179,24 +1187,25 @@ def clean_reply_mentions(raw):
     非法值抛 ValueError，前端直接提示，绝不写坏状态。
     """
     if isinstance(raw, str):
-        raw = re.split(r"[\s,，、;；/]+", raw)
+        raw = [raw]
     out = []
     for x in raw or []:
         if x is None:
             continue
-        s = str(x).strip()
-        if not s:
+        raw_s = str(x).strip()
+        if not raw_s:
             continue
-        s = s.lstrip("@＠").strip()
-        if not s:
+        # 用户 2026-12-19：同一微信号在不同群昵称不同（@飞龙在天 / @飞龙在天2），
+        # 控制台里会把两个称呼连着写（@飞龙在天2@飞龙在天），按 @ 也切开当成两个称呼。
+        parts = [p for p in re.split(r"[\s,，、;；/@＠]+", raw_s) if p]
+        if not parts:
             raise ValueError("称呼不能只有 @：%r" % x)
-        if len(s) > 24:
-            raise ValueError("称呼太长（最多 24 字）：%r" % s[:24])
-        if re.search(r"\s", s):
-            raise ValueError("称呼里不能有空格：%r" % s)
-        name = "@" + s
-        if name not in out:
-            out.append(name)
+        for s in parts:
+            if len(s) > 24:
+                raise ValueError("称呼太长（最多 24 字）：%r" % s[:24])
+            name = "@" + s
+            if name not in out:
+                out.append(name)
     return out
 
 

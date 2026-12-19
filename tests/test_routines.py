@@ -5559,8 +5559,11 @@ class TestOwnedBurstReplies(unittest.TestCase):
         # 2026-12-19 飞龙在天2：微信号昵称 @飞龙在天2，游戏回复只 @角色名 @飞龙在天。
         self.assertTrue(scheduler._anchor_owned("@飞龙在天", ("@飞龙在天2",)))
         self.assertTrue(scheduler._anchor_owned("@飞龙在天x", ("@飞龙在天2",)))
+        # 反方向：配置 @飞龙在天，另一个群回复 @飞龙在天2 也是本机
+        self.assertTrue(scheduler._anchor_owned("@飞龙在天2", ("@飞龙在天",)))
         # 带中文后缀的他人昵称仍要拒绝
         self.assertFalse(scheduler._anchor_owned("@飞龙在天徒弟", ("@飞龙在天2",)))
+        self.assertFalse(scheduler._anchor_owned("@飞龙在天徒弟", ("@飞龙在天",)))
 
 
 class TestPaiweiRoutine(unittest.TestCase):
@@ -7814,6 +7817,11 @@ class TestTaskCounterSync(unittest.TestCase):
     def test_nickname_strips_at_and_falls_back(self):
         cfg = self._cfg(mentions=["@龙霸天"])
         self.assertEqual(scheduler.counter_instance(cfg), "龙霸天")
+        # 2026-12-19：同号多群昵称被连写时只取第一段，控制台仍是一个微信号
+        self.assertEqual(scheduler.counter_instance(self._cfg(mentions=["@飞龙在天2@飞龙在天"])),
+                         "飞龙在天2")
+        self.assertEqual(scheduler.counter_instance(
+            self._cfg(mentions=["@飞龙在天2", "@飞龙在天"])), "飞龙在天2")
         # 没配昵称 → 回退 ledgerdb.instance_name（用 mock 固定返回值验证链路）
         cfg2 = self._cfg(mentions=[])
         with mock.patch.object(scheduler.ledgerdb, "instance_name", return_value="mac"):
