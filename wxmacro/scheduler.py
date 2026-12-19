@@ -7264,6 +7264,17 @@ JIUZHOU_CMD = {
     "siege": "九州攻城#a",
 }
 
+# 2026-12-18 实测：19:46 发「前往#雍州」被拒「❌ 九州赶路仅周五 20:00~20:30
+# 开放」，整晚停在「位置:未入场」，进攻全空发 → 领奖回「你未参与本周九州战场」。
+JIUZHOU_TRAVEL_OPEN = ("20:00", "20:30")
+RE_JIUZHOU_NOT_ENTERED = re.compile(r"未入场|尚未入场|未进入(?:战场|九州)")
+
+
+def jiuzhou_travel_open(hm=None):
+    """当前是否在九州赶路开放时段（20:00~20:30）；hm 可传 "HH:MM" 便于测试。"""
+    hm = hm or time.strftime("%H:%M")
+    return JIUZHOU_TRAVEL_OPEN[0] <= hm <= JIUZHOU_TRAVEL_OPEN[1]
+
 # 九州州郡顺序，与游戏「全服九州战场」里的序号 1~9 一一对应（2026-12-04 实测）。
 # 群里指挥/用户发「九州#5」时按这张表映射成州名，再发「前往#冀州」赶路。
 JIUZHOU_STATES = ("雍州", "徐州", "青州", "豫州", "冀州", "兖州",
@@ -8151,8 +8162,28 @@ def _run_jiuzhou(cfg, win, scale, state, task=None):
                 cfg, win, scale, "我的九州",
                 accept=_jiuzhou_accept(cfg, probe=True), timeout=15, changed=False)
         loc, traveling = parse_jiuzhou_location(blob)
+        not_entered = bool(blob) and bool(
+            RE_JIUZHOU_NOT_ENTERED.search(ocr.normalize(blob)))
         down = bool(blob) and RE_JIUZHOU_DOWN.search(ocr.normalize(blob))
-        if down:
+        if not_entered:
+            # 未入场时「我的九州」没有【州名】，parse_jiuzhou_location 返回 None；
+            # 必须主动补「前往#目标州」，否则后面发进攻只会空刷整晚。
+            if jiuzhou_travel_open():
+                if not _jiuzhou_travel_to(cfg, win, scale, state, data, target,
+                                          why="未入场补赶路"):
+                    target = data.get("target")
+                    if not target:
+                        return {"status": "skipped", "why": "本周九州已全部锁死，暂停九州进攻"}
+                    return {"status": "traveling", "target": target,
+                            "why": "未入场，正在前往#%s" % target}
+            else:
+                record(cfg, "jiuzhou", action="not_entered", target=target,
+                       why="未入场且已过赶路时段")
+                record_ledger(cfg, "jiuzhou", event="not_entered", target=target,
+                              reply=(blob or "")[:200])
+                return {"status": "skipped", "target": target,
+                        "why": "未入场且已过赶路时段(20:00~20:30)，本轮不发进攻"}
+        elif down:
             if not _jiuzhou_travel_to(cfg, win, scale, state, data, target,
                                       why="重伤复活"):
                 target = data.get("target")

@@ -6856,6 +6856,38 @@ class TestJiuzhouRoutine(unittest.TestCase):
             events = [json.loads(x).get("event") for x in fh]
         self.assertIn("closed", events)
 
+    def test_travel_window_only_20_00_to_20_30(self):
+        self.assertFalse(scheduler.jiuzhou_travel_open("19:46"))
+        self.assertTrue(scheduler.jiuzhou_travel_open("20:00"))
+        self.assertTrue(scheduler.jiuzhou_travel_open("20:30"))
+        self.assertFalse(scheduler.jiuzhou_travel_open("20:31"))
+
+    def test_not_entered_travels_then_attacks(self):
+        # 2026-12-18 实测：19:45 提前赶路被拒 → 整晚「位置:未入场」；
+        # 20:00~20:30 内读到未入场要主动补「前往#目标州」，抵达后再进攻。
+        today = time.strftime("%Y-%m-%d")
+        self.state.data["jiuzhou"] = {"day": today, "target": "雍州"}
+        replies = [
+            "@龙霸天 ===个人→九州战场===位置:未入场 杀敌人数:0",
+            "@龙霸天 🚶 九州出发\n目的地：【雍州】（1）",
+            "@龙霸天 ===个人→九州战场===位置:【雍州】杀敌人数:0",
+            "攻城伤害 1200",
+        ]
+        with mock.patch.object(scheduler, "jiuzhou_travel_open", return_value=True):
+            out, sent = self._run(replies, mode="attack")
+        self.assertEqual(sent, ["我的九州", "前往#雍州", "我的九州", "九州进攻#a"])
+        self.assertEqual(out["status"], "sent")
+
+    def test_not_entered_after_travel_window_skips_attack(self):
+        today = time.strftime("%Y-%m-%d")
+        self.state.data["jiuzhou"] = {"day": today, "target": "雍州"}
+        with mock.patch.object(scheduler, "jiuzhou_travel_open", return_value=False):
+            out, sent = self._run(
+                ["@龙霸天 ===个人→九州战场===位置:未入场 杀敌人数:0"], mode="attack")
+        self.assertEqual(sent, ["我的九州"])
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("未入场", out["why"])
+
     # ---- 群里指路（用户 2026-12-04：群里说去哪就去哪，如「九州#5」）----
 
     def test_parse_jiuzhou_target_maps_number_to_state(self):
