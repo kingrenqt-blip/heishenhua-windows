@@ -267,12 +267,17 @@ liujie:
   auto_fallback: avoid       # VM 回退到 avoid，继续和 Mac 分工错开
   # adaptive 判定参数（VM 当前不用，切到 adaptive 才生效；与 Mac 保持一致）
   adaptive_window: 6
-  adaptive_streak: 2
-  # 2026-11-27 按 11-20~11-26 共 22 场回测定的两个新参数（与 Mac 一致）：
-  # day_weight = 当天每夺冠 1 次加的分；avoid_penalty = predict 策略里榜首减分。
-  # VM 固定 avoid 时这两项都不生效，仅切到 adaptive/predict 才用。
-  day_weight: 2.0
-  avoid_penalty: 0.5
+  adaptive_streak: 3
+  # 2026-12-19 按 11-29~12-19 台账（近一周 12-13~12-19）回测优化（与 Mac 一致）：
+  # drought_weight 久未夺冠轮转加分 / day_penalty 当天已夺冠扣分 /
+  # rank_bonus 上期第 2/4 名加分 / recent_heat_weight 默认 0 / avoid_penalty 榜首扣分。
+  # VM 固定 avoid 时这些项仅切到 adaptive/predict 才用。
+  drought_weight: 0.25
+  drought_cap: 8
+  day_penalty: 2.0
+  rank_bonus: {2: 1.0, 4: 1.0}
+  recent_heat_weight: 0
+  avoid_penalty: 2.0
   # 连输动态切换（VM 固定 avoid 不受影响；切到 adaptive/auto 才生效）：
   # 2026-11-27 阈值 2→4、池里去 avoid（回测最差 9%）、切换取池内近期胜率最高者。
   # off 必须带引号，否则 YAML 解析成 False。
@@ -308,10 +313,12 @@ liujie:
 #   buy_max: {"混沌魂": 250}    # 市价 ≤ 250 万时才挂求购单收（1% 手续费）
 heishi: {}
 
-# 装备升级：角色每升一级发一次批量免费一键升级（只花免费次数，覆盖 1~10 全部槽位）
+# 装备升级：角色每升一级发一次批量免费一键升级（只花免费次数，覆盖勾选槽位 1~14）
+# batch_command 里的 {slots} 会替换成勾选序号拼接（#1#2...）；页面勾选覆盖优先
 # 装备等级上限=角色等级，角色没升级时跳过不发
 equip:
-  batch_command: 批量免费一键升级#1#2#3#4#5#6#7#8#9#10
+  batch_command: "批量免费一键升级{slots}"
+  slots: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
 
 # 装备专属强化：先发「背包#强化石」读取专属强化石，按下面优先级平均分配；
 # 余数从第一优先级开始每件多 1 个，再逐件发「专属一键强化#装备序号#次数」。
@@ -949,10 +956,10 @@ tasks:
     command: 一键升级角色
     enabled: false
     at: ["08:03"]
-  # 装备升级：角色每升一级发一次批量免费一键升级#1~#10（只花免费次数；上限=角色等级）
+  # 装备升级：角色每升一级发一次批量免费一键升级#1~#14（只花免费次数；上限=角色等级）
   - name: equip_upgrade
     label: 装备升级
-    command: 批量免费一键升级#1~#10
+    command: 批量免费一键升级#1~#14
     enabled: true
     at: ["08:06", "20:06"]
     routine: equip

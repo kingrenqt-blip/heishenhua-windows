@@ -550,6 +550,8 @@ def _liujie_event_strategy(row, day_strategy):
         return "follow"
     if ev == "support_board_pick":
         return "off"
+    if ev == "predict_pick":
+        return "predict"
     if ev == "peer_avoid":
         return "predict"
     return day_strategy.get(str(row.get("ts") or "")[:10])
@@ -931,7 +933,9 @@ def liujie_regime(cfg, state=None, rounds=None, limit=None, streak_need=None):
     """
     lj = cfg.liujie or {}
     limit = int(limit or lj.get("adaptive_window") or 6)
-    streak_need = int(streak_need or lj.get("adaptive_streak") or 2)
+    # 2026-12-19：台账里上一场榜首连庄仅 4/55（近一周 2/23），连庄 2 场后跟随实测也输，
+    # 默认阈值从 2 提到 3（连续 3 场同冠军才跟随），避免频繁触发 follow。
+    streak_need = int(streak_need or lj.get("adaptive_streak") or 3)
     if rounds is None:
         rounds = read_liujie_rounds(cfg, limit=limit)
     winners = []
@@ -1433,25 +1437,37 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
     peer_set = [f for f in peer_all if f != exclude]
 
     scores = {f: 0.0 for f in FACTION_FULL}
+    # 2026-12-19 按台账优化（11-29~12-19 共 55 场；近一周 12-13~12-19 23 场）：
+    #  上场排名 → 下一场夺冠率：1名 7% / 2名 22% / 3名 13% / 4名 24% / 5名 20% / 6名 13%；
+    #  当日已夺冠阵营更不容易连庄（冠军 daycnt 0.19 vs 其他 0.28）；
+    #  越久未夺冠越容易轮到（冠军 since 4.78 vs 其他 3.55）。
+    #  旧版「近期夺冠热度 / 今日夺冠次数」是正向加分，方向与数据相反，改为扣分；
+    #  回测命中率由旧版 ~11% 提升到近一周 9/23=39%、全量 16/55=29%。
+    drought_weight = float(lj.get("drought_weight", 0.25) or 0)
+    drought_cap = int(lj.get("drought_cap", 8) or 8)
+    heat_weight = float(lj.get("recent_heat_weight", 0.0) or 0)
     for i, f in enumerate(winners):
-        scores[f] += max(0.2, 1.0 - i * 0.05)          # 近期夺冠热度
+        if heat_weight:
+            scores[f] += max(0.2, 1.0 - i * 0.05) * heat_weight
     for f in FACTION_FULL:
         since = next((i for i, w in enumerate(winners) if w == f), len(winners))
-        scores[f] += min(since, 8) * 0.12               # 越久没夺冠越可能轮到
+        scores[f] += min(since, max(0, drought_cap)) * drought_weight  # 久未夺冠轮转
     last_ranked = (data.get("liujie_last") or {}).get("ranked") or []
     if not last_ranked and rows:
         last_ranked = rows[0].get("ranked") or []
-    for idx, r in enumerate(last_ranked[1:3], start=2):
+    rank_bonus = lj.get("rank_bonus")
+    if not isinstance(rank_bonus, dict):
+        rank_bonus = {2: 1.0, 4: 1.0}
+    rank_bonus = {int(str(k).strip()): float(v)
+                  for k, v in rank_bonus.items() if str(k).strip().isdigit()}
+    for idx, r in enumerate(last_ranked, start=1):
         f = r.get("faction")
         if f in scores:
-            scores[f] += 0.8 if idx == 2 else 0.5       # 沿用旧「上期 2/3 名」依据
-    # 日内主导（2026-11-27 按 11-20~11-26 回测加入，最强单信号）：
-    # 同一天冠军高度集中在某一族——11-23 佛教 3/3、11-22 道教 2/2、11-26 道教 4/6，
-    # 而「换了又换」的日子（11-24/11-25）本来就无解。按当天已结算场次的夺冠次数
-    # 加权，回测 22 场命中 9 场（41%），高于跟随榜首 6 场（27%）、排除榜首 2 场（9%）。
-    day_weight = float(lj.get("day_weight", 2.0) or 0)
+            scores[f] += rank_bonus.get(idx, 0.0)       # 上期第 2/4 名命中率最高
+    # 日内反热度：当天已夺冠次数越多越扣分（旧 day_weight 正向加分已按回测废弃）
+    day_penalty = float(lj.get("day_penalty", 2.0) or 0)
     day_counts = {}
-    if day_weight:
+    if day_penalty:
         today = (now or datetime.now()).strftime("%Y-%m-%d")
         for row in rows:
             ts = str(row.get("ts") or "")
@@ -1459,7 +1475,7 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
             if ts[:10] == today and f in FACTION_FULL:
                 day_counts[f] = day_counts.get(f, 0) + 1
         for f, k in day_counts.items():
-            scores[f] += k * day_weight
+            scores[f] -= k * day_penalty
     fallback = str(lj.get("faction") or "妖族")[:1]
     if fallback in scores:
         scores[fallback] += 0.1                         # 无历史时按配置兜底
@@ -1467,8 +1483,8 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
         if effective == "avoid":
             scores[last_winner] = -1e6                  # 显式选 avoid：仍硬排除榜首
         elif effective == "predict":
-            # predict 只轻微减分；follow/off 不额外调整榜首分数。
-            scores[last_winner] -= float(lj.get("avoid_penalty", 0.5) or 0)
+            # 上场榜首下一场连庄率仅 7%（近一周 9%），改为强扣分（默认 -2.0）。
+            scores[last_winner] -= float(lj.get("avoid_penalty", 2.0) or 0)
     if effective == "follow" and last_winner in scores:
         scores[last_winner] += 5.0                      # 跟随榜首：稳定压过其它打分项
 
@@ -1500,7 +1516,7 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
         bits.append(loss_switch["reason"])
     elif strategy == "adaptive":
         if regime["regime"] == "rotation":
-            bits.append("轮转期(近%d场无连庄)按今日夺冠次数选" % len(regime["winners"]))
+            bits.append("轮转期(近%d场无连庄)按久未夺冠轮转+反热度打分" % len(regime["winners"]))
         elif regime["regime"] == "streak":
             bits.append("连庄期(近%d场同族)跟随榜首" % regime["streak"])
         else:
@@ -1524,7 +1540,7 @@ def predict_next_support(cfg, state=None, rounds=None, limit=PREDICT_WINDOW, pee
         best_day = max(day_counts.items(), key=lambda x: (x[1], -list(FACTION_FULL).index(x[0])))
         bits.append("今日%s已夺冠%d场" % (FACTION_FULL[best_day[0]], best_day[1]))
     if last_ranked and effective != "follow":
-        bits.append("参考上期2/3名")
+        bits.append("参考上期2/4名")
     if not winners:
         bits.append("暂无历史榜单，按配置兜底")
     return {
@@ -10342,16 +10358,15 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
             record_liujie(cfg, event="support_fallback", task=name, faction=picked,
                           why="我的阵营回复读不出，按兜底阵营首押", blob=blob, command=text)
         else:
-            # 本轮未应援 → 首押。2026-11-23 新规则：从「六界应援」实时榜第 2~5 名
-            # 随机挑（后续场剔除上一场六界榜单第一名）；读不出榜则沿用 task_command
-            # 里算好的确定性预测/兜底阵营。选出来的阵营已经带过剔除逻辑，下面的
-            # 榜首硬门禁不再重复拦它；追加分支（st==supported）照旧不可换阵。
+            # 本轮未应援 → 首押。2026-12-19 按台账回测（近一周 23 场）：
+            # 旧版「实时榜第 2~5 名随机」和「首场纯随机」压中率只有 ~23%（接近随机水平），
+            # 改成统一走优化后的确定性预测打分（反热度 + 久未夺冠轮转 + 上期 2/4 名加权）。
             # 2026-11-23 用户：读得到对家（VM）当天的押注时，一律避开它押过的组，
-            # 改用预测打分里剔除对家后的第一名，不再从实时榜随机——两台分开押。
+            # 改用预测打分里剔除对家后的第一名——两台分开押。
             peer_factions = peer_excluded(cfg, now)
             follow_name = liujie_last_winner(state, cfg) if effective == "follow" else None
             if race_pred is not None:
-                pass                       # 已锁定参赛策略，实时榜/首场随机不得覆盖
+                pass                       # 已锁定参赛策略，实时榜/随机不得覆盖
             elif peer_factions:
                 pred = predict_next_support(cfg, state, peer=peer_factions)
                 if pred.get("faction"):
@@ -10362,8 +10377,7 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                               faction=pred.get("faction"), command=text,
                               picked_by=pred.get("reason"), path=peer_bet_path(cfg))
             elif effective == "follow" and follow_name:
-                # A（用户 2026-11-23）：直接押上一场榜首。冠军在高频攻击下会延续
-                # 2~3 场，「排除榜首」等于主动放弃最可能的答案。对家已押走时由
+                # A（用户 2026-11-23）：直接押上一场榜首。对家已押走时由
                 # predict 自动退次优（peer 为空时不会触发剔除）。
                 pred = predict_next_support(cfg, state, peer=[])
                 if pred.get("faction"):
@@ -10374,31 +10388,40 @@ def _execute_task(cfg, state, task, execute, reason="", now=None):
                               winner=follow_name, faction=pred.get("faction"),
                               command=text, picked_by=pred.get("reason"),
                               stake_tier=pred.get("stake_tier"))
-            elif support_ranked:
-                picked = pick_board_faction(support_ranked, winner=winner,
-                                            is_first=is_first_today)
-                if picked:
+            elif lj.get("use_prediction", True) is not False:
+                pred = predict_next_support(cfg, state, peer=peer_factions)
+                if pred.get("faction"):
+                    text = pred["command"]
+                    effective = pred.get("effective_strategy") or effective
+                    board_picked = True
+                record_liujie(cfg, event="predict_pick", task=name,
+                              faction=pred.get("faction"), command=text,
+                              picked_by=pred.get("reason"), first=is_first_today,
+                              winner=winner, ranked=support_ranked)
+            else:
+                # 旧路径（use_prediction: false 才走）：实时榜第 2~5 名随机 + 首场随机，
+                # 按旧统计口径归入 off。
+                if support_ranked:
+                    picked = pick_board_faction(support_ranked, winner=winner,
+                                                is_first=is_first_today)
+                    if picked:
+                        amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
+                        text = "应援%s#%d" % (FACTION_FULL[picked], amount)
+                        effective = "off"
+                        board_picked = True
+                        record_liujie(cfg, event="support_board_pick", task=name,
+                                      faction=picked, command=text, first=is_first_today,
+                                      winner=winner, ranked=support_ranked)
+                if is_first_today and not board_picked:
+                    pool = [f for f in FACTION_FULL if f not in peer_factions] or list(FACTION_FULL)
+                    picked = random.choice(pool)
                     amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
                     text = "应援%s#%d" % (FACTION_FULL[picked], amount)
-                    effective = "off"       # 实时榜随机选择按既有统计口径归入 off
+                    effective = "off"
                     board_picked = True
-                    record_liujie(cfg, event="support_board_pick", task=name,
-                                  faction=picked, command=text, first=is_first_today,
-                                  winner=winner, ranked=support_ranked)
-            if is_first_today and not board_picked:
-                # 2026-12-11 用户：每天早上的第一场应援随机挑阵营，不参考昨天。
-                # 早上「六界应援」实时榜通常全 0，pick_board_faction 判无效返回
-                # None，旧逻辑会回退到参考昨天榜单/夺冠历史的确定性预测，导致首场
-                # 长期押同一族。这里改为纯随机（仍避开对家今天已押的组）。
-                pool = [f for f in FACTION_FULL if f not in peer_factions] or list(FACTION_FULL)
-                picked = random.choice(pool)
-                amount = liujie_effective_amount(cfg, state, strategy=strategy, regime=regime)
-                text = "应援%s#%d" % (FACTION_FULL[picked], amount)
-                effective = "off"           # 首场纯随机同样按不做榜首调整统计
-                board_picked = True
-                record_liujie(cfg, event="support_first_random", task=name, faction=picked,
-                              command=text, peer=peer_factions,
-                              why="当天第一场实时榜无可用候选，随机应援（不参考昨天）")
+                    record_liujie(cfg, event="support_first_random", task=name, faction=picked,
+                                  command=text, peer=peer_factions,
+                                  why="当天第一场实时榜无可用候选，随机应援（不参考昨天）")
             m = re.match(r"应援(?:神|佛|道|巫|妖|龙)(?:族|教|界|阵营)?#(\d+)", text)
             if m and over_budget(int(m.group(1))):
                 state.consume_slot(task)
