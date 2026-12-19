@@ -1041,7 +1041,7 @@ def _reply_blocks(lines, mentions=None, from_names=None):
     卡片整块丢失 → reply_blob 为空 → 秘境流程瞎转。
     现在把 cur=None 的左侧孤立文字也收集成 owner="orphan" 的块，供上层 fallback。
     """
-    w = max((l.x + l.w) for l in lines) or 1
+    w = max(((l.x + l.w) for l in lines), default=1) or 1
     left = 0.55 * w
     from_names = tuple(from_names or ())
     names = tuple(mentions or DEFAULT_MENTIONS)
@@ -2675,7 +2675,7 @@ class Mission:
         if st.get("key") != key:
             st = {"key": key, "fails": 0, "at": 0, "cooldown": 0, "last_no": None}
             rs["must_gather"] = st
-        route = parse_route(blob) or rs.get("route")
+        route = parse_route(blob) or rs.get("route") or self.route
         if route:
             rs["route"] = route
         if now < float(st.get("cooldown") or 0):
@@ -2701,12 +2701,21 @@ class Mission:
         target = int(hint["no"])
         nxt = target
         if route and here in route and target in route and here != target:
-            nxt = route[(route.index(here) + 1) % len(route)]
+            nxt = self._route_step_toward(here, target)
         st["at"] = now
         self._save()
         self._phase = "必做采集：前往【%s】（%02d）" % (hint["place"], target)
         self.log("必做采集：当前 %s，发「前往#%02d」（目标 %02d）" % (here, nxt, target))
-        self.send_wait("前往#%02d" % nxt, accept=_accept_travel)
+        self._travel_target = nxt
+        b = self.send_wait("前往#%02d" % nxt, accept=_accept_travel)
+        # 赶路要 3~6 分钟，等按到达时间睡过去；不然 20 秒后地点还没变就
+        # 被当成「赶路无进展」连记 4 次失败，直接进 10 分钟冷却（2026-12-19）。
+        secs = parse_travel_secs(b) if b else None
+        if secs and "只能沿路线" not in (b or ""):
+            scheduler.request_worldboss_from_mission("秘境必做采集前往#%02d 赶路" % nxt)
+            self._sleep(secs + 15)
+        else:
+            self._sleep(20)
         return True
 
     def _gather_task_step(self, blob):
@@ -3259,10 +3268,10 @@ class Mission:
             self._save()
 
     def _route_next(self):
-        """攻略路线：按当前方向去下一站；到端点就折返，保证每个点都会再经过。
+        """攻略路线：始终正向走下一站；走到最后一站就回到第一站继续。
 
-        2026-12-04 用户：路线是按顺序设计的，走到 4 就停会漏掉中途没探满的点
-        （18/20 一整天都是 0 次）。改成端点折返的双向循环。
+        2026-12-19 用户：不回退，走完整条路径。以前到端点折返（4→8 往回走），
+        现在 4→1 从头继续走完整条路线。
         """
         return self._route_neighbor(self._loc[1] if self._loc else None)[0]
 
@@ -3278,16 +3287,27 @@ class Mission:
         self._save()
 
     def _route_neighbor(self, cur):
-        """返回 (下一站, 是否到达路线端点)。只读，不改方向。"""
+        """返回 (下一站, 是否走完一轮到末站)。只读，不反方向。"""
         if self._route_degraded or not self.route or cur not in self.route:
             return None, False
         if len(self.route) < 2:
             return None, False
         idx = self.route.index(cur)
-        d = self._route_dir()
-        if 0 <= idx + d < len(self.route):
-            return self.route[idx + d], False
-        return self.route[idx - d], True
+        if idx + 1 < len(self.route):
+            return self.route[idx + 1], False
+        return self.route[0], True
+
+    def _route_step_toward(self, here, target):
+        """闭环路线上去 target 较近方向的下一站（必做采集赶路用）。"""
+        route = self.route
+        if not route or here not in route or target not in route or here == target:
+            return None
+        n = len(route)
+        i, t = route.index(here), route.index(target)
+        fwd = (t - i) % n
+        if fwd <= n - fwd:
+            return route[(i + 1) % n]
+        return route[(i - 1) % n]
 
     def _move(self):
         # 所有换点入口的最后闸门：少于 3 次、次数未知且没有探尽回执时一律禁走。
@@ -3312,11 +3332,10 @@ class Mission:
                 self.log("%s 全部探索完成（全⭐），离开切换界域" % self.current_realm(), "win")
                 self._leave_realm()
                 return
-            self._flip_route_dir()
-            nxt, _ = self._route_neighbor(cur)
+            # 2026-12-19 用户：不回退，走完整条路径——到 4 号后回到 1 号继续正向走。
             if nxt is None:
                 return
-            self.log("路线到头，折返继续（下一站 #%02d）" % nxt)
+            self.log("路线走完一轮，从 #%02d 继续（不回退）" % nxt)
         if nxt is None:
             # 当前点不在路线里：只能回退到按地图选点的旧逻辑
             self._phase = "查看地图"

@@ -141,6 +141,36 @@ def _compact_jsonl(path, keep_max=True, limit_bytes=262144):
         pass
 
 
+def _compact_counter_jsonl(path, limit_bytes=262144):
+    """次数台账超过 256KB 时按 (day, instance, task) 合并，只保留 updated_at
+    最新的一条。旧版按整行内容去重，而每行 updated_at 都不同，历史行永远合不掉，
+    文件膨胀后每次 set_counter 都全量重写，拖慢整个调度循环。"""
+    try:
+        if os.path.getsize(path) < limit_bytes:
+            return
+    except OSError:
+        return
+    latest = {}
+    order = []
+    for item in _read_jsonl(path):
+        key = (str(item.get("day") or ""), _norm_instance(item.get("instance")),
+               str(item.get("task") or ""))
+        cur = latest.get(key)
+        if cur is None:
+            latest[key] = item
+            order.append(key)
+        elif str(item.get("updated_at") or "") >= str(cur.get("updated_at") or ""):
+            latest[key] = item
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for key in order:
+                fh.write(json.dumps(latest[key], ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def _read_json(path, default):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -373,7 +403,7 @@ def set_counter(cfg, task, value, cap=None, day=None, instance=None, authoritati
             "value": value, "cap": cap,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         })
-        _compact_jsonl(_path(cfg, COUNTER_FILE))
+        _compact_counter_jsonl(_path(cfg, COUNTER_FILE))
     return ok
 
 

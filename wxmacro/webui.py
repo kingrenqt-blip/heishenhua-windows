@@ -1570,7 +1570,7 @@ function strengthenSlotHtml(n, order){
 function toggleStrengthenSlot(n, on){
   if (on){ if (strengthenSeq.indexOf(n) < 0) strengthenSeq.push(n); }
   else { strengthenSeq = strengthenSeq.filter(x => x !== n); }
-  for (let i = 1; i <= 10; i++){
+  for (let i = 1; i <= 14; i++){
     const el = document.getElementById('strengthen-slot-' + i);
     if (!el) continue;
     const ord = strengthenSeq.indexOf(i) + 1;
@@ -1694,8 +1694,8 @@ function taskHtml(r){
    ${r.routine==='equip_strengthen' ? `<div class="row">
      <h3>装备专属强化配置</h3>
      <div class="kv dim">每轮先发「背包#强化石」读取专属强化石，再按勾选顺序平均分配次数；余数从第 1 优先级开始各加 1 次。数量读不出或为 0 时不发强化。</div>
-     <div class="kv dim">装备序号：点击顺序就是分配优先级；一个不勾 = 用配置默认 ${esc((r.strengthen_slots_default||[]).join(','))}</div>
-     <div class="slot-box" id="t-strengthen-slots">${Array.from({length:10}, (_, i) => strengthenSlotHtml(i+1, (r.strengthen_slots||[]).indexOf(i+1)+1)).join('')}</div>
+     <div class="kv dim">装备序号（1~14）：点击顺序就是分配优先级；一个不勾 = 用配置默认 ${esc((r.strengthen_slots_default||[]).join(','))}</div>
+     <div class="slot-box" id="t-strengthen-slots">${Array.from({length:14}, (_, i) => strengthenSlotHtml(i+1, (r.strengthen_slots||[]).indexOf(i+1)+1)).join('')}</div>
      <div class="row"><button onclick="saveCfg('${r.name}')">保存强化优先级</button></div>
    </div>` : ''}
    ${r.routine==='equip' ? `<div class="row">
@@ -2320,15 +2320,15 @@ loadTasks();
 """
 
 
-def clean_slots(values):
-    """阵法升级槽位顺序清洗：1~10 整数、去重、保序；非法的丢弃。"""
+def clean_slots(values, hi=10):
+    """阵法升级槽位顺序清洗：1~hi 整数（默认 1~10）、去重、保序；非法的丢弃。"""
     cleaned = []
     for x in values or []:
         try:
             v = int(str(x).strip())
         except (TypeError, ValueError):
             continue
-        if 1 <= v <= 10 and v not in cleaned:
+        if 1 <= v <= hi and v not in cleaned:
             cleaned.append(v)
     return cleaned
 
@@ -3284,7 +3284,7 @@ def make_handler(control):
                     if "strengthen_slots" in body:
                         raw = body["strengthen_slots"]
                         if raw:
-                            cleaned = clean_slots(raw)
+                            cleaned = clean_slots(raw, 14)
                             if not cleaned:
                                 self.send_response(400)
                                 self.end_headers()

@@ -1904,10 +1904,16 @@ def _window_open_ts(task, now_ts):
 def _pending_window_task(cfg, state, now_ts):
     """最近一个「启用、且本窗口尚未首 fire」的窗口任务，返回 (open_ts, close_ts, task)。
     已在本窗口发过的（last_fire >= open_ts）交回 interval 节奏，不抢占；
-    供 run_loop 在窗口开启时优先执行、并在开窗前短暂让路，保证整点立即发。"""
+    供 run_loop 在窗口开启时优先执行、并在开窗前短暂让路，保证整点立即发。
+    非当天活动日的周常任务（如周六的周日 letai_a）不参与抢占，否则会把当天
+    真正到点的任务挤掉。"""
     best = None
+    weekday = datetime.fromtimestamp(now_ts).weekday()
     for t in effective_tasks(cfg, state):
         if not t.get("window") or t.get("enabled") is False:
+            continue
+        weekdays = t.get("weekdays")
+        if weekdays is not None and weekday not in [int(x) for x in weekdays]:
             continue
         span = _window_open_ts(t, now_ts)
         if span is None:
@@ -2645,7 +2651,7 @@ def _last_sky_block(lines, mentions=None):
     if not idxs:
         return ""
     i = idxs[-1]
-    w = max((l.x + l.w) for l in lines) or 1
+    w = max(((l.x + l.w) for l in lines), default=1) or 1
     parts = []
     for l in lines[i:]:
         if l.x > 0.55 * w:
@@ -4079,7 +4085,7 @@ def _own_cmd_index(lines, text):
         return None
     # 只认右侧气泡（自己发的），否则会把回复面板里同名的「=====争霸技能=====」
     # 当成自己那条，切点跑到回复后面去，反而读不到。
-    w = max((l.x + l.w) for l in lines) or 1
+    w = max(((l.x + l.w) for l in lines), default=1) or 1
     fallback = None
     for i in range(len(lines) - 1, -1, -1):
         if want not in ocr.normalize(lines[i].text):
@@ -4096,7 +4102,7 @@ def _sky_blocks(lines, mentions=None):
     idxs = [i for i, l in enumerate(lines) if RE_SKY_ANCHOR.match(ocr.normalize(l.text.strip()))]
     if not idxs:
         return []
-    w = max((l.x + l.w) for l in lines) or 1
+    w = max(((l.x + l.w) for l in lines), default=1) or 1
     blocks = []
     for n, i in enumerate(idxs):
         end = idxs[n + 1] if n + 1 < len(idxs) else len(lines)
@@ -11042,7 +11048,14 @@ def run_loop(cfg, state, execute, once=False, tick_sec=20, stop_event=None, stop
             pending_sleep = _pending_window_task(cfg, state, time.time())
             if pending_sleep:
                 wake_at = pending_sleep[0] + 1.0
-                sleep_for = min(sleep_for, max(0.0, wake_at - time.time()))
+                now_sleep = time.time()
+                # 2026-12-19 日志复盘：窗口任务窗口已开但一直没 fire（微信窗口丢失
+                # 时 WaitingWindow 提前结束本 tick），wake_at 已在过去 → sleep_for
+                # 变成 0 秒，调度空转 170 次/秒刷了 8000+ 条 waiting-window。
+                # 只有开窗时刻确实在未来才缩短睡眠，已开窗的交给正常 tick 节奏。
+                if wake_at > now_sleep:
+                    sleep_for = min(sleep_for, wake_at - now_sleep)
+                sleep_for = max(sleep_for, 0.5)
             if stop_event is not None:
                 # 可中断的等待：本进程 Event 或任意实例的磁盘广播，1 秒内退出
                 deadline = time.time() + sleep_for
